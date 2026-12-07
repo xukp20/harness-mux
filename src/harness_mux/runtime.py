@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-import csv
 from dataclasses import asdict, dataclass
 import json
 import math
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,12 @@ import psutil
 
 from .compat import HOME_STATE_NAME, RUNTIME_PREFIX, env_get
 from .config import resolve_state_dir
-from .state import atomic_json, key, locked, private_dir, read_json
+from .socket_acl import (
+    SocketAclError,
+    ensure_private_socket_directory,
+    inspect_socket_directory,
+)
+from .state import atomic_json, detect_network_fs, key, locked, private_dir, read_json
 from .transport import Rpc, RpcError, TransportError
 
 
@@ -39,40 +45,95 @@ def doorbell_base() -> Path:
     return Path("/tmp") if os.name != "nt" else Path.cwd()
 
 
-def discover_binary(explicit: str | None = None) -> str:
+def _resolve_windows_native_codex(wrapper: Path) -> Path | None:
+    """Resolve an npm codex.cmd / codex.ps1 shim to its underlying native codex.exe."""
+    if wrapper.suffix.lower() not in {".cmd", ".bat", ".ps1", ""}:
+        return None
+    arch = platform.machine().lower()
+    preferred_pkgs = (
+        ("codex-win32-arm64", "codex-win32-x64", "codex")
+        if arch in {"arm64", "aarch64"}
+        else ("codex-win32-x64", "codex-win32-arm64", "codex")
+    )
+    search_roots = [wrapper.parent / "node_modules" / "@openai"]
+    try:
+        text = wrapper.read_text(encoding="utf-8", errors="ignore")[:4096]
+    except OSError:
+        text = ""
+    for match in re.finditer(r"node_modules[\\/]+@openai[\\/]+codex[^\s\"']*", text, re.IGNORECASE):
+        rel = match.group(0).replace("\\", "/")
+        idx = rel.lower().find("node_modules/@openai")
+        if idx >= 0:
+            candidate_root = (wrapper.parent / rel[: idx + len("node_modules/@openai")]).resolve()
+            if candidate_root not in search_roots:
+                search_roots.append(candidate_root)
+    for openai_dir in search_roots:
+        if not openai_dir.is_dir():
+            continue
+        for pkg in preferred_pkgs:
+            pkg_dir = openai_dir / pkg
+            if not pkg_dir.is_dir():
+                continue
+            hits = sorted(
+                pkg_dir.glob("vendor/*/codex/codex.exe"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if hits:
+                return hits[0]
+            nested = pkg_dir / "node_modules" / "@openai"
+            if nested.is_dir():
+                for nested_pkg in preferred_pkgs:
+                    nested_hits = sorted(
+                        (nested / nested_pkg).glob("vendor/*/codex/codex.exe"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if nested_hits:
+                        return nested_hits[0]
+    return None
+
+
+def discover_binary(explicit: str | None = None, *, home: Path | None = None) -> str:
     candidate = explicit or env_get("HMUX_CODEX_BINARY")
     if candidate:
         found = shutil.which(candidate) or candidate
-        if not Path(found).is_file():
+        found_path = Path(found)
+        if not found_path.is_file():
             raise RuntimeFailure("Configured Codex binary does not exist")
-        return str(Path(found).absolute())
+        if os.name == "nt":
+            native = _resolve_windows_native_codex(found_path.absolute())
+            if native is not None:
+                return str(native)
+        return str(found_path.absolute())
     # Prefer the App's actual bundled native daemon on Windows over an older PATH CLI.
     if os.name == "nt":
-        home = Path(os.environ.get("CODEX_HOME") or Path.home()/".codex")
-        daemons = sorted(home.glob("packages/app-server-daemon/releases/*/bin/codex.exe"),
+        codex_home = Path(home) if home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        daemons = sorted(codex_home.glob("packages/app-server-daemon/releases/*/bin/codex.exe"),
                          key=lambda p: p.stat().st_mtime, reverse=True)
         if daemons:
             return str(daemons[0])
         root = Path(os.environ.get("LOCALAPPDATA", ""))
-        found = sorted(root.glob("OpenAI/Codex/**/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if found:
-            return str(found[0])
+        found_app = sorted(root.glob("OpenAI/Codex/**/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if found_app:
+            return str(found_app[0])
     found = shutil.which("codex")
     if not found:
         raise RuntimeFailure("Codex binary unavailable; use --binary or HMUX_CODEX_BINARY")
+    if os.name == "nt":
+        native = _resolve_windows_native_codex(Path(found).absolute())
+        if native is not None:
+            return str(native)
     return found
 
 
 def private_socket_directory(path: Path):
-    if path.is_symlink():
-        raise RuntimeFailure("Runtime socket directory must not be a symbolic link")
-    private_dir(path)
-    if os.name == "nt":
-        # Native Windows AF_UNIX validates owner and ACL, not Python's mode bits.
-        identity = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True)
-        sid = next(csv.reader(identity.stdout.strip().splitlines()))[-1]
-        subprocess.run(["icacls", str(path), "/setowner", "*"+sid], capture_output=True, check=True)
-        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", "*"+sid+":(OI)(CI)F"], capture_output=True, check=True)
+    try:
+        return ensure_private_socket_directory(path)
+    except SocketAclError as error:
+        failure = RuntimeFailure(str(error))
+        failure.status = error.status
+        raise failure from error
 
 
 @dataclass
@@ -99,7 +160,7 @@ class ManagedService:
 class Runtime:
     def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None,
                  config_path=None, require_binary: bool = True, bus_only: bool = False,
-                 resolve_legacy_state: bool = False):
+                 resolve_legacy_state: bool = False, strict_socket_dir: bool = True):
         resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir, config_path=config_path,
                                      bus_only=bus_only and not resolve_legacy_state)
         self.home = resolved["codexHome"]
@@ -128,10 +189,10 @@ class Runtime:
             return
 
         if require_binary:
-            self.binary = discover_binary(binary)
+            self.binary = discover_binary(binary, home=self.home)
         else:
             try:
-                self.binary = discover_binary(binary)
+                self.binary = discover_binary(binary, home=self.home)
             except RuntimeFailure:
                 self.binary = binary or "codex"
         self.app_socket = str(app_socket or os.environ.get("CODEX_APP_SERVER_SOCKET") or self.home/"app-server-control"/"app-server-control.sock")
@@ -145,7 +206,24 @@ class Runtime:
         if self.state != home_state:
             run_seed = f"{self.home}\0{self.state}\0{user}"
         self.run = base / (RUNTIME_PREFIX + key(run_seed)[:12])
-        private_socket_directory(self.run)
+        self.run_security = None
+        try:
+            self.run_security = private_socket_directory(self.run)
+        except RuntimeFailure as error:
+            if strict_socket_dir:
+                raise
+            self.run_security = getattr(error, "status", None) or {
+                "path": str(self.run),
+                "platform": "windows" if os.name == "nt" else "posix",
+                "private": False,
+                "ownerMatches": False,
+                "protected": False,
+                "unexpectedPrincipals": [],
+                "repaired": False,
+                "removedPrincipals": [],
+                "error": str(error),
+                "remediation": None,
+            }
         self.config = self._read_config()
         profile = self.config.get("profiles", {}).get(self.config.get("profile"), {})
         self.default_provider = profile.get("model_provider", self.config.get("model_provider", "openai"))
@@ -384,17 +462,21 @@ class Runtime:
             rows.append({**asdict(await self.app()), "reachable": True, "kind": "app"})
         except (TransportError, RpcError, OSError):
             rows.append({"provider": self.default_provider, "socket": self.app_socket, "owned": False, "kind": "app", "reachable": False})
-        for path in self.run.glob("*.json"):
-            record = read_json(path)
-            if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
-                continue
-            ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
-            try:
-                await self._probe(ep)
-                reachable = True
-            except (TransportError, RpcError, OSError):
-                reachable = False
-            rows.append({**asdict(ep), "owned": self.process_matches(record), "reachable": reachable, "kind": "managed", "log": record.get("log")})
+        if self.run.is_dir() and (self.run_security is None or self.run_security.get("private", True)):
+            for path in sorted(self.run.glob("*.json")):
+                try:
+                    record = read_json(path)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
+                    continue
+                ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
+                try:
+                    await self._probe(ep)
+                    reachable = True
+                except (TransportError, RpcError, OSError, RuntimeFailure):
+                    reachable = False
+                rows.append({**asdict(ep), "owned": self.process_matches(record), "reachable": reachable, "kind": "managed", "log": record.get("log")})
         async for service in self.legacy_services():
             rows.append({**asdict(service.endpoint), "reachable": service.reachable,
                          "kind": "managed", "log": service.record.get("log")})
@@ -438,3 +520,107 @@ class Runtime:
             path.unlink(missing_ok=True)
             Path(record["socket"]).unlink(missing_ok=True)
             return {"provider": provider, "stopped": True, "pid": record["pid"]}
+
+
+async def build_doctor_report(
+    runtime: Runtime,
+    tasks,
+    *,
+    version: str,
+    provider: str | None = None,
+    include_app_checks: bool = True,
+    install_meta: dict | None = None,
+) -> dict:
+    """Build a unified local/remote doctor or server-status report."""
+    rows = await runtime.status()
+    if provider:
+        rows = [r for r in rows if r["provider"] == provider]
+    out: dict = {
+        "version": version,
+        "node": runtime.node_id,
+        "bus": runtime.bus_name,
+        "sharedBus": runtime.shared_bus,
+        "home": str(runtime.home),
+        "stateDirectory": str(runtime.state),
+        "busDirectory": str(runtime.bus_dir),
+        "stateSource": runtime.state_source,
+        "configFile": str(runtime.config_file),
+        "binary": runtime.binary,
+        "runtimeDirectory": str(runtime.run),
+        "inboxChannelCount": len(tasks.inboxes.known_channels()),
+        "mailScopes": tasks.mail.list_scopes(),
+        "presenceCount": len([p for p in tasks.presence.list_instances() if p["status"] != "stale"]),
+        "servers": rows,
+    }
+    if runtime.run_security is not None:
+        out["runtimeDirectorySecurity"] = runtime.run_security
+
+    warnings: list[str] = []
+    if runtime.run_security is not None and not runtime.run_security.get("private", True):
+        detail = runtime.run_security.get("error") or (
+            f"runtimeDirectory ({runtime.run}) is not private to the current user"
+        )
+        remediation = runtime.run_security.get("remediation")
+        if remediation and remediation not in detail:
+            detail = f"{detail} {remediation}"
+        warnings.append(detail)
+
+    if include_app_checks:
+        if runtime._has_legacy_dir():
+            legacy_sec = inspect_socket_directory(runtime.legacy_run)
+            if not legacy_sec.get("private", True):
+                principals = ", ".join(legacy_sec.get("unexpectedPrincipals") or [])
+                reason = f" ({principals})" if principals else ""
+                warnings.append(
+                    f"Legacy runtimeDirectory ({runtime.legacy_run}) is not private to the current user{reason}; "
+                    f"remove stale legacy sockets or restrict its permissions before reusing v0.4.1 daemons"
+                )
+        app_row = next((r for r in rows if r.get("kind") == "app"), None)
+        if app_row is not None and not app_row.get("reachable"):
+            app_sock = Path(runtime.app_socket)
+            if not app_sock.exists():
+                warnings.append(
+                    f"Default Codex App control socket ({runtime.app_socket}) was not found. "
+                    f"Opening Codex Desktop App alone may not expose a local control socket unless its "
+                    f"control daemon is enabled (or set CODEX_APP_SERVER_SOCKET). Managed non-default "
+                    f"providers can still start independently."
+                )
+            if app_sock.parent.is_dir():
+                app_parent_sec = inspect_socket_directory(app_sock.parent)
+                if not app_parent_sec.get("private", True):
+                    principals = ", ".join(app_parent_sec.get("unexpectedPrincipals") or [])
+                    reason = f" ({principals})" if principals else ""
+                    if app_parent_sec.get("platform") == "windows":
+                        warnings.append(
+                            f"Codex App control socket directory ({app_sock.parent}) is not private to the "
+                            f"current user{reason}; native codex app-server will reject it until restricted to your user"
+                        )
+                    else:
+                        warnings.append(
+                            f"Codex App control socket directory ({app_sock.parent}) has permissions broader than "
+                            f"0700{reason}; run chmod 700 '{app_sock.parent}' if you want it strictly user-private"
+                        )
+
+    codex_net_fs = detect_network_fs(runtime.home)
+    if codex_net_fs:
+        warnings.append(
+            f"CODEX_HOME ({runtime.home}) resides on network filesystem '{codex_net_fs}'; "
+            f"never share CODEX_HOME across concurrent hosts"
+        )
+    state_net_fs = detect_network_fs(runtime.state)
+    if state_net_fs and runtime.bus_dir == runtime.state and runtime.shared_bus:
+        warnings.append(
+            f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}' and shared with busDir; "
+            f"set a node-local stateDir separate from shared busDir"
+        )
+    elif state_net_fs and not runtime.shared_bus:
+        warnings.append(
+            f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}'; "
+            f"keep Layer 1 stateDir node-local and configure busDir separately for shared Layer 2"
+        )
+
+    if warnings:
+        out["warnings"] = warnings
+    if install_meta is not None:
+        out["installMeta"] = install_meta
+    return out

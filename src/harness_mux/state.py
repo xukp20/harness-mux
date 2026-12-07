@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+import ctypes
 import hashlib
 import json
 import os
@@ -45,9 +46,76 @@ def private_dir(path: Path) -> Path:
     return path
 
 
+_WIN_GENERIC_READ = 0x80000000
+_WIN_FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+_WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def open_shared_read(path: Path, mode: str = "rb", *, encoding: str | None = None):
+    """Open an existing file for reading without blocking concurrent atomic replace on Windows."""
+    if os.name != "nt":
+        return path.open(mode, encoding=encoding) if "b" not in mode else path.open(mode)
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        _WIN_GENERIC_READ,
+        _WIN_FILE_SHARE_ALL,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle is None or handle == _WIN_INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        if err in (2, 3):
+            raise FileNotFoundError(err, f"File not found: {path}", str(path))
+        raise OSError(err, f"CreateFileW failed for {path} (Win32 error {err})", str(path))
+    try:
+        flags = os.O_RDONLY | (getattr(os, "O_BINARY", 0) if "b" in mode else 0)
+        fd = msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, mode, encoding=encoding) if "b" not in mode else os.fdopen(fd, mode)
+
+
+def atomic_replace(src: str | Path, dst: str | Path) -> None:
+    """Replace dst with src, retrying brief Windows sharing violations."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    for attempt in range(10):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32, None) or attempt == 9:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
 def read_json(path: Path, default=None):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        with open_shared_read(path, mode="r", encoding="utf-8") as stream:
+            return json.load(stream)
     except FileNotFoundError:
         return default
 
@@ -61,10 +129,11 @@ def atomic_json(path: Path, value) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        atomic_replace(name, path)
     finally:
         if os.path.exists(name):
-            os.unlink(name)
+            with suppress(OSError):
+                os.unlink(name)
 
 
 def decode_jsonl(raw: bytes) -> dict | None:
@@ -234,15 +303,21 @@ class FileLock:
 @asynccontextmanager
 async def locked(path: Path, timeout: float = 30, *, shared_fs: bool = False, legacy_flock: bool = False):
     lock = FileLock(path, timeout, shared_fs=shared_fs, legacy_flock=legacy_flock)
-    # Shield acquisition: cancellation must not leave a later acquired lock open.
+    # Shield acquisition: even repeated cancellations must release once acquire finishes.
     task = asyncio.create_task(asyncio.to_thread(lock.acquire))
     try:
         await asyncio.shield(task)
     except BaseException:
-        try:
-            await task
-        finally:
+        def _release_on_done(done_task: asyncio.Task):
+            with suppress(BaseException):
+                done_task.exception()
             lock.release()
+
+        task.add_done_callback(_release_on_done)
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            pass
         raise
     try:
         yield

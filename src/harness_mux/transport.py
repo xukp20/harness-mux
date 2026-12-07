@@ -48,11 +48,31 @@ class _ProxyWebSocket:
             self.process.stdin.write(data)
             await self.process.stdin.drain()
 
+    async def _proxy_detail(self) -> str:
+        if self.process is None:
+            return ""
+        parts: list[str] = []
+        if self.process.stderr is not None:
+            try:
+                raw = await asyncio.wait_for(self.process.stderr.read(1024), 0.2)
+            except (asyncio.TimeoutError, OSError):
+                raw = b""
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text:
+                parts.append(text.splitlines()[-1][:240])
+        if self.process.returncode is None:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.process.wait(), 0.2)
+        if self.process.returncode not in (None, 0):
+            parts.append(f"exit={self.process.returncode}")
+        return f" ({'; '.join(parts)})" if parts else ""
+
     async def _next_event(self):
         while not self.events:
             data = await self.process.stdout.read(65536)
             if not data:
-                raise TransportError("Native proxy connection closed")
+                detail = await self._proxy_detail()
+                raise TransportError(f"Native proxy connection closed{detail}")
             self.connection.receive_data(data)
             self.events.extend(self.connection.events())
         return self.events.popleft()
@@ -63,7 +83,8 @@ class _ProxyWebSocket:
         await self._send_event(Request(host="localhost", target="/rpc"))
         event = await self._next_event()
         if not isinstance(event, AcceptConnection):
-            raise TransportError("Native proxy WebSocket upgrade rejected")
+            detail = await self._proxy_detail()
+            raise TransportError(f"Native proxy WebSocket upgrade rejected{detail}")
 
     async def send(self, text: str):
         from wsproto.events import TextMessage
@@ -143,7 +164,7 @@ class Rpc:
                 self._connection.process = await asyncio.wait_for(asyncio.create_subprocess_exec(
                     self.binary, "app-server", "proxy", "--sock", self.socket_path,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                 ), self.timeout)
                 await asyncio.wait_for(self._connection.handshake(), self.timeout)
             else:

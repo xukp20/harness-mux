@@ -18,8 +18,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-upload:
+  resolve:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - name: Resolve release tag
         id: resolve
@@ -39,10 +41,19 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+  verify-matrix:
+    name: Verify Release (${{ matrix.os }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -51,26 +62,45 @@ jobs:
 
       - name: Verify pyproject.toml version matches tag
         env:
-          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
         run: |
-          PKG_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          PKG_VER="$(python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
           if [ "v${PKG_VER}" != "$TAG" ]; then
             echo "::error::pyproject.toml version (v${PKG_VER}) does not match release tag (${TAG})"
             exit 1
           fi
 
-      - name: Install build & test dependencies
+      - name: Install package and test dependencies
         run: |
-          python3 -m pip install --upgrade pip build
-          python3 -m pip install -e ".[test]"
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
 
-      - name: Run release tests
+      - name: Run cross-platform release tests
         run: |
           pytest -q tests/
 
+  build-and-upload:
+    needs: [resolve, verify-matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install build tools
+        run: |
+          python3 -m pip install --upgrade pip build
+
       - name: Build Python wheel, sdist, and portable bundles
         env:
-          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           rm -rf dist build_bundle
           python3 -m build --outdir dist
@@ -99,7 +129,7 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           gh release upload "$TAG" --repo "$REPO" --clobber \

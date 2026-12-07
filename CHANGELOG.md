@@ -2,6 +2,15 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.6.1] - 2026-12-07
+
+### Fixed
+- Replace Windows `icacls /inheritance:r /grant:r` socket-directory hardening with atomic Win32 protected-DACL (and owner) replacement (`SetNamedSecurityInfoW` with `D:P(A;OICI;FA;;;<sid>)`) and strict post-apply validation matching native Codex (exact single `ACCESS_ALLOWED_ACE`, `OI|CI`, `FILE_ALL_ACCESS`, no reparse point/junction), automatically repairing pre-existing `cpr-*` runtime directories without manual intervention.
+- Automatically tighten pre-existing loose or non-writable POSIX runtime directories (`0700`), unify local and remote SSH `hmux doctor` diagnostics with `runtimeDirectorySecurity` (never crashing when the runtime directory or Codex binary is unavailable), and keep `node doctor` ping/bus probes independent of the managed socket directory.
+- Resolve Windows npm `codex.cmd` wrappers to the bundled native `codex.exe`, pass `--home` to Windows binary discovery, preserve bounded stderr/exit codes from `app-server proxy`, and fix Windows cross-drive skill symlinks and PowerShell junction creation.
+- Open readable state/inbox files with `FILE_SHARE_DELETE` on Windows and add bounded sharing-violation retries on `atomic_replace`, fix double-cancellation lock release in `state.locked()`, keep `trim_before(..., dry_run=True)` free of lock-file creation, and verify real cross-host lock exclusion in `node doctor --bus`.
+- Add cross-platform GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`, including live Windows ACL/junction/shared-read tests) and gate Release asset builds on the 3-OS verification matrix.
+
 ## [0.6.0] - 2026-12-07
 
 - Release as `harness-mux` with `hmux` as the primary CLI, following the v0.5.0 rename. Keep the `cpr` entry point and legacy config and environment compatibility in v0.x. Native Codex delegation is maintained in [xukp20/codex-delegation](https://github.com/xukp20/codex-delegation).

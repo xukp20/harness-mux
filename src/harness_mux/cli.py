@@ -44,8 +44,8 @@ from .rpc import (
     run_rpc_stdio,
     wait_across_nodes,
 )
-from .runtime import Runtime, RuntimeFailure
-from .state import detect_network_fs, private_dir
+from .runtime import Runtime, RuntimeFailure, build_doctor_report
+from .state import private_dir
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
 
@@ -936,9 +936,11 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         state_dir=getattr(args, "state_dir", None),
         bus_dir=getattr(args, "bus_dir", None),
         config_path=args.config_file,
+        require_binary=needs_binary and command != "doctor",
         bus_only=not needs_binary,
         resolve_legacy_state=(command == "gc" and not args.bus_only)
         or (command == "commit" and not args.token.strip().startswith("cmt-bus-")),
+        strict_socket_dir=(command != "doctor"),
     )
     tasks = Tasks(runtime)
     description = {
@@ -1083,45 +1085,14 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
 
     if command in {"doctor", "server"}:
         if command == "doctor" or args.server_command == "status":
-            rows = await runtime.status()
-            if getattr(args, "provider", None):
-                rows = [r for r in rows if r["provider"] == args.provider]
-            out = {
-                "version": __version__,
-                "node": runtime.node_id,
-                "bus": runtime.bus_name,
-                "sharedBus": runtime.shared_bus,
-                "home": str(runtime.home),
-                "stateDirectory": str(runtime.state),
-                "busDirectory": str(runtime.bus_dir),
-                "stateSource": runtime.state_source,
-                "configFile": str(runtime.config_file),
-                "binary": runtime.binary,
-                "runtimeDirectory": str(runtime.run),
-                "inboxChannelCount": len(tasks.inboxes.known_channels()),
-                "mailScopes": tasks.mail.list_scopes(),
-                "presenceCount": len([p for p in tasks.presence.list_instances() if p["status"] != "stale"]),
-                "servers": rows,
-            }
-            warnings: list[str] = []
-            codex_net_fs = detect_network_fs(runtime.home)
-            if codex_net_fs:
-                warnings.append(
-                    f"CODEX_HOME ({runtime.home}) resides on network filesystem '{codex_net_fs}'; "
-                    f"never share CODEX_HOME across concurrent hosts"
-                )
-            state_net_fs = detect_network_fs(runtime.state)
-            if state_net_fs and runtime.bus_dir == runtime.state and runtime.shared_bus:
-                warnings.append(
-                    f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}' and shared with busDir; "
-                    f"set a node-local stateDir separate from shared busDir"
-                )
-            if warnings:
-                out["warnings"] = warnings
-            meta = _install_meta()
-            if meta is not None:
-                out["installMeta"] = meta
-            return out
+            return await build_doctor_report(
+                runtime,
+                tasks,
+                version=__version__,
+                provider=getattr(args, "provider", None),
+                include_app_checks=(command == "doctor"),
+                install_meta=_install_meta(),
+            )
 
         async def server_operation():
             if args.server_command == "ensure":

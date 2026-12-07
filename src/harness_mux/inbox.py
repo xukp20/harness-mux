@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 import copy
 from datetime import datetime, timezone
 import json
@@ -18,7 +18,19 @@ import uuid
 from .config import default_local_node_id, validate_doorbell_mode
 from .mail import closest_matches
 from .presence import PresenceStore, pid_namespace
-from .state import FileLock, append_jsonl, atomic_json, decode_jsonl, detect_network_fs, key, locked, private_dir, read_json
+from .state import (
+    FileLock,
+    append_jsonl,
+    atomic_json,
+    atomic_replace,
+    decode_jsonl,
+    detect_network_fs,
+    key,
+    locked,
+    open_shared_read,
+    private_dir,
+    read_json,
+)
 
 
 UNIX_DGRAM_SUPPORTED = os.name == "posix" and hasattr(socket, "AF_UNIX")
@@ -349,7 +361,7 @@ class InboxStore:
         path = self.events_path(channel)
         if not path.is_file():
             return
-        with path.open("rb") as stream:
+        with open_shared_read(path, mode="rb") as stream:
             for raw in stream:
                 parsed = decode_jsonl(raw)
                 if parsed is not None and isinstance(parsed.get("seq"), int):
@@ -367,7 +379,7 @@ class InboxStore:
         # Appends and trims preserve order. Recover an append that reached disk
         # before its metadata update by finding the last readable row.
         try:
-            stream = self.events_path(channel).open("rb")
+            stream = open_shared_read(self.events_path(channel), mode="rb")
         except FileNotFoundError:
             return high
         with stream:
@@ -472,7 +484,16 @@ class InboxStore:
         events_file = self.events_path(channel)
         if not events_file.is_file():
             return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
-        with FileLock(self.lock_path(channel), timeout=30, shared_fs=self.shared_fs):
+        lock_file = self.lock_path(channel)
+        if dry_run:
+            # Never create lock files or fail on read-only buses during a dry-run preview.
+            if lock_file.is_file() and os.access(lock_file, os.W_OK):
+                lock_ctx = FileLock(lock_file, timeout=30, shared_fs=self.shared_fs, create=False)
+            else:
+                lock_ctx = nullcontext()
+        else:
+            lock_ctx = FileLock(lock_file, timeout=30, shared_fs=self.shared_fs)
+        with lock_ctx:
             if not events_file.is_file():
                 return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
             old_size = events_file.stat().st_size
@@ -494,10 +515,11 @@ class InboxStore:
                         os.fsync(stream.fileno())
                     # Persist the high-watermark before discarding any rows.
                     atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": high, "updatedAt": time.time()})
-                    os.replace(tmp_name, events_file)
+                    atomic_replace(tmp_name, events_file)
                 finally:
                     if os.path.exists(tmp_name):
-                        os.unlink(tmp_name)
+                        with suppress(OSError):
+                            os.unlink(tmp_name)
             return {"channel": channel, "removedEvents": removed, "keptEvents": len(kept), "bytesFreed": bytes_freed}
 
     def read(

@@ -22,7 +22,7 @@ from .config import ConfigUsageError
 from .inbox import ConsumerBusyError, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
-from .runtime import Runtime, RuntimeFailure
+from .runtime import Runtime, RuntimeFailure, build_doctor_report
 from .state import FileLock, atomic_json, detect_network_fs, key, private_dir, read_json
 from .tasks import Tasks, TERMINAL, select_name
 from .transport import RpcError, TransportError
@@ -438,8 +438,9 @@ async def dispatch_rpc_request(
         state_dir=args.get("stateDir"),
         bus_dir=args.get("busDir"),
         require_binary=needs_binary,
-        bus_only=not needs_binary and (op.startswith(("inbox.", "mail.")) or op in {"wait", "commit", "bus.probe"}),
+        bus_only=not needs_binary and (op.startswith(("inbox.", "mail.")) or op in {"wait", "commit", "bus.probe", "ping"}),
         resolve_legacy_state=op == "commit" and not str(args.get("token") or "").strip().startswith("cmt-bus-"),
+        strict_socket_dir=(op != "doctor"),
     )
     tasks = Tasks(runtime)
 
@@ -480,45 +481,24 @@ async def dispatch_rpc_request(
                 with suppress(OSError):
                     probe_file.unlink()
             return {"found": isinstance(found, dict), "record": found, "busDir": str(runtime.bus_dir)}
-        raise ConfigUsageError("bus.probe requires mode 'write' or 'read'")
+        if args.get("mode") == "try_lock":
+            try:
+                with FileLock(lock_file, timeout=0, shared_fs=runtime.shared_bus):
+                    return {"acquired": True, "busDir": str(runtime.bus_dir)}
+            except TimeoutError:
+                return {"acquired": False, "busDir": str(runtime.bus_dir)}
+        raise ConfigUsageError("bus.probe requires mode 'write', 'read', or 'try_lock'")
 
     if op == "inventory":
         return await build_local_inventory(runtime, tasks)
 
     if op == "doctor":
-        rows = await runtime.status()
-        codex_net_fs = detect_network_fs(runtime.home)
-        state_net_fs = detect_network_fs(runtime.state)
-        out = {
-            "version": __version__,
-            "node": runtime.node_id,
-            "bus": runtime.bus_name,
-            "sharedBus": runtime.shared_bus,
-            "home": str(runtime.home),
-            "stateDirectory": str(runtime.state),
-            "busDirectory": str(runtime.bus_dir),
-            "stateSource": runtime.state_source,
-            "configFile": str(runtime.config_file),
-            "binary": runtime.binary,
-            "runtimeDirectory": str(runtime.run),
-            "inboxChannelCount": len(tasks.inboxes.known_channels()),
-            "mailScopes": tasks.mail.list_scopes(),
-            "servers": rows,
-        }
-        warnings: list[str] = []
-        if codex_net_fs:
-            warnings.append(
-                f"CODEX_HOME ({runtime.home}) is on network filesystem '{codex_net_fs}'; "
-                f"never share CODEX_HOME across concurrent hosts"
-            )
-        if state_net_fs and not runtime.shared_bus:
-            warnings.append(
-                f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}'; "
-                f"keep Layer 1 stateDir node-local and configure busDir separately for shared Layer 2"
-            )
-        if warnings:
-            out["warnings"] = warnings
-        return out
+        return await build_doctor_report(
+            runtime,
+            tasks,
+            version=__version__,
+            include_app_checks=True,
+        )
 
     if op == "server.status":
         rows = await runtime.status()
@@ -1066,7 +1046,7 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
         "busDir": ping.get("busDir"),
     }
     if probe_bus:
-        local_rt = Runtime(require_binary=False, **(local_options or {}))
+        local_rt = Runtime(require_binary=False, bus_only=True, **(local_options or {}))
         if not registry.is_same_bus(spec):
             out["busProbe"] = {
                 "ok": False,
@@ -1091,12 +1071,40 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
                     origin_node=registry.local_node_id,
                     timeout=15.0,
                 )
+                # Verify real cross-host lock exclusion while local node holds the lock.
+                lock_contention: bool | None = None
+                try:
+                    with FileLock(lock_path, timeout=10, shared_fs=True):
+                        lock_probe = await transport.call(
+                            "bus.probe",
+                            {"mode": "try_lock"},
+                            origin_node=registry.local_node_id,
+                            timeout=15.0,
+                        )
+                    lock_contention = not bool(lock_probe.get("acquired"))
+                except RemoteRpcError as lock_err:
+                    # Older remote nodes pre-v0.6.1 do not implement mode='try_lock'.
+                    if "try_lock" in str(lock_err) or "requires mode" in str(lock_err):
+                        lock_contention = None
+                    else:
+                        raise
                 with suppress(OSError):
                     probe_path.unlink(missing_ok=True)
+                bus_ok = bool(
+                    isinstance(local_seen, dict)
+                    and remote_seen.get("found")
+                    and (lock_contention is not False)
+                )
+                if lock_contention is False:
+                    warnings.append(
+                        f"Shared bus ({local_rt.bus_dir}) did not enforce cross-host POSIX file locking; "
+                        f"avoid concurrent writers on this mount or switch to NFSv4/CephFS with flock/lockf enabled"
+                    )
                 out["busProbe"] = {
-                    "ok": bool(isinstance(local_seen, dict) and remote_seen.get("found")),
+                    "ok": bus_ok,
                     "remoteToLocalVisible": isinstance(local_seen, dict),
                     "localToRemoteVisible": bool(remote_seen.get("found")),
+                    "crossHostLockContention": lock_contention,
                     "localBusDir": str(local_rt.bus_dir),
                     "remoteBusDir": ping.get("busDir"),
                 }

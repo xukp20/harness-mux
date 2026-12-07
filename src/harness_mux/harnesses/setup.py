@@ -12,7 +12,15 @@ import sys
 import tempfile
 import uuid
 
-from .base import INSTALL_NAME, create_skill_link, is_link, read_metadata, skill_source, skill_status
+from .base import (
+    INSTALL_NAME,
+    create_skill_link,
+    is_link,
+    read_metadata,
+    safe_link_target,
+    skill_source,
+    skill_status,
+)
 from ..config import ConfigUsageError
 from ..state import FileLock, atomic_json, private_dir
 
@@ -46,7 +54,7 @@ def _setup_plan(adapter, home: Path, bus: Path, with_async: bool) -> dict:
                 conflicts.append(row["path"] if status == "unrelated" else str(target / "SKILL.md"))
             else:
                 changes.append({"action": "link", "path": row["path"],
-                                "target": os.path.relpath(target, Path(row["path"]).parent)})
+                                "target": safe_link_target(target, Path(row["path"]).parent)})
         elif not row["expected"] and status == "wrong-harness":
             changes.append({"action": "remove", "path": row["path"]})
 

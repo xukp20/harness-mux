@@ -86,13 +86,36 @@ def is_link(path: Path) -> bool:
     return os.name == "nt" and os.path.lexists(path) and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
 
 
+def safe_link_target(target: Path, link_parent: Path) -> str:
+    """Prefer a relative symlink target, falling back to absolute across Windows drives."""
+    try:
+        return os.path.relpath(target, link_parent)
+    except ValueError:
+        return str(target.resolve())
+
+
 def create_skill_link(link: Path, target: Path) -> None:
     try:
-        link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=True)
+        link.symlink_to(safe_link_target(target, link.parent), target_is_directory=True)
     except OSError:
         if os.name != "nt":
             raise
-        # Junctions also work without Windows symlink privileges.
+        # Junctions also work without Windows symlink privileges. Pass paths via
+        # environment variables so PowerShell never misparses `&`, spaces, or quotes.
+        env = {**os.environ, "HMUX_LINK_SRC": str(link), "HMUX_LINK_DST": str(target.resolve())}
+        ps = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+        if ps:
+            result = subprocess.run(
+                [ps, "-NoProfile", "-NonInteractive", "-Command",
+                 "New-Item -ItemType Junction -Path $env:HMUX_LINK_SRC -Target $env:HMUX_LINK_DST | Out-Null"],
+                env=env, capture_output=True, text=True,
+            )
+            if result.returncode == 0:
+                return
+        # Fallback if PowerShell is unavailable (guard against cmd.exe metacharacters).
+        for raw in (str(link), str(target)):
+            if any(ch in raw for ch in ('&', '|', '<', '>', '^', '%', '\n', '\r')):
+                raise OSError(f"Cannot create Windows junction with cmd.exe metacharacters in path: {link}")
         result = subprocess.run(
             ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
             capture_output=True, text=True,
