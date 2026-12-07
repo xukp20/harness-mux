@@ -478,9 +478,10 @@ def test_legacy_presence_heartbeats_survive_ordinary_activity(tmp_path, monkeypa
     store = presence.PresenceStore(tmp_path, "host")
     instance = "pi:host:legacy"
     path = store.path(instance)
+    old_sock = tmp_path / "old.sock"
     atomic_json(path, {
         "instanceId": instance, "node": "host", "armed": True, "pid": 42, "pidNamespace": "old-sandbox",
-        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": ["/tmp/old.sock"],
+        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": [str(old_sock)],
         "armedAt": 550, "lastSeen": 950, "ttl": 300,
     })
     assert store.list_instances()[0]["armed"]
@@ -493,7 +494,7 @@ def test_legacy_presence_heartbeats_survive_ordinary_activity(tmp_path, monkeypa
         assert "listeners" not in touched
         assert touched["lastSeen"] == heartbeat and touched["activitySeen"] == now
         assert store.list_instances()[0]["armed"]
-        assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
+        assert list(store.doorbell_paths("coord")) == [old_sock]
 
     now = 2_061
     touched = store.touch("pi", instance_id=instance)
@@ -510,16 +511,17 @@ def test_converted_legacy_presence_preserves_owner_heartbeats_without_activity_e
     store = presence.PresenceStore(tmp_path, "host")
     instance = "pi:host:converted-legacy"
     path = store.path(instance)
+    old_sock = tmp_path / "old.sock"
     # Record converted into nested listeners format while an older waiter still owns it.
     atomic_json(path, {
         "instanceId": instance, "node": "host", "armed": True, "pid": 42, "pidNamespace": "old-sandbox",
-        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": ["/tmp/old.sock"],
+        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": [str(old_sock)],
         "armedAt": 550, "lastSeen": 960, "ttl": 300,
         "listeners": {
             "old-listener": {
                 "node": "host", "pid": 42, "pidNamespace": "old-sandbox", "ttl": 300,
                 "armedAt": 550, "listenerSeen": 950, "listenerChannels": ["coord"],
-                "socketPaths": ["/tmp/old.sock"],
+                "socketPaths": [str(old_sock)],
             },
         },
     })
@@ -532,7 +534,7 @@ def test_converted_legacy_presence_preserves_owner_heartbeats_without_activity_e
     assert touched["listeners"]["old-listener"]["listenerSeen"] == 1_200.0
     assert touched["activitySeen"] == 1_260.0
     assert store.list_instances()[0]["status"] == "armed"
-    assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
+    assert list(store.doorbell_paths("coord")) == [old_sock]
     # Subsequent ordinary activity without any legacy heartbeat must NOT extend TTL past 1200 + 300.
     now = 1_450.0
     store.touch("pi", instance_id=instance)

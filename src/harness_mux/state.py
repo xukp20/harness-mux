@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -47,10 +48,75 @@ def private_dir(path: Path) -> Path:
 
 
 _WIN_GENERIC_READ = 0x80000000
+_WIN_DELETE = 0x00010000
 _WIN_FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
 _WIN_OPEN_EXISTING = 3
 _WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+_WIN_FILE_RENAME_INFO_EX = 22
+_WIN_FILE_RENAME_POSIX_REPLACE = 0x00000001 | 0x00000002  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
 _WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def _windows_posix_rename(src: str | Path, dst: str | Path) -> bool:
+    """Atomically replace dst with src even while dst has open FILE_SHARE_DELETE readers."""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.SetFileInformationByHandle.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        str(src),
+        _WIN_DELETE,
+        _WIN_FILE_SHARE_ALL,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle is None or handle == _WIN_INVALID_HANDLE_VALUE:
+        return False
+    try:
+        target_utf16 = str(Path(dst).resolve()).encode("utf-16-le")
+
+        class _FILE_RENAME_INFO_EX(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("RootDirectory", wintypes.HANDLE),
+                ("FileNameLength", wintypes.DWORD),
+                ("FileName", ctypes.c_char * (len(target_utf16) + 2)),
+            ]
+
+        info = _FILE_RENAME_INFO_EX(
+            Flags=_WIN_FILE_RENAME_POSIX_REPLACE,
+            RootDirectory=None,
+            FileNameLength=len(target_utf16),
+            FileName=target_utf16 + b"\x00\x00",
+        )
+        return bool(
+            kernel32.SetFileInformationByHandle(
+                handle, _WIN_FILE_RENAME_INFO_EX, ctypes.byref(info), ctypes.sizeof(info)
+            )
+        )
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def open_shared_read(path: Path, mode: str = "rb", *, encoding: str | None = None):
@@ -98,9 +164,11 @@ def open_shared_read(path: Path, mode: str = "rb", *, encoding: str | None = Non
 
 
 def atomic_replace(src: str | Path, dst: str | Path) -> None:
-    """Replace dst with src, retrying brief Windows sharing violations."""
+    """Replace dst with src, using Windows POSIX rename semantics when dst has active readers."""
     if os.name != "nt":
         os.replace(src, dst)
+        return
+    if _windows_posix_rename(src, dst):
         return
     for attempt in range(10):
         try:
@@ -240,10 +308,14 @@ class FileLock:
             raise
 
     def _acquire_file(self, deadline):
-        # Shared-bus receipts also exclude v0.4.2's flock-only writers. On
-        # Linux NFS, flock is already emulated by a whole-file POSIX lock.
+        # Shared-bus receipts also exclude v0.4.2's flock-only writers on Linux.
+        # On macOS/BSD, flock and fcntl(F_SETLK) share the same kernel lock table
+        # (and taking both on the same fd conflicts with EAGAIN), so lockf alone
+        # already excludes flock writers. On Linux NFS, flock is emulated by POSIX locks.
         take_flock = not self.shared_fs or (
-            self.legacy_flock and os.name != "nt" and detect_network_fs(self.path) not in {"nfs", "nfs4"}
+            self.legacy_flock
+            and sys.platform.startswith("linux")
+            and detect_network_fs(self.path) not in {"nfs", "nfs4"}
         )
         while True:
             try:

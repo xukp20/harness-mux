@@ -74,24 +74,30 @@ def _resolve_windows_native_codex(wrapper: Path) -> Path | None:
             pkg_dir = openai_dir / pkg
             if not pkg_dir.is_dir():
                 continue
-            hits = sorted(
-                pkg_dir.glob("vendor/*/codex/codex.exe"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if hits:
-                return hits[0]
+            for pattern in ("vendor/*/bin/codex.exe", "vendor/*/codex/codex.exe"):
+                hits = sorted(
+                    pkg_dir.glob(pattern),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if hits:
+                    return hits[0]
             nested = pkg_dir / "node_modules" / "@openai"
             if nested.is_dir():
                 for nested_pkg in preferred_pkgs:
-                    nested_hits = sorted(
-                        (nested / nested_pkg).glob("vendor/*/codex/codex.exe"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    if nested_hits:
-                        return nested_hits[0]
+                    for pattern in ("vendor/*/bin/codex.exe", "vendor/*/codex/codex.exe"):
+                        nested_hits = sorted(
+                            (nested / nested_pkg).glob(pattern),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        if nested_hits:
+                            return nested_hits[0]
     return None
+
+
+def _is_windows_script_wrapper(path: Path) -> bool:
+    return path.suffix.lower() in {".cmd", ".bat", ".ps1"}
 
 
 def discover_binary(explicit: str | None = None, *, home: Path | None = None) -> str:
@@ -121,9 +127,15 @@ def discover_binary(explicit: str | None = None, *, home: Path | None = None) ->
     if not found:
         raise RuntimeFailure("Codex binary unavailable; use --binary or HMUX_CODEX_BINARY")
     if os.name == "nt":
-        native = _resolve_windows_native_codex(Path(found).absolute())
+        found_path = Path(found).absolute()
+        native = _resolve_windows_native_codex(found_path)
         if native is not None:
             return str(native)
+        if _is_windows_script_wrapper(found_path):
+            raise RuntimeFailure(
+                f"Resolved Codex on PATH is a Windows script wrapper ({found_path}) whose native codex.exe "
+                f"could not be located; pass --binary or HMUX_CODEX_BINARY pointing to native codex.exe"
+            )
     return found
 
 
@@ -462,8 +474,12 @@ class Runtime:
             rows.append({**asdict(await self.app()), "reachable": True, "kind": "app"})
         except (TransportError, RpcError, OSError):
             rows.append({"provider": self.default_provider, "socket": self.app_socket, "owned": False, "kind": "app", "reachable": False})
-        if self.run.is_dir() and (self.run_security is None or self.run_security.get("private", True)):
-            for path in sorted(self.run.glob("*.json")):
+        if self.run_security is None or self.run_security.get("private", True):
+            try:
+                record_paths = sorted(self.run.glob("*.json")) if self.run.is_dir() else []
+            except OSError:
+                record_paths = []
+            for path in record_paths:
                 try:
                     record = read_json(path)
                 except (OSError, ValueError):

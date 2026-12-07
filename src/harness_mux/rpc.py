@@ -23,7 +23,7 @@ from .inbox import ConsumerBusyError, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
 from .runtime import Runtime, RuntimeFailure, build_doctor_report
-from .state import FileLock, atomic_json, detect_network_fs, key, private_dir, read_json
+from .state import FileLock, atomic_json, detect_network_fs, key, locked, private_dir, read_json
 from .tasks import Tasks, TERMINAL, select_name
 from .transport import RpcError, TransportError
 
@@ -1058,12 +1058,12 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
                 await transport.call("bus.probe", {"mode": "write", "token": tok}, origin_node=registry.local_node_id, timeout=15.0)
                 probe_path = local_rt.bus_dir / ".bus-probe" / f"{tok}.json"
                 lock_path = local_rt.bus_dir / ".bus-probe" / "probe.lock"
-                with FileLock(lock_path, timeout=10, shared_fs=True):
+                async with locked(lock_path, timeout=10, shared_fs=True):
                     local_seen = read_json(probe_path)
                 # Reverse probe: write locally, read remotely + clean up.
                 tok2 = f"probe-{uuid.uuid4().hex[:10]}"
                 probe_path2 = local_rt.bus_dir / ".bus-probe" / f"{tok2}.json"
-                with FileLock(lock_path, timeout=10, shared_fs=True):
+                async with locked(lock_path, timeout=10, shared_fs=True):
                     atomic_json(probe_path2, {"token": tok2, "node": local_rt.node_id, "ts": time.time()})
                 remote_seen = await transport.call(
                     "bus.probe",
@@ -1074,7 +1074,7 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
                 # Verify real cross-host lock exclusion while local node holds the lock.
                 lock_contention: bool | None = None
                 try:
-                    with FileLock(lock_path, timeout=10, shared_fs=True):
+                    async with locked(lock_path, timeout=10, shared_fs=True):
                         lock_probe = await transport.call(
                             "bus.probe",
                             {"mode": "try_lock"},

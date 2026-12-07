@@ -160,7 +160,9 @@ async def test_inbox_cli_external_requires_sender_and_supports_list_ack(tmp_path
 
 @pytest.fixture
 def short_socket_root():
-    with tempfile.TemporaryDirectory(prefix="hmux-") as path:
+    # macOS $TMPDIR under /private/var/folders/... can exceed the 104-byte AF_UNIX limit.
+    base = "/tmp" if os.name != "nt" and Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="hmux-", dir=base) as path:
         yield Path(path).resolve()
 
 

@@ -41,6 +41,25 @@ class _ProxyWebSocket:
         self.events = deque()
         self.fragments: list[str] = []
         self.write_lock = asyncio.Lock()
+        self._stderr_tail = bytearray()
+        self._stderr_task: asyncio.Task | None = None
+
+    def start_stderr_drain(self):
+        if self.process is not None and self.process.stderr is not None and self._stderr_task is None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(), name="native-proxy-stderr")
+
+    async def _drain_stderr(self):
+        assert self.process is not None and self.process.stderr is not None
+        try:
+            while True:
+                chunk = await self.process.stderr.read(4096)
+                if not chunk:
+                    break
+                self._stderr_tail.extend(chunk)
+                if len(self._stderr_tail) > 2048:
+                    del self._stderr_tail[:-2048]
+        except (asyncio.CancelledError, OSError):
+            pass
 
     async def _send_event(self, event):
         async with self.write_lock:
@@ -52,14 +71,12 @@ class _ProxyWebSocket:
         if self.process is None:
             return ""
         parts: list[str] = []
-        if self.process.stderr is not None:
-            try:
-                raw = await asyncio.wait_for(self.process.stderr.read(1024), 0.2)
-            except (asyncio.TimeoutError, OSError):
-                raw = b""
-            text = raw.decode("utf-8", errors="replace").strip()
-            if text:
-                parts.append(text.splitlines()[-1][:240])
+        if self._stderr_task is not None and not self._stderr_task.done():
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(self._stderr_task), 0.1)
+        text = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
+        if text:
+            parts.append(text.splitlines()[-1][:240])
         if self.process.returncode is None:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.process.wait(), 0.2)
@@ -130,7 +147,12 @@ class _ProxyWebSocket:
             except asyncio.TimeoutError:
                 with suppress(ProcessLookupError):
                     self.process.kill()
-                await self.process.wait()
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.process.wait(), 1)
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._stderr_task
 
 
 class Rpc:
@@ -166,6 +188,7 @@ class Rpc:
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 ), self.timeout)
+                self._connection.start_stderr_drain()
                 await asyncio.wait_for(self._connection.handshake(), self.timeout)
             else:
                 from websockets.legacy.client import unix_connect

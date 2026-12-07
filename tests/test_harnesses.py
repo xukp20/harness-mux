@@ -91,7 +91,7 @@ def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, 
     patch = home / "cordis.patch.yml"
     patch.write_bytes(raw)
     (profiles / "headless/cordis.patch.yml").write_text(
-        f'- id: sandbox-policy\n  config: {{additionalWritableRoots: ["{bus}"]}}\n'
+        f'- id: sandbox-policy\n  config: {{additionalWritableRoots: [{json.dumps(str(bus))}]}}\n'
         '- id: tool-jobs\n  config: {maxConsecutiveWakes: 4}\n'
     )
     (profiles / "web/cordis.patch.yml").write_text(

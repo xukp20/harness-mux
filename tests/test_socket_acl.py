@@ -353,7 +353,7 @@ def test_windows_npm_wrapper_resolves_to_native_codex_exe(tmp_path: Path):
     npm_root.mkdir()
     wrapper = npm_root / "codex.cmd"
     wrapper.write_text("@ECHO off\nnode \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\n", encoding="utf-8")
-    native_exe = npm_root / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "codex" / "codex.exe"
+    native_exe = npm_root / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
     native_exe.parent.mkdir(parents=True)
     native_exe.write_bytes(b"MZ")
 
@@ -497,27 +497,12 @@ def test_real_windows_repairs_explicit_system_admins_rejects_junction_and_shares
     with pytest.raises(runtime.RuntimeFailure, match="junction"):
         runtime.private_socket_directory(junction)
 
-    # 3. Concurrent read_json + atomic_json must not hit sharing violations.
+    # 3. Atomic replace must succeed even while a long-lived reader holds open_shared_read open.
     shared_file = tmp_path / "concurrent.json"
     state.atomic_json(shared_file, {"seq": 0})
-    errors: list[Exception] = []
-    stop = threading.Event()
-
-    def reader():
-        while not stop.is_set():
-            try:
-                data = state.read_json(shared_file)
-                assert isinstance(data, dict)
-            except Exception as err:
-                errors.append(err)
-                break
-
-    t = threading.Thread(target=reader)
-    t.start()
-    try:
-        for i in range(1, 51):
-            state.atomic_json(shared_file, {"seq": i})
-    finally:
-        stop.set()
-        t.join(timeout=5)
-    assert errors == []
+    with state.open_shared_read(shared_file, mode="r", encoding="utf-8") as held_reader:
+        state.atomic_json(shared_file, {"seq": 42})
+        # The held handle still sees the original snapshot while new readers see the replacement.
+        assert json.load(held_reader) == {"seq": 0}
+        assert state.read_json(shared_file) == {"seq": 42}
+    assert state.read_json(shared_file) == {"seq": 42}
