@@ -330,12 +330,44 @@ async def test_released_epoch_fences_delayed_wait_without_invalidating_peek(tmp_
     assert store.load(consumer)["inboxes"]["coord"]["lastSeq"] == 1
 
 
+@pytest.mark.parametrize("active", [False, True])
+async def test_millisecond_epoch_can_follow_microsecond_epoch(tmp_path, active):
+    store = CursorStore(tmp_path, tmp_path / "run", node_id="remote")
+    milliseconds = 1_800_000_000_000
+    microseconds = milliseconds * 1_000
+
+    async def reject_replays():
+        for replay in (milliseconds, microseconds):
+            with pytest.raises(ConsumerBusyError, match="stale epoch"):
+                async with store.lease("lead", epoch=replay):
+                    pytest.fail("Equivalent epochs must be rejected in either unit")
+
+    if active:
+        async with store.lease("lead", epoch=microseconds):
+            await reject_replays()
+            async with store.lease("lead", epoch=milliseconds + 1_000):
+                pass
+    else:
+        async with store.lease("lead", epoch=microseconds):
+            pass
+        await reject_replays()
+        async with store.lease("lead", epoch=milliseconds + 1_000):
+            pass
+
+    meta = json.loads(store.lease_meta_path("lead").read_bytes())
+    assert meta["lastEpoch"] == milliseconds + 1_000
+    for replay in (milliseconds + 1_000, microseconds + 1_000_000):
+        with pytest.raises(ConsumerBusyError, match="stale epoch"):
+            async with store.lease("lead", epoch=replay):
+                pytest.fail("A replay must remain fenced after release")
+
+
 async def test_cross_node_wait_lease_epochs_increase_during_a_clock_tie(tmp_path, monkeypatch):
     config = tmp_path / "config.json"
     save_node_config("peer", {"target": "peer-host"}, config_path=config)
     registry = NodeRegistry.load(config_path=config, state_dir=tmp_path / "state")
-    clock = 1_800_000_000_000_001_000
-    monkeypatch.setattr(rpc_mod.time, "time_ns", lambda: clock)
+    clock = 1_800_000_000
+    monkeypatch.setattr(rpc_mod.time, "time", lambda: clock)
     monkeypatch.setattr(rpc_mod, "_last_lease_epoch", 0)
     delivered = []
 
@@ -354,9 +386,9 @@ async def test_cross_node_wait_lease_epochs_increase_during_a_clock_tie(tmp_path
         )
 
     await asyncio.gather(wait(), wait())
-    clock -= 100_000
+    clock -= 1
     await wait()
-    first = 1_800_000_000_000_001
+    first = 1_800_000_000_000
     assert sorted(delivered[:2]) == [first, first + 1]
     assert delivered[2] == first + 2
 

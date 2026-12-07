@@ -35,10 +35,9 @@ _last_lease_epoch = 0
 
 def _next_lease_epoch() -> int:
     global _last_lease_epoch
-    # Wall-clock microseconds keep the values comparable across processes and
-    # hosts. Fence ties and clock reversals between callers in this process.
+    # Keep the v0.4.x wire unit and fence clock ties within this process.
     with _lease_epoch_lock:
-        _last_lease_epoch = max(time.time_ns() // 1_000, _last_lease_epoch + 1)
+        _last_lease_epoch = max(int(time.time() * 1_000), _last_lease_epoch + 1)
         return _last_lease_epoch
 
 

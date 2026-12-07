@@ -207,10 +207,14 @@ class Runtime:
         lock_name = key(provider) + ".lock"
         async with AsyncExitStack() as locks:
             await locks.enter_async_context(locked(self.run / lock_name))
-            has_legacy = self._has_legacy_dir()
-            if has_legacy:
+
+            async def lock_legacy() -> bool:
+                if not self._has_legacy_dir():
+                    return False
                 await locks.enter_async_context(locked(self.legacy_run / lock_name))
-            yield has_legacy
+                return True
+
+            yield lock_legacy
 
     async def _legacy_service(self, provider: str) -> ManagedService | None:
         path = self.legacy_run / (key(provider) + ".json")
@@ -289,7 +293,7 @@ class Runtime:
         providers = self.config.get("model_providers", {})
         if provider != "openai" and provider not in providers:
             raise RuntimeFailure(f"Unknown native provider ID: {provider}")
-        async with self._provider_locks(provider) as has_legacy:
+        async with self._provider_locks(provider) as lock_legacy:
             record = self.record(provider)
             if record:
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
@@ -300,7 +304,7 @@ class Runtime:
                 except (TransportError, RpcError, OSError):
                     if self.process_matches(record):
                         raise RuntimeFailure(f"Managed {provider} process is alive but unreachable; inspect server status")
-            if has_legacy:
+            if await lock_legacy():
                 previous = await self._legacy_service(provider)
                 if previous is not None:
                     if not previous.reachable:
@@ -404,13 +408,13 @@ class Runtime:
             pass
         if provider == self.default_provider:
             raise RuntimeFailure("The default App server is never stopped by this tool")
-        async with self._provider_locks(provider) as has_legacy:
+        async with self._provider_locks(provider) as lock_legacy:
             record = self.record(provider)
             legacy = None
             if self.process_matches(record):
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
                 path = self.record_path(provider)
-            elif has_legacy and (legacy := await self._legacy_service(provider)) is not None:
+            elif await lock_legacy() and (legacy := await self._legacy_service(provider)) is not None:
                 ep, path, record = legacy.endpoint, legacy.record_path, legacy.record
                 if not legacy.reachable:
                     raise RuntimeFailure(f"Managed provider {provider} at {path} is unreachable; cannot check active tasks")

@@ -83,6 +83,10 @@ class PresenceStore:
         return self.root / f"{key(instance_id)}.json"
 
     @staticmethod
+    def _last_activity(record: dict) -> float:
+        return max(float(record.get("lastSeen") or 0), float(record.get("activitySeen") or 0))
+
+    @staticmethod
     def _listeners(record: dict) -> dict[str, dict]:
         listeners = record.get("listeners")
         if isinstance(listeners, dict):
@@ -131,6 +135,11 @@ class PresenceStore:
                 prev = read_json(record_path)
                 if not isinstance(prev, dict):
                     prev = {}
+                if not armed and prev.get("armed") and "listeners" not in prev:
+                    # Legacy waiters own the top-level heartbeat.
+                    prev["activitySeen"] = now
+                    atomic_json(record_path, prev)
+                    return prev
                 listeners = {identity: entry for identity, entry in self._listeners(prev).items()
                              if self._listener_alive(entry, now)}
                 identity_fields = {
@@ -267,7 +276,7 @@ class PresenceStore:
         for rec in self._records():
             if not rec.get("instanceId"):
                 continue
-            last_seen = float(rec.get("lastSeen") or 0.0)
+            last_seen = self._last_activity(rec)
             ttl = float(rec.get("ttl") or DEFAULT_PRESENCE_TTL)
             age = max(0.0, current_now - last_seen)
             status = "stale"
@@ -307,7 +316,7 @@ class PresenceStore:
             if isinstance(rec, dict):
                 if any(self._listener_alive(listener, now) for listener in self._listeners(rec).values()):
                     return None
-                last_seen = float(rec.get("lastSeen") or 0.0)
+                last_seen = self._last_activity(rec)
             else:
                 last_seen = path.stat().st_mtime
             return path.stat().st_size if last_seen < cutoff else None

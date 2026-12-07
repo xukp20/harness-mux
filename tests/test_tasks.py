@@ -79,6 +79,38 @@ async def test_v041_provider_endpoint_reused_only_with_verified_identity(legacy_
     assert not service.record_path("fixture").exists()
 
 
+@pytest.mark.parametrize("start", [False, True])
+async def test_healthy_current_provider_skips_contended_legacy_lock(legacy_provider, monkeypatch, start):
+    service, legacy_record, _, pid, fixture_process = legacy_provider
+    current_record = service.record_path("fixture")
+    current_socket = current_record.with_name(key("fixture")[:12] + ".sock")
+    atomic_json(current_record, {
+        "provider": "fixture", "socket": str(current_socket), "binary": sys.executable,
+        "owned": True, "pid": pid, "created": 123.0,
+    })
+    fixture_process.cmdline = lambda: ["codex", "app-server", f"unix://{current_socket}"]
+    real_locked = runtime_mod.locked
+    probed = []
+
+    def nonblocking_lock(path):
+        return real_locked(path, timeout=0)
+
+    async def probe(endpoint):
+        assert endpoint.socket == str(current_socket)
+        probed.append(endpoint.socket)
+        with pytest.raises(TimeoutError):
+            with FileLock(current_record.with_suffix(".lock"), timeout=0):
+                pytest.fail("Current record lock was released before probing")
+        return endpoint
+
+    monkeypatch.setattr(runtime_mod, "locked", nonblocking_lock)
+    monkeypatch.setattr(service, "_probe", probe)
+    with FileLock(legacy_record.with_suffix(".lock"), timeout=0):
+        endpoint = await service.endpoint("fixture", start=start)
+    assert endpoint.socket == str(current_socket) and endpoint.owned
+    assert probed == [str(current_socket)]
+
+
 @pytest.mark.parametrize("reachable", [True, False])
 async def test_legacy_status_catalog_and_safe_stop(legacy_provider, monkeypatch, reachable):
     service, record_path, socket_path, pid, fixture_process = legacy_provider

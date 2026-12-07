@@ -126,7 +126,7 @@ python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:c
 - **Disconnect cleanup & epoch leases**:
   - Remote `wait` watches `stdin` EOF via a lightweight daemon thread (identical on Linux, macOS, and Windows), immediately releasing doorbells and leases when SSH closes.
   - Consumer leases carry `{consumer, epoch, lastEpoch, node, pid}`. A higher epoch can preempt a held lease, and `lastEpoch` fences delayed requests with lower epochs after release.
-  - Repeated epochs are also rejected after release. Updated wait clients generate epochs at microsecond resolution. Upgrade wait initiators together when they use the same remote consumer identity, since older millisecond epochs fall below a newer consumer watermark.
+  - Repeated epochs are also rejected after release. Wait clients send millisecond timestamps with a per-process monotonic increment. Receivers compare those timestamps with persisted microsecond epochs from earlier builds on the same time scale.
 - **Uncertain transport (`delivery_unknown`)**:
   - Mutating commands always generate `requestId` locally before transport.
   - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can inspect or safely retry with the **same** `requestId`.

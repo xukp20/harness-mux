@@ -34,6 +34,15 @@ class InboxUsageError(ValueError):
     """Semantic validation error for inbox operations (maps to CLI exit code 2)."""
 
 
+def _epoch_is_newer(candidate: int, previous: int) -> bool:
+    """Compare wall-clock epochs across the millisecond and microsecond formats."""
+    if 10**11 <= candidate < 10**14 <= previous < 10**17:
+        candidate *= 1_000
+    elif 10**11 <= previous < 10**14 <= candidate < 10**17:
+        previous *= 1_000
+    return candidate > previous
+
+
 def validate_name(value: str, label: str) -> str:
     cleaned = (value or "").strip()
     if not cleaned or len(cleaned) > 128 or any(ord(ch) < 32 for ch in cleaned):
@@ -737,15 +746,17 @@ class CursorStore:
         async with locked(lock_path, timeout=15, shared_fs=self.shared_fs):
             existing = read_json(meta_path)
             last_epoch = None
+            ex_epoch = 0
             if isinstance(existing, dict):
-                last_epoch = max(int(existing.get("lastEpoch", existing.get("epoch") or 0)),
-                                 int(existing.get("epoch") or 0))
-                if epoch is not None and my_epoch <= last_epoch:
+                ex_epoch = int(existing.get("epoch") or 0)
+                last_epoch = int(existing.get("lastEpoch", ex_epoch))
+                if _epoch_is_newer(ex_epoch, last_epoch):
+                    last_epoch = ex_epoch
+                if epoch is not None and not _epoch_is_newer(my_epoch, last_epoch):
                     raise ConsumerBusyError(
                         f"Consumer '{consumer}' rejected stale epoch {my_epoch}; highest seen is {last_epoch}"
                     )
             if isinstance(existing, dict) and existing.get("active"):
-                ex_epoch = int(existing.get("epoch") or 0)
                 ex_node = existing.get("node")
                 ex_pid = existing.get("pid")
                 ex_boot = float(existing.get("bootTime") or 0.0)
@@ -761,7 +772,7 @@ class CursorStore:
                 if alive:
                     # Strictly higher explicit epoch from the same consumer cleanly preempts
                     # stale/orphaned leases after half-open network partitions.
-                    can_preempt = epoch is not None and my_epoch > ex_epoch
+                    can_preempt = epoch is not None and _epoch_is_newer(my_epoch, ex_epoch)
                     if not can_preempt:
                         raise ConsumerBusyError(
                             f"Consumer '{consumer}' is already locked by another wait process "
@@ -771,7 +782,7 @@ class CursorStore:
                 "consumer": consumer,
                 "leaseId": lease_id,
                 "epoch": my_epoch,
-                "lastEpoch": max(last_epoch, my_epoch) if last_epoch is not None else my_epoch,
+                "lastEpoch": my_epoch if last_epoch is None or _epoch_is_newer(my_epoch, last_epoch) else last_epoch,
                 "node": self.node_id,
                 "pid": os.getpid(),
                 "bootTime": my_boot,

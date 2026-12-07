@@ -470,21 +470,33 @@ def test_activity_does_not_extend_cross_namespace_listener_ttl(tmp_path, monkeyp
     assert not store.touch("pi", instance_id=listener["instanceId"])["listeners"]
 
 
-def test_legacy_presence_last_seen_retains_cross_namespace_listener(tmp_path, monkeypatch):
+def test_legacy_presence_heartbeats_survive_ordinary_activity(tmp_path, monkeypatch):
     now = 1_000.0
     monkeypatch.setattr(presence.time, "time", lambda: now)
     monkeypatch.setattr(presence, "pid_namespace", lambda: "outside")
     monkeypatch.setattr(presence.psutil, "pid_exists", lambda _pid: pytest.fail("cross-namespace PID lookup"))
     store = presence.PresenceStore(tmp_path, "host")
     instance = "pi:host:legacy"
-    atomic_json(store.path(instance), {
+    path = store.path(instance)
+    atomic_json(path, {
         "instanceId": instance, "node": "host", "armed": True, "pid": 42, "pidNamespace": "old-sandbox",
         "listenerId": "old-listener", "channels": ["coord"], "socketPaths": ["/tmp/old.sock"],
         "armedAt": 550, "lastSeen": 950, "ttl": 300,
     })
     assert store.list_instances()[0]["armed"]
+    for heartbeat in (1_220, 1_490, 1_760):
+        # The old waiter refreshes its original header after prior activity.
+        now = heartbeat
+        atomic_json(path, {**json.loads(path.read_bytes()), "lastSeen": heartbeat})
+        now = heartbeat + 60
+        touched = store.touch("pi", instance_id=instance)
+        assert "listeners" not in touched
+        assert touched["lastSeen"] == heartbeat and touched["activitySeen"] == now
+        assert store.list_instances()[0]["armed"]
+        assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
+
+    now = 2_061
     touched = store.touch("pi", instance_id=instance)
-    assert touched["lastSeen"] == now
-    assert touched["listeners"]["old-listener"]["listenerSeen"] == 950
-    assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
-    assert store.list_instances(now=1_251)[0]["status"] == "recent"
+    assert touched["lastSeen"] == 1_760 and touched["activitySeen"] == now
+    assert store.list_instances()[0]["status"] == "recent"
+    assert store.prune_stale(100)[0] == 0
