@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import re
 import time
 from typing import Iterable
 
-from .state import atomic_json, locked, private_dir, read_json
+from .state import append_jsonl, atomic_json, decode_jsonl, locked, private_dir, read_json
 
 
 DEFAULT_SCOPE = "default"
@@ -239,16 +238,10 @@ class MailStore:
         if not path.is_file():
             return []
         rows: list[dict] = []
-        with path.open("r", encoding="utf-8") as stream:
+        with path.open("rb") as stream:
             for raw in stream:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
+                parsed = decode_jsonl(raw)
+                if parsed is not None:
                     rows.append(parsed)
         return rows
 
@@ -298,12 +291,7 @@ class MailStore:
     @staticmethod
     def _append_jsonl(path: Path, records: list[dict]) -> None:
         private_dir(path.parent)
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as stream:
-            for record in records:
-                stream.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        append_jsonl(path, (json.dumps(record, ensure_ascii=False, separators=(",", ":")) for record in records))
 
     async def _register_reader_if_new(self, scope: str, reader: str) -> None:
         if reader in self._load_readers(scope):

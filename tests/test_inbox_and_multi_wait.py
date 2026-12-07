@@ -417,3 +417,133 @@ async def test_pagination_catchup_beyond_single_page(tmp_path):
     assert res["status"] == "events"
     assert res["events"][0]["turnId"] == "t5"
     assert tasks.cursors.load("c1")["threads"]["thr1"]["baselineTurnId"] == "t30"
+
+
+@pytest.mark.parametrize("tail", [b'{"seq":', b'{"summary":"\xf0\x9f', b""])
+async def test_inbox_recovers_truncated_jsonl_and_stale_metadata(tmp_path, monkeypatch, tail):
+    store = InboxStore(tmp_path, tmp_path / "run")
+    await store.push("coord", kind="done", summary="first")
+    meta = store.meta_path("coord")
+    old_meta = meta.read_bytes()
+    await store.push("coord", kind="done", summary="补" * 4000)
+    # Emulate a crash after log fsync and before metadata replacement.
+    meta.write_bytes(old_meta)
+    path = store.events_path("coord")
+    original = path.read_bytes()
+    path.write_bytes(original + tail if tail else original.rstrip(b"\n"))
+    with monkeypatch.context() as patcher:
+        def unexpected_read(_channel):
+            pytest.fail("Appending should read the JSONL tail, not parse the entire log")
+        patcher.setattr(store, "_read_lines", unexpected_read)
+        event = await store.push("coord", kind="done", summary="new")
+    assert event["seq"] == 3
+    rows, high = store.read("coord")
+    assert [row["seq"] for row in rows] == [1, 2, 3]
+    assert rows[-1]["summary"] == "new" and high == 3
+
+    calls = []
+    read_lines = store._read_lines
+    def count_reads(channel):
+        calls.append(channel)
+        return read_lines(channel)
+    monkeypatch.setattr(store, "_read_lines", count_reads)
+    assert store.trim_before("coord", time.time() + 1)["removedEvents"] == 3
+    assert calls == ["coord"]
+    assert (await store.push("coord", kind="done", summary="after trim"))["seq"] == 4
+
+
+async def test_preempted_ordinary_wait_cannot_deliver(tmp_path, monkeypatch):
+    tasks = Tasks(FakeRuntime(tmp_path, {}))
+    scanning = asyncio.Event()
+    read = InboxStore.read
+
+    def noticed_read(store, channel, **kwargs):
+        scanning.set()
+        return read(store, channel, **kwargs)
+
+    monkeypatch.setattr(InboxStore, "read", noticed_read)
+    pending = asyncio.create_task(tasks.wait_multi([], inboxes=["coord"], consumer="lead", timeout=0))
+    try:
+        await asyncio.wait_for(scanning.wait(), 2)
+        lease_file = tasks.cursors.lease_meta_path("lead")
+        epoch = json.loads(lease_file.read_text(encoding="utf-8"))["epoch"]
+        async with tasks.cursors.lease("lead", epoch=epoch + 1):
+            await tasks.inboxes.push("coord", kind="done", summary="handoff")
+            with pytest.raises(ConsumerBusyError, match="superseded"):
+                await asyncio.wait_for(pending, 2)
+        assert tasks.cursors.load("lead")["inboxes"] == {}
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize("peek", [False, True])
+async def test_superseded_wait_cannot_commit_and_rollback_cursor(tmp_path, peek):
+    turns = [{"id": "t2", "status": "completed", "items": []}]
+    rpc = FakeRpc({"thread": turns})
+    tasks = Tasks(FakeRuntime(tmp_path, {"p": FakeEndpoint("p", lambda: rpc)}))
+    row = {"id": "thread", "modelProvider": "p"}
+    await tasks.cursors.anchor_thread("lead", "thread", baseline_turn_id="t1")
+    callbacks, delivery_checks = [], []
+    result = await tasks.wait_multi(
+        [row], consumer="lead", lease_epoch=10, peek_only=peek, timeout=1,
+        commit_callbacks=callbacks, delivery_checks=delivery_checks,
+    )
+    assert result["events"][0]["turnId"] == "t2"
+    turns.insert(0, {"id": "t3", "status": "completed", "items": []})
+    await tasks.wait_multi([row], consumer="lead", lease_epoch=11, timeout=1)
+    with pytest.raises(ConsumerBusyError, match="superseded"):
+        delivery_checks[0]()
+    with pytest.raises(ConsumerBusyError, match="superseded"):
+        if peek:
+            await tasks.cursors.apply_commit(tasks.runtime.state, result["commitToken"])
+        else:
+            callbacks[0]()
+    assert tasks.cursors.load("lead")["threads"]["thread"]["baselineTurnId"] == "t3"
+
+
+@pytest.mark.parametrize("peek", [False, True])
+async def test_wait_merges_only_changes_whose_baseline_still_matches(tmp_path, monkeypatch, peek):
+    rpc = FakeRpc({"thread": [{"id": "t2", "status": "completed", "items": []}]})
+    tasks = Tasks(FakeRuntime(tmp_path, {"p": FakeEndpoint("p", lambda: rpc)}))
+    row = {"id": "thread", "modelProvider": "p"}
+    await tasks.cursors.anchor_thread("lead", "thread", baseline_turn_id="t1")
+    await tasks.inboxes.push("coord", kind="done", summary="keep")
+    read = InboxStore.read
+    first_scan = True
+
+    def defer_inbox_to_final_scan(store, channel, **kwargs):
+        nonlocal first_scan
+        if first_scan:
+            first_scan = False
+            return [], 0
+        return read(store, channel, **kwargs)
+
+    monkeypatch.setattr(InboxStore, "read", defer_inbox_to_final_scan)
+    callbacks = []
+    result = await tasks.wait_multi(
+        [row], inboxes=["coord"], consumer="lead", peek_only=peek, timeout=1, commit_callbacks=callbacks,
+    )
+    assert {event["source"] for event in result["events"]} == {"thread", "inbox"}
+    await tasks.cursors.anchor_thread("lead", "thread", baseline_turn_id="new-anchor", seen_item_counts={"t3": 2})
+    await tasks.cursors.ack_inbox("lead", "other", 9)
+    if peek:
+        await tasks.cursors.apply_commit(tasks.runtime.state, result["commitToken"])
+    else:
+        callbacks[0]()
+    cursor = tasks.cursors.load("lead")
+    assert cursor["threads"]["thread"]["baselineTurnId"] == "new-anchor"
+    assert cursor["threads"]["thread"]["seenItemCounts"] == {"t3": 2}
+    assert cursor["inboxes"] == {"coord": {"lastSeq": 1}, "other": {"lastSeq": 9}}
+
+
+async def test_infinite_inbox_wait_surfaces_watcher_exception_and_disarms(tmp_path, monkeypatch):
+    tasks = Tasks(FakeRuntime(tmp_path, {}))
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError("fixture inbox unreadable")
+
+    monkeypatch.setattr(InboxStore, "read", unreadable)
+    with pytest.raises(PermissionError, match="fixture inbox unreadable"):
+        await asyncio.wait_for(tasks.wait_multi([], inboxes=["coord"], actor="reader", timeout=0), 2)
+    assert tasks.presence.list_instances()[0]["armed"] is False

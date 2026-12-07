@@ -9,9 +9,10 @@ import time
 
 import pytest
 
-from codex_provider_runtime import cli
+from codex_provider_runtime import cli, gc as gc_mod
+from codex_provider_runtime.config import ConfigUsageError
 from codex_provider_runtime.gc import run_gc
-from codex_provider_runtime.inbox import InboxStore, MAX_INBOX_EVENT_BYTES
+from codex_provider_runtime.inbox import CursorStore, InboxStore, MAX_INBOX_EVENT_BYTES
 from codex_provider_runtime.mail import MAX_MAIL_BODY_BYTES, MailStore, MailUsageError
 from codex_provider_runtime.state import FileLock
 
@@ -438,7 +439,7 @@ async def test_gc_cleans_stale_receipts_watches_and_trims_inbox_preserving_seq(t
     with FileLock(rdir / "locked_ok.lock", timeout=1):
         dry = run_gc(state_dir, run_dir, max_age_days=14, trim_inbox_days=7, dry_run=True, now=now)
         assert dry["dryRun"] is True
-        assert dry["receiptsFilesRemoved"] == 2  # stale_ok.json + stale_ok.lock
+        assert dry["receiptsFilesRemoved"] == 1  # stale_ok.json
         assert dry["watchesFilesRemoved"] == 2  # dead_w.json + dead_w.log
         assert dry["inboxEventsTrimmed"] == 2
         assert dry["skippedActive"] >= 3  # stale_pending, locked_ok, live_w
@@ -447,7 +448,7 @@ async def test_gc_cleans_stale_receipts_watches_and_trims_inbox_preserving_seq(t
         applied = run_gc(state_dir, run_dir, max_age_days=14, trim_inbox_days=7, dry_run=False, now=now)
         assert applied["dryRun"] is False
         assert not (rdir / "stale_ok.json").exists()
-        assert not (rdir / "stale_ok.lock").exists()
+        assert (rdir / "stale_ok.lock").exists()
         assert (rdir / "stale_pending.json").exists()
         assert (rdir / "fresh_ok.json").exists()
         assert (rdir / "locked_ok.json").exists()
@@ -533,7 +534,7 @@ async def test_hydrogen_review_regressions(tmp_path):
     run_gc(state_dir, run_dir, max_age_days=0, trim_inbox_days=1, dry_run=False, now=now)
     assert pending_w.exists()
     assert (rdir / "corrupt.json").exists()
-    assert not zero_lock.exists()
+    assert zero_lock.stat().st_size == 0
 
     # Full inbox trim emptied jsonl but preserved high-watermark seq=1 -> next push gets seq=2!
     remaining, high = inboxes.read("trim-all")
@@ -564,3 +565,92 @@ def test_hydrogen_review_cli_regressions(tmp_path, monkeypatch, capsys):
     ]) == 2
     capsys.readouterr()
 
+
+
+@pytest.mark.parametrize("limit", ["--max-age-days", "--trim-inbox-days"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1"])
+def test_gc_rejects_invalid_days_without_touching_files(tmp_path, capsys, limit, value):
+    state = tmp_path / "state"
+    inboxes = InboxStore(state, tmp_path / "bell")
+    asyncio.run(inboxes.push("coord", kind="done", summary="keep"))
+    receipt = state / "receipts" / "receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"state":"succeeded"}', encoding="utf-8")
+    paths = [receipt, inboxes.events_path("coord"), inboxes.meta_path("coord")]
+    before = {path: path.read_bytes() for path in paths}
+    kwargs = {"max_age_days": 0, "trim_inbox_days": 0}
+    kwargs[limit[2:].replace("-", "_")] = float(value)
+    with pytest.raises(ConfigUsageError, match="finite and nonnegative"):
+        run_gc(state, tmp_path / "bell", **kwargs)
+    assert cli.main(["--state-dir", str(state), "gc", f"{limit}={value}"]) == 2
+    assert limit in json.loads(capsys.readouterr().err)["error"]
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+async def test_gc_preserves_contended_commit_lock(tmp_path):
+    cursors = CursorStore(tmp_path, tmp_path / "run")
+    async with cursors.lease("reader") as lease_id:
+        before = cursors.load("reader")
+        token = cursors.stage_commit(
+            tmp_path, "reader", lease_id, before, {**before, "inboxes": {"coord": {"lastSeq": 1}}},
+        )
+    record = tmp_path / "commits" / f"{token}.json"
+    lock_path = record.with_suffix(".lock")
+    with FileLock(lock_path):
+        inode = lock_path.stat().st_ino
+        apply = asyncio.create_task(cursors.apply_commit(tmp_path, token))
+        await asyncio.sleep(0.05)
+        assert not apply.done()
+        result = run_gc(tmp_path, tmp_path / "run", max_age_days=0, now=time.time() + 1)
+        assert result["commitsFilesRemoved"] == 0 and result["skippedActive"] == 1
+        assert lock_path.stat().st_ino == inode and record.is_file()
+    assert (await asyncio.wait_for(apply, timeout=2))["committed"] is True
+    result = run_gc(tmp_path, tmp_path / "run", max_age_days=0, now=time.time() + 1)
+    assert result["commitsFilesRemoved"] == 1 and not record.exists()
+    assert lock_path.stat().st_ino == inode
+
+
+def test_gc_rechecks_receipt_age_under_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    receipt = tmp_path / "receipts" / "receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"state":"succeeded"}', encoding="utf-8")
+    cutoff = time.time() - 300
+    os.utime(receipt, (cutoff - 1, cutoff - 1))
+    real_lock = gc_mod._cleanup_lock
+
+    @contextmanager
+    def refresh_before_lock(path, **kwargs):
+        with FileLock(path):
+            os.utime(receipt, (cutoff + 1, cutoff + 1))
+        with real_lock(path, **kwargs) as free:
+            yield free
+
+    monkeypatch.setattr(gc_mod, "_cleanup_lock", refresh_before_lock)
+    result = run_gc(tmp_path, tmp_path / "run", max_age_days=0, now=cutoff)
+    assert result["receiptsFilesRemoved"] == 0
+    assert receipt.is_file() and receipt.with_suffix(".lock").is_file()
+
+
+@pytest.mark.parametrize("tail", [b'{"id":', b'{"subject":"\xf0\x9f', b""])
+async def test_mail_append_and_ack_survive_truncated_jsonl(tmp_path, tail):
+    store = MailStore(tmp_path)
+    for subject in ["first", "second", "third"]:
+        result = await store.send(sender="writer", to=["reader"], allow_new=True, subject=subject)
+        if subject == "first":
+            messages = store.messages_path(None)
+            original = messages.read_bytes()
+            messages.write_bytes(original + tail if tail else original.rstrip(b"\n"))
+            assert result["message"]["id"] == "m-1"
+    assert [store.read_mail(mail_id=f"m-{seq}")["message"]["subject"] for seq in (1, 2, 3)] == [
+        "first", "second", "third",
+    ]
+    assert result["message"]["id"] == "m-3"
+
+    await store.ack(reader="reader", mail_id="m-1")
+    acks = store.acks_path(None)
+    original = acks.read_bytes()
+    acks.write_bytes(original + tail if tail else original.rstrip(b"\n"))
+    await store.ack(reader="reader", mail_id="m-2")
+    assert [ack["reader"] for ack in store.read_mail(mail_id="m-2")["acks"]] == ["reader"]

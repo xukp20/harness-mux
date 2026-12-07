@@ -9,7 +9,7 @@ import stat
 import pytest
 
 from codex_provider_runtime import cli
-from codex_provider_runtime.config import ConfigError, ConfigUsageError, resolve_state_dir
+from codex_provider_runtime.config import ConfigError, ConfigUsageError, load_user_config, resolve_state_dir
 from codex_provider_runtime.runtime import Runtime
 
 
@@ -103,14 +103,15 @@ def test_state_dir_precedence_and_shared_doorbell_run_dir(tmp_path: Path, monkey
     monkeypatch.setenv("CODEX_HOME", str(codex_home_a))
     monkeypatch.delenv("CPR_STATE_DIR", raising=False)
 
-    # Config wins over CODEX_HOME env var and keys Runtime.run by state_dir
+    # Config wins over CODEX_HOME for persistent state, and the bus is shared.
     rt_a = Runtime(require_binary=False)
     monkeypatch.setenv("CODEX_HOME", str(codex_home_b))
     rt_b = Runtime(require_binary=False)
     assert rt_a.state == cfg_state.resolve()
     assert rt_a.state_source == "config"
     assert rt_a.custom_state == str(cfg_state.resolve())
-    assert rt_a.run == rt_b.run  # Both agents share the exact same doorbell socket directory
+    assert rt_a.doorbell_dir == rt_b.doorbell_dir
+    assert rt_a.run != rt_b.run
 
     # Explicit --home isolates from global config.json (protects tests and --home overrides)
     res_home = resolve_state_dir(home=explicit_home)
@@ -130,6 +131,46 @@ def test_state_dir_precedence_and_shared_doorbell_run_dir(tmp_path: Path, monkey
     assert res_cli["stateSource"] == "cli"
     assert res_cli["effectiveStateDir"] == cli_state.resolve()
     assert res_cli["usingCustomState"] is True
+
+
+def test_explicit_shared_bus_isolates_managed_services(tmp_path, monkeypatch):
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(tmp_path / "config.json"))
+    bus = tmp_path / "bus"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home-a"))
+    first = Runtime(state_dir=tmp_path / "state-a", bus_dir=bus, require_binary=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home-b"))
+    second = Runtime(state_dir=tmp_path / "state-b", bus_dir=bus, require_binary=False)
+    assert first.doorbell_dir == second.doorbell_dir
+    assert first.run != second.run
+    assert first.doorbell_dir not in (first.run, second.run)
+    first.record_path("fixture-provider").write_text('{"owned": true}', encoding="utf-8")
+    assert second.record("fixture-provider") is None
+    other_bus = Runtime(state_dir=second.state, bus_dir=tmp_path / "other-bus", require_binary=False)
+    assert other_bus.run == second.run
+    assert other_bus.doorbell_dir != second.doorbell_dir
+
+
+def test_explicit_state_dir_isolates_configured_bus_and_loads_normalized_nodes(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({
+        "busDir": str(tmp_path / "configured"),
+        "bus": "shared",
+        "nodes": {"peer": {"target": " host ", "remoteOs": " POSIX ", "sshOptions": ["Port 22"]}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    monkeypatch.delenv("CPR_BUS_DIR", raising=False)
+    state = tmp_path / "isolated"
+    resolved = resolve_state_dir(state_dir=state)
+    assert resolved["effectiveBusDir"] == state
+    assert resolved["busSource"] == "state" and not resolved["sharedBus"]
+    assert resolved["configuredBusDir"] == str(tmp_path / "configured")
+    _, loaded, _ = load_user_config(cfg)
+    assert resolved["nodes"] == loaded["nodes"] == {
+        "peer": {"transport": "ssh", "target": "host", "remoteOs": "posix", "sshOptions": ["Port=22"]},
+    }
+    monkeypatch.setenv("CPR_BUS_DIR", str(tmp_path / "env"))
+    assert resolve_state_dir(state_dir=state)["effectiveBusDir"] == tmp_path / "env"
+    assert resolve_state_dir(state_dir=state, bus_dir=tmp_path / "explicit")["effectiveBusDir"] == tmp_path / "explicit"
 
 
 def test_config_validation_and_corrupt_config_handling(tmp_path: Path, monkeypatch, capsys):

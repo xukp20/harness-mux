@@ -1,4 +1,5 @@
 """Installation fixtures use temporary homes and never invoke network pip."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +17,56 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('cpr_install', ROOT / 'scripts/install.py')
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+
+from codex_provider_runtime import config
+
+
+def test_config_and_installer_serialize_updates_with_node_add(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    writing = Event()
+    release = Event()
+    installers_read = Event()
+    node_loaded = Event()
+    write_config = config._write_config_file
+    load_existing = installer.load_existing_config
+    load_config = config._load_config_file
+
+    def blocked_write(path, data):
+        if "bus" in data and "nodes" not in data:
+            writing.set()
+            assert release.wait(5)
+        write_config(path, data)
+
+    def installer_read(path):
+        installers_read.set()
+        return load_existing(path)
+
+    def node_read(path, **kwargs):
+        if writing.is_set():
+            node_loaded.set()
+        return load_config(path, **kwargs)
+
+    monkeypatch.setattr(config, "_write_config_file", blocked_write)
+    monkeypatch.setattr(installer, "load_existing_config", installer_read)
+    monkeypatch.setattr(config, "_load_config_file", node_read)
+    with ThreadPoolExecutor(3) as pool:
+        setting = pool.submit(config.save_config_fields, bus="lab", config_path=cfg)
+        try:
+            assert writing.wait(5)
+            installing = pool.submit(installer.write_state_dir_config, tmp_path / "state", cfg)
+            adding = pool.submit(config.save_node_config, "peer", {"target": "host"}, cfg)
+            assert not installers_read.wait(0.1)
+            assert not node_loaded.is_set()
+        finally:
+            release.set()
+        for change in (setting, installing, adding):
+            change.result(timeout=5)
+    assert (tmp_path / "config.json.lock").is_file()
+    assert json.loads(cfg.read_text(encoding="utf-8")) == {
+        "bus": "lab",
+        "stateDir": str(tmp_path / "state"),
+        "nodes": {"peer": {"transport": "ssh", "target": "host", "remoteOs": "auto"}},
+    }
 
 
 class InstallTests(unittest.TestCase):

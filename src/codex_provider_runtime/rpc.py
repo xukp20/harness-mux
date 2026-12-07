@@ -90,11 +90,18 @@ def _format_remote_command(spec: NodeSpec) -> str:
     return " ".join(shlex.quote(tok) for tok in tokens)
 
 
-def _control_path_for(target: str) -> str:
+def _control_path_for(spec: NodeSpec) -> str:
     base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
     ctrl_dir = private_dir(base / f"cpr-ssh-{os.getuid() if hasattr(os, 'getuid') else 'u'}")
+    options = []
+    for option in spec.ssh_options:
+        name, value = option.split("=", 1) if "=" in option else option.split(None, 1)
+        options.append((name.strip().casefold(), value.strip()))
+    # Preserve relative order for repeated keys, including IdentityFile and first-value-wins options.
+    options.sort(key=lambda pair: pair[0])
+    identity = json.dumps([spec.target, options], separators=(",", ":"))
     # Keep Unix ControlPath short (<104 bytes on macOS).
-    return str(ctrl_dir / f"cm-{key(target)[:12]}.sock")
+    return str(ctrl_dir / f"cm-{key(identity)[:12]}.sock")
 
 
 def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None) -> list[str]:
@@ -113,7 +120,7 @@ def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool
         argv.extend([
             "-o", "ControlMaster=auto",
             "-o", "ControlPersist=60s",
-            "-o", f"ControlPath={_control_path_for(spec.target)}",
+            "-o", f"ControlPath={_control_path_for(spec)}",
         ])
     for opt in spec.ssh_options:
         argv.extend(["-o", opt])
@@ -207,7 +214,7 @@ class SshTransport:
         origin_node: str | None = None,
         external: bool = False,
         mutating: bool = False,
-        timeout: float = 60.0,
+        timeout: float | None = 60.0,
     ) -> dict[str, Any]:
         envelope = self._build_envelope(
             op,
@@ -389,6 +396,8 @@ async def dispatch_rpc_request(
     envelope: dict[str, Any],
     *,
     cancel_event: asyncio.Event | None = None,
+    commit_callbacks: list | None = None,
+    delivery_checks: list | None = None,
 ) -> dict[str, Any]:
     """Execute a single validated RPC envelope locally on the receiving node."""
     proto = envelope.get("protoVersion")
@@ -626,6 +635,8 @@ async def dispatch_rpc_request(
             actor=sender,
             timeout=float(args.get("timeout", 3600)),
             idle_timeout=float(args.get("idleTimeout", 0)),
+            commit_callbacks=commit_callbacks,
+            delivery_checks=delivery_checks,
         )
         res["node"] = runtime.node_id
         return res
@@ -789,15 +800,29 @@ async def run_rpc_stdio() -> int:
         cancel_event = asyncio.Event()
         _start_stdin_eof_watcher(asyncio.get_running_loop(), cancel_event)
 
+    error_stream = sys.stdout
     try:
-        result = await dispatch_rpc_request(envelope, cancel_event=cancel_event)
-        print(json.dumps({"ok": True, "protoVersion": PROTO_VERSION, "result": result}, ensure_ascii=True), flush=True)
+        commit_callbacks: list = []
+        delivery_checks: list = []
+        result = await dispatch_rpc_request(
+            envelope, cancel_event=cancel_event, commit_callbacks=commit_callbacks, delivery_checks=delivery_checks,
+        )
+        output = json.dumps({"ok": True, "protoVersion": PROTO_VERSION, "result": result}, ensure_ascii=True)
+        for check in delivery_checks:
+            check()
+        # Post-delivery errors belong on stderr so the RPC still has one response.
+        error_stream = sys.stderr
+        print(output, flush=True)
+        for commit in commit_callbacks:
+            commit()
         return 0
     except (ConfigUsageError, ConsumerBusyError, MailUsageError, InboxUsageError) as error:
-        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 2}, ensure_ascii=True), flush=True)
+        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 2}, ensure_ascii=True),
+              file=error_stream, flush=True)
         return 2
     except Exception as error:
-        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 1}, ensure_ascii=True), flush=True)
+        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 1}, ensure_ascii=True),
+              file=error_stream, flush=True)
         return 1
 
 
@@ -818,6 +843,9 @@ async def wait_across_nodes(
     sender: str | None,
     external: bool,
     commit_callbacks: list | None,
+    peek: bool = False,
+    provider: str | None = None,
+    delivery_checks: list | None = None,
 ) -> dict[str, Any]:
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
@@ -825,9 +853,10 @@ async def wait_across_nodes(
     remote_consumer = registry.qualify_sender(consumer) if consumer else None
     qualified_sender = registry.qualify_sender(sender) if sender else None
 
-    async def _run_local() -> tuple[str, dict[str, Any], list]:
+    async def _run_local() -> tuple[str, dict[str, Any], list, list]:
         assert local_tasks is not None
         local_commits: list = []
+        local_checks: list = []
         res = await local_tasks.wait_multi(
             local_rows,
             inboxes=local_inboxes,
@@ -836,21 +865,24 @@ async def wait_across_nodes(
             marker_mode=marker_mode,
             consumer=consumer,
             no_advance=no_advance,
+            peek_only=peek,
             lease_epoch=lease_epoch if consumer else None,
             cancel_event=cancel_event,
             actor=sender,
             timeout=timeout,
             idle_timeout=idle_timeout,
             commit_callbacks=local_commits,
+            delivery_checks=local_checks,
         )
-        return registry.local_node_id, res, local_commits
+        return registry.local_node_id, res, local_commits, local_checks
 
-    async def _run_remote(node_name: str, spec: NodeSpec, buckets: dict[str, list[str]]) -> tuple[str, dict[str, Any], list]:
+    async def _run_remote(node_name: str, spec: NodeSpec, buckets: dict[str, list[str]]) -> tuple[str, dict[str, Any], list, list]:
         transport = SshTransport(spec)
         res = await transport.call_wait(
             {
                 "thread": buckets["threads"],
                 "name": buckets["names"],
+                "provider": provider,
                 "inbox": buckets["inboxes"],
                 "inboxKind": inbox_kinds,
                 "wakeOnMarker": markers,
@@ -870,7 +902,7 @@ async def wait_across_nodes(
         )
         remote_commits: list = []
         token = res.get("commitToken")
-        if token and not no_advance:
+        if token and not no_advance and not peek:
             def _commit_remote():
                 # Run after local stdout flush (at-least-once + event-id dedup).
                 with suppress(Exception):
@@ -884,7 +916,7 @@ async def wait_across_nodes(
                         )
                     )
             remote_commits.append(_commit_remote)
-        return node_name, res, remote_commits
+        return node_name, res, remote_commits, []
 
     coro_tasks: list[asyncio.Task] = []
     if local_rows or local_inboxes:
@@ -893,7 +925,7 @@ async def wait_across_nodes(
         spec = registry.get(node_name)
         coro_tasks.append(asyncio.create_task(_run_remote(node_name, spec, buckets), name=f"wait-node-{node_name}"))
 
-    winner: tuple[str, dict[str, Any], list] | None = None
+    winner: tuple[str, dict[str, Any], list, list] | None = None
     pending: set[asyncio.Task] = set(coro_tasks)
     errors: list[dict[str, Any]] = []
     try:
@@ -904,11 +936,9 @@ async def wait_across_nodes(
                 if exc is not None:
                     errors.append({"task": task.get_name(), "error": str(exc)})
                     continue
-                node_name, res, commits = task.result()
-                if res.get("status") == "events" and res.get("events"):
-                    winner = (node_name, res, commits)
-                    cancel_event.set()
-                    break
+                branch = task.result()
+                if winner is None and branch[1].get("status") == "events" and branch[1].get("events"):
+                    winner = branch
             if winner is not None:
                 break
     finally:
@@ -920,13 +950,18 @@ async def wait_across_nodes(
                 await task
 
     if winner is not None:
-        node_name, res, commits = winner
+        node_name, res, commits, checks = winner
         tagged_events = [{**ev, "node": ev.get("node") or node_name} for ev in res.get("events") or []]
+        if delivery_checks is not None:
+            delivery_checks.extend(checks)
+        else:
+            for check in checks:
+                await asyncio.to_thread(check)
         if commit_callbacks is not None:
             commit_callbacks.extend(commits)
         else:
             for cb in commits:
-                cb()
+                await asyncio.to_thread(cb)
         out = {
             "status": "events",
             "worst": res.get("worst", "info"),
@@ -935,15 +970,18 @@ async def wait_across_nodes(
             "threads": res.get("threads") or {},
             "cursor": {
                 "consumer": consumer,
-                "advanced": bool(consumer and not no_advance),
+                "advanced": bool(consumer and not no_advance and not peek),
                 "twoPhaseCommit": node_name != registry.local_node_id,
+                **({"peek": True} if peek else {}),
             },
         }
+        if peek and res.get("commitToken"):
+            out["commitToken"] = res["commitToken"]
         if errors:
             out["nodeErrors"] = errors
         return out
 
-    if errors and not coro_tasks:
+    if errors and len(errors) == len(coro_tasks):
         raise TransportError(errors[0]["error"])
     out = {
         "status": "timeout",

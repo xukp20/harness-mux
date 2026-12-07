@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager, suppress
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -52,8 +53,8 @@ class Tasks:
         self.runtime = runtime
 
     @property
-    def _run_dir(self) -> Path:
-        return getattr(self.runtime, "run", self.runtime.state / "run")
+    def _doorbell_dir(self) -> Path:
+        return getattr(self.runtime, "doorbell_dir", getattr(self.runtime, "run", self.runtime.state / "run"))
 
     @property
     def _bus_dir(self) -> Path:
@@ -69,11 +70,11 @@ class Tasks:
 
     @property
     def inboxes(self) -> InboxStore:
-        return InboxStore(self._bus_dir, self._run_dir, shared_fs=self._shared_bus)
+        return InboxStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus)
 
     @property
     def cursors(self) -> CursorStore:
-        return CursorStore(self._bus_dir, self._run_dir, shared_fs=self._shared_bus, node_id=self._node_id)
+        return CursorStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus, node_id=self._node_id)
 
     @property
     def mail(self) -> MailStore:
@@ -435,6 +436,7 @@ class Tasks:
         disconnect_grace: float = 15.0,
         poll_interval: float = 0.5,
         commit_callbacks: list | None = None,
+        delivery_checks: list | None = None,
     ) -> dict:
         unique_rows: list[dict] = []
         seen_tids: set[str] = set()
@@ -449,8 +451,8 @@ class Tasks:
         @asynccontextmanager
         async def maybe_lease():
             if consumer:
-                async with self.cursors.lease(consumer, epoch=lease_epoch):
-                    yield
+                async with cursors.lease(consumer, epoch=lease_epoch) as lease_id:
+                    yield lease_id
             else:
                 yield
 
@@ -458,7 +460,7 @@ class Tasks:
         async def maybe_doorbell():
             if channels:
                 async with InboxDoorbell(
-                    self._run_dir,
+                    self._doorbell_dir,
                     self._bus_dir,
                     channels,
                     poll_interval=poll_interval,
@@ -468,14 +470,17 @@ class Tasks:
             else:
                 yield None
 
-        async with maybe_lease():
-            working_cursor = self.cursors.load(consumer) if consumer else {"consumer": None, "inboxes": {}, "threads": {}}
+        cursors = self.cursors
+        async with maybe_lease() as lease_id:
+            baseline_cursor = cursors.load(consumer) if consumer else {"consumer": None, "inboxes": {}, "threads": {}}
+            working_cursor = copy.deepcopy(baseline_cursor)
             thread_states: dict[str, dict] = {}
             for row in unique_rows:
                 tid = row["id"]
                 existing = working_cursor["threads"].get(tid)
                 if isinstance(existing, dict):
                     state = {
+                        **existing,
                         "baselineTurnId": existing.get("baselineTurnId"),
                         "seenItemCounts": dict(existing.get("seenItemCounts") or {}),
                         "ackedState": existing.get("ackedState"),
@@ -793,8 +798,10 @@ class Tasks:
 
             async with maybe_doorbell() as bell:
                 presence_agent = actor or consumer
+                presence = self.presence
+                listener = None
                 if presence_agent or channels:
-                    self.presence.touch(
+                    listener = presence.touch(
                         presence_agent,
                         channels=channels,
                         armed=True,
@@ -816,6 +823,13 @@ class Tasks:
                     watcher_tasks.append(asyncio.create_task(
                         watch_provider_group(provider, group_rows), name=f"wait-provider-{provider}",
                     ))
+
+                def wake_on_failure(task):
+                    if not task.cancelled() and task.exception() is not None:
+                        wake_event.set()
+
+                for task in watcher_tasks:
+                    task.add_done_callback(wake_on_failure)
                 try:
                     rem = remaining_time()
                     if rem is None:
@@ -823,18 +837,21 @@ class Tasks:
                     elif rem > 0:
                         with suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(wake_event.wait(), timeout=rem)
-                    if wake_event.is_set() and channels and not (cancel_event and cancel_event.is_set()):
-                        scan_inboxes()
                 finally:
                     for task in watcher_tasks:
                         task.cancel()
-                    for task in watcher_tasks:
-                        with suppress(asyncio.CancelledError):
-                            await task
-                    if presence_agent or channels:
-                        self.presence.disarm()
+                    try:
+                        results = await asyncio.gather(*watcher_tasks, return_exceptions=True)
+                    finally:
+                        if listener is not None:
+                            presence.disarm(listener["instanceId"], listener_id=listener["listenerId"])
+                for result in results:
+                    if isinstance(result, Exception):
+                        raise result
+                if channels and not (cancel_event and cancel_event.is_set()):
+                    scan_inboxes()
 
-            for st in working_cursor["threads"].values():
+            for st in thread_states.values():
                 st.pop("_uninitialized", None)
 
             if cancel_event is not None and cancel_event.is_set() and not events:
@@ -847,21 +864,29 @@ class Tasks:
                 }
 
             def commit():
-                if consumer and not no_advance and not peek_only and events:
-                    self.cursors.save_sync(consumer, working_cursor)
+                cursors.commit_changes(consumer, lease_id, baseline_cursor, working_cursor)
+
+            def check_delivery():
+                cursors.verify_lease(consumer, lease_id)
 
             if events:
                 severities = {e.get("severity", "info") for e in events}
                 worst = "error" if "error" in severities else ("warning" if "warning" in severities else "info")
                 commit_token = None
-                if peek_only:
-                    if consumer and not no_advance:
-                        commit_token = self.cursors.stage_commit(self.runtime.state, consumer, working_cursor)
-                else:
-                    if commit_callbacks is not None:
-                        commit_callbacks.append(commit)
+                if consumer:
+                    if peek_only and not no_advance:
+                        commit_token = await asyncio.to_thread(
+                            cursors.stage_commit, self.runtime.state, consumer, lease_id, baseline_cursor, working_cursor,
+                        )
                     else:
-                        commit()
+                        await asyncio.to_thread(check_delivery)
+                    if delivery_checks is not None:
+                        delivery_checks.append(check_delivery)
+                    if not peek_only and not no_advance:
+                        if commit_callbacks is not None:
+                            commit_callbacks.append(commit)
+                        else:
+                            await asyncio.to_thread(commit)
                 out = {
                     "status": "events",
                     "worst": worst,
@@ -946,18 +971,23 @@ class Tasks:
         path = self.runtime.state/"watches"/(job_id+".json")
         with FileLock(path.with_suffix(".launch.lock")):
             previous = read_json(path)
-            if previous:
+            if previous and not previous.get("launchFailed"):
                 return {"watchId": job_id, "watchState": previous["state"], "watchFile": str(path)}
-            atomic_json(path, {"state": "pending", "source": source, "destination": destination,
+            job = {"state": "pending", "source": source, "destination": destination,
                 "turnId": turn_id, "requestId": request_id+":reply", "timeout": timeout,
                 "home": str(self.runtime.home), "stateDir": getattr(self.runtime, "custom_state", None),
-                "binary": self.runtime.binary, "appSocket": self.runtime.app_socket})
+                "binary": self.runtime.binary, "appSocket": self.runtime.app_socket}
+            atomic_json(path, job)
             kwargs = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
             source_root = Path(__file__).resolve().parents[2]
             env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(source_root/"src"), str(source_root/"runtime-deps")])}
-            with path.with_suffix(".log").open("ab") as log:
-                process = subprocess.Popen([sys.executable, "-m", "codex_provider_runtime.cli", "_watch", str(path)],
-                    env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
+            try:
+                with path.with_suffix(".log").open("ab") as log:
+                    process = subprocess.Popen([sys.executable, "-m", "codex_provider_runtime.cli", "_watch", str(path)],
+                        env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
+            except (OSError, ValueError) as error:
+                atomic_json(path, {**job, "state": "failed", "launchFailed": True, "error": str(error)})
+                raise
             return {"watchId": job_id, "watchState": "pending", "watchPid": process.pid, "watchFile": str(path)}
 
 

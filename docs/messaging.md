@@ -101,7 +101,7 @@ cpr mail ack --as perf-data --scope lean --through 14 --broadcast-only
 
 ## Online Wake Channels (`cpr inbox` + `wait --inbox`)
 
-Each channel is stored under `<state_dir>/inboxes/` as 3 fixed files (`.jsonl`, `.meta.json`, `.lock`), paired with transient `AF_UNIX` `SOCK_DGRAM` doorbells in `/tmp/cpr-<hash>/` (with automatic stat-polling fallback on Windows).
+Each channel is stored under `<bus_dir>/inboxes/` as 3 fixed files (`.jsonl`, `.meta.json`, `.lock`), paired with transient `AF_UNIX` `SOCK_DGRAM` doorbells in `/tmp/cpr-b<hash>/` (with automatic stat-polling fallback on Windows).
 
 ```bash
 # Arm a zero-polling background listener (single-owner consumer lease; duplicate waiter exits 2)

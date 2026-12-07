@@ -14,7 +14,7 @@ import time
 import uuid
 
 from .mail import closest_matches
-from .state import FileLock, atomic_json, key, locked, private_dir, read_json
+from .state import FileLock, append_jsonl, atomic_json, decode_jsonl, key, locked, private_dir, read_json
 
 
 UNIX_DGRAM_SUPPORTED = os.name != "nt" and hasattr(socket, "AF_UNIX")
@@ -280,26 +280,39 @@ class InboxStore:
         if not path.is_file():
             return []
         rows: list[dict] = []
-        with path.open("r", encoding="utf-8") as stream:
+        with path.open("rb") as stream:
             for raw in stream:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict) and isinstance(parsed.get("seq"), int):
+                parsed = decode_jsonl(raw)
+                if parsed is not None and isinstance(parsed.get("seq"), int):
                     rows.append(parsed)
         return rows
 
-    def latest_seq(self, channel: str) -> int:
-        channel = validate_name(channel, "channel")
+    def _meta_seq(self, channel: str) -> int:
         meta = read_json(self.meta_path(channel), {}) or {}
-        high = int(meta.get("lastSeq") or 0)
-        rows = self._read_lines(channel)
-        if rows:
-            high = max(high, max(r["seq"] for r in rows))
+        return int(meta.get("lastSeq") or 0)
+
+    def latest_seq(self, channel: str) -> int:
+        high = self._meta_seq(channel)
+        # Appends and trims preserve order. Recover an append that reached disk
+        # before its metadata update by finding the last readable row.
+        try:
+            stream = self.events_path(channel).open("rb")
+        except FileNotFoundError:
+            return high
+        with stream:
+            pos = stream.seek(0, os.SEEK_END)
+            partial = b""
+            while pos:
+                end = pos
+                pos = max(0, end - 8192)
+                stream.seek(pos)
+                lines = (stream.read(end - pos) + partial).split(b"\n")
+                if pos:
+                    partial = lines.pop(0)
+                for raw in reversed(lines):
+                    row = decode_jsonl(raw)
+                    if row is not None and isinstance(row.get("seq"), int):
+                        return max(high, row["seq"])
         return high
 
     async def push(
@@ -358,12 +371,7 @@ class InboxStore:
                 raise InboxUsageError(
                     f"Inbox event exceeds {MAX_INBOX_EVENT_BYTES} bytes; write large content to a workspace file and pass --details-path instead"
                 )
-            events_file = self.events_path(channel)
-            fd = os.open(str(events_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as stream:
-                stream.write(serialized + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+            append_jsonl(self.events_path(channel), [serialized])
             atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": seq, "updatedAt": now})
         notified = poke_doorbells(self.run_dir, channel)
         result = {**record, "notifiedListeners": notified}
@@ -382,7 +390,7 @@ class InboxStore:
                 return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
             old_size = events_file.stat().st_size
             rows = self._read_lines(channel)
-            high = self.latest_seq(channel)
+            high = max(self._meta_seq(channel), max((row["seq"] for row in rows), default=0))
             kept = [row for row in rows if float(row.get("ts") or 0) >= cutoff_ts]
             removed = len(rows) - len(kept)
             if removed <= 0:
@@ -397,12 +405,12 @@ class InboxStore:
                         stream.write(rendered)
                         stream.flush()
                         os.fsync(stream.fileno())
+                    # Persist the high-watermark before discarding any rows.
+                    atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": high, "updatedAt": time.time()})
                     os.replace(tmp_name, events_file)
                 finally:
                     if os.path.exists(tmp_name):
                         os.unlink(tmp_name)
-                # Ensure meta.json retains the monotonic high-watermark even if all lines were trimmed.
-                atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": high, "updatedAt": time.time()})
             return {"channel": channel, "removedEvents": removed, "keptEvents": len(kept), "bytesFreed": bytes_freed}
 
     def read(
@@ -414,8 +422,7 @@ class InboxStore:
         limit: int | None = None,
     ) -> tuple[list[dict], int]:
         channel = validate_name(channel, "channel")
-        meta = read_json(self.meta_path(channel), {}) or {}
-        high = int(meta.get("lastSeq") or 0)
+        high = self._meta_seq(channel)
         rows = self._read_lines(channel)
         if rows:
             high = max(high, max(r["seq"] for r in rows))
@@ -464,12 +471,8 @@ class CursorStore:
     def lock_path(self, consumer: str) -> Path:
         return self.root / f"{key(validate_name(consumer, 'consumer'))}.lock"
 
-    def lease_path(self, consumer: str) -> Path:
-        return self.run_dir / f"consumer-{key(validate_name(consumer, 'consumer'))}.lock"
-
     def lease_meta_path(self, consumer: str) -> Path:
-        base = self.root if self.shared_fs else (self.run_dir / "leases")
-        return base / f"consumer-{key(validate_name(consumer, 'consumer'))}.lease.json"
+        return self.root / f"consumer-{key(validate_name(consumer, 'consumer'))}.lease.json"
 
     def load(self, consumer: str) -> dict:
         consumer = validate_name(consumer, "consumer")
@@ -533,18 +536,60 @@ class CursorStore:
             atomic_json(self.path(consumer), data)
             return entry
 
-    def stage_commit(self, local_state_dir: Path, consumer: str, working_cursor: dict) -> str:
-        """Stage a pending cursor advancement for two-phase remote wait commit."""
-        consumer = validate_name(consumer, "consumer")
+    def _require_lease(self, consumer: str, lease_id: str) -> None:
+        record = read_json(self.lease_meta_path(consumer), {}) or {}
+        if record.get("leaseId") != lease_id:
+            raise ConsumerBusyError(f"Consumer '{consumer}' wait lease has been superseded")
+
+    def verify_lease(self, consumer: str, lease_id: str) -> None:
+        with FileLock(self.lock_path(consumer), shared_fs=self.shared_fs):
+            self._require_lease(consumer, lease_id)
+
+    @staticmethod
+    def _changes(baseline: dict, working_cursor: dict) -> dict:
+        return {
+            section: {
+                name: {"before": baseline[section].get(name), "after": value}
+                for name, value in working_cursor[section].items()
+                if value != baseline[section].get(name)
+            }
+            for section in ("inboxes", "threads")
+        }
+
+    def _merge_changes(self, consumer: str, current: dict, changes: dict) -> None:
+        changed = False
+        for section in ("inboxes", "threads"):
+            for name, change in changes.get(section, {}).items():
+                if current[section].get(name) == change["before"]:
+                    current[section][name] = change["after"]
+                    changed = True
+        if changed:
+            current["updatedAt"] = time.time()
+            atomic_json(self.path(consumer), current)
+
+    def commit_changes(self, consumer: str, lease_id: str, baseline: dict, working_cursor: dict) -> None:
+        changes = self._changes(baseline, working_cursor)
+        with FileLock(self.lock_path(consumer), shared_fs=self.shared_fs):
+            self._require_lease(consumer, lease_id)
+            self._merge_changes(consumer, self.load(consumer), changes)
+
+    def stage_commit(
+        self, local_state_dir: Path, consumer: str, lease_id: str, baseline: dict, working_cursor: dict,
+    ) -> str:
+        """Stage cursor changes and their baselines for a two-phase wait commit."""
         token = f"cmt-{uuid.uuid4().hex}"
-        commits_dir = private_dir(local_state_dir / "commits")
-        atomic_json(commits_dir / f"{token}.json", {
-            "token": token,
-            "consumer": consumer,
-            "cursor": copy.deepcopy(working_cursor),
-            "stagedAt": time.time(),
-            "committed": False,
-        })
+        commit_path = local_state_dir / "commits" / f"{token}.json"
+        changes = self._changes(baseline, working_cursor)
+        with FileLock(self.lock_path(consumer), shared_fs=self.shared_fs):
+            self._require_lease(consumer, lease_id)
+            atomic_json(commit_path, {
+                "token": token,
+                "consumer": consumer,
+                "leaseId": lease_id,
+                "changes": changes,
+                "stagedAt": time.time(),
+                "committed": False,
+            })
         return token
 
     async def apply_commit(self, local_state_dir: Path, token: str) -> dict:
@@ -560,20 +605,33 @@ class CursorStore:
             if record.get("committed"):
                 return {"token": cleaned, "consumer": record["consumer"], "committed": True, "alreadyCommitted": True}
             consumer = record["consumer"]
-            staged = record.get("cursor") or {}
             async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
                 current = self.load(consumer)
-                # Merge staged advancements monotonically so interleaved acks are preserved.
-                for ch, ch_state in (staged.get("inboxes") or {}).items():
-                    staged_seq = int((ch_state or {}).get("lastSeq") or 0)
-                    cur_seq = int((current["inboxes"].get(ch) or {}).get("lastSeq") or 0)
-                    if staged_seq >= cur_seq:
-                        current["inboxes"][ch] = {"lastSeq": staged_seq}
-                for tid, t_state in (staged.get("threads") or {}).items():
-                    if isinstance(t_state, dict):
-                        current["threads"][tid] = t_state
-                current["updatedAt"] = time.time()
-                atomic_json(self.path(consumer), current)
+                lease_id = record.get("leaseId")
+                if lease_id:
+                    self._require_lease(consumer, lease_id)
+                    changes = record["changes"]
+                else:
+                    # Pre-0.4.2 tokens carried full snapshots. Fence them against
+                    # cursor updates and newer leases when the original baseline is absent.
+                    lease = read_json(self.lease_meta_path(consumer), {}) or {}
+                    updated_at = max(current.get("updatedAt", 0), lease.get("updatedAt", 0))
+                    if updated_at > record.get("stagedAt", 0):
+                        raise InboxUsageError(f"Stale commit token: {cleaned}")
+                    staged = record.get("cursor") or {}
+                    inboxes = {
+                        ch: state for ch, state in (staged.get("inboxes") or {}).items()
+                        if isinstance(state, dict) and state.get("lastSeq", 0) >=
+                        (current["inboxes"].get(ch) or {}).get("lastSeq", 0)
+                    }
+                    changes = self._changes(current, {
+                        "inboxes": inboxes,
+                        "threads": {
+                            tid: state for tid, state in (staged.get("threads") or {}).items()
+                            if isinstance(state, dict)
+                        },
+                    })
+                self._merge_changes(consumer, current, changes)
             record["committed"] = True
             record["committedAt"] = time.time()
             atomic_json(commit_path, record)
@@ -582,22 +640,10 @@ class CursorStore:
     @asynccontextmanager
     async def lease(self, consumer: str, *, epoch: int | None = None, stale_after: float = 3600.0):
         consumer = validate_name(consumer, "consumer")
-        if not self.shared_fs and epoch is None:
-            lock = FileLock(self.lease_path(consumer), timeout=0)
-            try:
-                lock.acquire()
-            except TimeoutError as error:
-                raise ConsumerBusyError(f"Consumer '{consumer}' is already locked by another wait process") from error
-            try:
-                yield
-            finally:
-                lock.release()
-            return
-
         import psutil
 
         meta_path = self.lease_meta_path(consumer)
-        lock_path = meta_path.with_suffix(".lock")
+        lock_path = self.lock_path(consumer)
         lease_id = uuid.uuid4().hex
         now = time.time()
         my_epoch = int(epoch) if epoch is not None else int(now * 1000)
@@ -641,7 +687,7 @@ class CursorStore:
                 "active": True,
             })
         try:
-            yield
+            yield lease_id
         finally:
             with suppress(Exception):
                 async with locked(lock_path, timeout=5, shared_fs=self.shared_fs):

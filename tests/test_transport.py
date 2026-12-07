@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from websockets.legacy.server import unix_serve
 
+from codex_provider_runtime import __version__
 from codex_provider_runtime.transport import Rpc, RpcError, TransportError
 
 
@@ -69,6 +70,7 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
         async with self.rpc() as rpc:
             await asyncio.wait_for(self.initialized.wait(), 1)
             self.assertTrue(self.init['params']['capabilities']['experimentalApi'])
+            self.assertEqual(self.init['params']['clientInfo']['version'], __version__)
             first = asyncio.create_task(rpc.request('first', {'n': 1}))
             second = asyncio.create_task(rpc.request('second', {'n': 2}))
             messages = [await self.incoming.get(), await self.incoming.get()]

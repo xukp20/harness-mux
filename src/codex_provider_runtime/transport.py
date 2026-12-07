@@ -15,6 +15,8 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from . import __version__
+
 
 class TransportError(RuntimeError):
     """The native connection was lost or an operation timed out."""
@@ -152,7 +154,7 @@ class Rpc:
                 )
             self._reader = asyncio.create_task(self._read(), name="native-rpc-reader")
             await self.request("initialize", {
-                "clientInfo": {"name": "codex_provider_runtime", "title": "Codex Provider Runtime", "version": "0.1.0"},
+                "clientInfo": {"name": "codex_provider_runtime", "title": "Codex Provider Runtime", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             })
             await self._send({"method": "initialized", "params": {}})

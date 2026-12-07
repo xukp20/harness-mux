@@ -1,13 +1,14 @@
 """Persistent user-level configuration for CPR state/bus resolution and multi-node registry."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import socket
 
-from .state import atomic_json
+from .state import FileLock, atomic_json
 
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -189,11 +190,16 @@ def _write_config_file(path: Path, data: dict) -> None:
 def load_user_config(config_path: str | Path | None = None) -> tuple[Path, dict, bool]:
     """Load user config JSON. Returns (path, data, exists)."""
     path = default_config_path(config_path)
-    if not path.exists():
-        return path, {}, False
+    data, exists = _load_config_file(path, normalize_nodes=True)
+    return path, data, exists
+
+
+def _load_config_file(path: Path, *, normalize_nodes: bool) -> tuple[dict, bool]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as error:
+    except FileNotFoundError:
+        return {}, False
+    except (ValueError, OSError) as error:
         raise ConfigError(f"Invalid CPR config file {path}: {error}") from error
     if not isinstance(data, dict):
         raise ConfigError(f"Invalid CPR config file {path}: expected a JSON object")
@@ -210,20 +216,34 @@ def load_user_config(config_path: str | Path | None = None) -> tuple[Path, dict,
     if "nodes" in data and data["nodes"] is not None:
         if not isinstance(data["nodes"], dict):
             raise ConfigError(f"Invalid CPR config file {path}: nodes must be a JSON object")
-        for node_name, spec in data["nodes"].items():
-            try:
-                validate_node_spec(str(node_name), spec, source_name=f"config file {path}")
-            except ConfigUsageError as error:
-                raise ConfigError(f"Invalid CPR config file {path}: {error}") from error
-    return path, data, True
+        try:
+            nodes = {
+                name: validate_node_spec(name, spec, source_name=f"config file {path}")
+                for name, spec in data["nodes"].items()
+            }
+        except ConfigUsageError as error:
+            raise ConfigError(f"Invalid CPR config file {path}: {error}") from error
+        if normalize_nodes:
+            data["nodes"] = nodes
+    return data, True
+
+
+@contextmanager
+def _edit_user_config(config_path: str | Path | None):
+    path = default_config_path(config_path)
+    with FileLock(path.with_name(path.name + ".lock")):
+        # Preserve the original representation and unknown fields on unrelated edits.
+        data, exists = _load_config_file(path, normalize_nodes=False)
+        yield path, data
+        if exists or data:
+            _write_config_file(path, data)
 
 
 def save_state_dir(raw: str | Path, config_path: str | Path | None = None) -> dict:
     """Atomically persist stateDir into the neutral user config file."""
     target = validate_state_dir(raw, source_name="--state-dir")
-    path, data, _ = load_user_config(config_path)
-    data["stateDir"] = str(target)
-    _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        data["stateDir"] = str(target)
     return {
         "configFile": str(path),
         "stateDir": str(target),
@@ -233,11 +253,8 @@ def save_state_dir(raw: str | Path, config_path: str | Path | None = None) -> di
 
 def clear_state_dir(config_path: str | Path | None = None) -> dict:
     """Remove stateDir from user config (deleting the file if it becomes empty)."""
-    path, data, existed = load_user_config(config_path)
-    had_key = "stateDir" in data and data["stateDir"] is not None
-    data.pop("stateDir", None)
-    if existed:
-        _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        had_key = data.pop("stateDir", None) is not None
     return {
         "configFile": str(path),
         "stateDir": None,
@@ -256,25 +273,24 @@ def save_config_fields(
     """Atomically persist one or more top-level user config fields."""
     if state_dir is None and bus_dir is None and bus is None and node_id is None:
         raise ConfigUsageError("Specify at least one of --state-dir, --bus-dir, --bus, or --node-id")
-    path, data, _ = load_user_config(config_path)
-    out: dict = {"configFile": str(path), "updated": True}
-    if state_dir is not None:
-        target = validate_state_dir(state_dir, source_name="--state-dir")
-        data["stateDir"] = str(target)
-        out["stateDir"] = str(target)
-    if bus_dir is not None:
-        target_bus = validate_state_dir(bus_dir, source_name="--bus-dir")
-        data["busDir"] = str(target_bus)
-        out["busDir"] = str(target_bus)
-    if bus is not None:
-        cleaned_bus = validate_bus_name(bus)
-        data["bus"] = cleaned_bus
-        out["bus"] = cleaned_bus
-    if node_id is not None:
-        cleaned_node = validate_node_id(node_id)
-        data["nodeId"] = cleaned_node
-        out["nodeId"] = cleaned_node
-    _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        out: dict = {"configFile": str(path), "updated": True}
+        if state_dir is not None:
+            target = validate_state_dir(state_dir, source_name="--state-dir")
+            data["stateDir"] = str(target)
+            out["stateDir"] = str(target)
+        if bus_dir is not None:
+            target_bus = validate_state_dir(bus_dir, source_name="--bus-dir")
+            data["busDir"] = str(target_bus)
+            out["busDir"] = str(target_bus)
+        if bus is not None:
+            cleaned_bus = validate_bus_name(bus)
+            data["bus"] = cleaned_bus
+            out["bus"] = cleaned_bus
+        if node_id is not None:
+            cleaned_node = validate_node_id(node_id)
+            data["nodeId"] = cleaned_node
+            out["nodeId"] = cleaned_node
     return out
 
 
@@ -289,34 +305,31 @@ def clear_config_fields(
     """Remove one or more top-level fields from user config."""
     if not (state_dir or bus_dir or bus or node_id):
         raise ConfigUsageError("Specify at least one of --state-dir, --bus-dir, --bus, or --node-id")
-    path, data, existed = load_user_config(config_path)
-    cleared_any = False
-    out: dict = {"configFile": str(path)}
-    for flag, key_name in (
-        (state_dir, "stateDir"),
-        (bus_dir, "busDir"),
-        (bus, "bus"),
-        (node_id, "nodeId"),
-    ):
-        if flag:
-            if key_name in data and data[key_name] is not None:
-                cleared_any = True
-            data.pop(key_name, None)
-            out[key_name] = None
-    if existed:
-        _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        cleared_any = False
+        out: dict = {"configFile": str(path)}
+        for flag, key_name in (
+            (state_dir, "stateDir"),
+            (bus_dir, "busDir"),
+            (bus, "bus"),
+            (node_id, "nodeId"),
+        ):
+            if flag:
+                if key_name in data and data[key_name] is not None:
+                    cleared_any = True
+                data.pop(key_name, None)
+                out[key_name] = None
     out["cleared"] = cleared_any
     return out
 
 
 def save_node_config(name: str, spec: dict, config_path: str | Path | None = None) -> dict:
     validated = validate_node_spec(name, spec)
-    path, data, _ = load_user_config(config_path)
-    nodes = dict(data.get("nodes") or {})
-    existed = name in nodes
-    nodes[name] = validated
-    data["nodes"] = nodes
-    _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        nodes = data.get("nodes") or {}
+        existed = name in nodes
+        nodes[name] = validated
+        data["nodes"] = nodes
     return {
         "configFile": str(path),
         "node": name,
@@ -328,15 +341,11 @@ def save_node_config(name: str, spec: dict, config_path: str | Path | None = Non
 
 def remove_node_config(name: str, config_path: str | Path | None = None) -> dict:
     validate_node_name(name)
-    path, data, existed = load_user_config(config_path)
-    nodes = dict(data.get("nodes") or {})
-    removed = nodes.pop(name, None) is not None
-    if nodes:
-        data["nodes"] = nodes
-    else:
-        data.pop("nodes", None)
-    if existed:
-        _write_config_file(path, data)
+    with _edit_user_config(config_path) as (path, data):
+        nodes = data.get("nodes") or {}
+        removed = nodes.pop(name, None) is not None
+        if not nodes:
+            data.pop("nodes", None)
     return {
         "configFile": str(path),
         "node": name,
@@ -410,7 +419,7 @@ def resolve_state_dir(
         if raw_node_id is not None:
             configured_node_id = validate_node_id(raw_node_id)
         if isinstance(data.get("nodes"), dict):
-            configured_nodes = {k: validate_node_spec(k, v) for k, v in data["nodes"].items()}
+            configured_nodes = data["nodes"]
 
     if inspect_config:
         _read_config_once()
@@ -453,7 +462,7 @@ def resolve_state_dir(
     elif os.environ.get("CPR_BUS_DIR") is not None:
         effective_bus = validate_state_dir(os.environ["CPR_BUS_DIR"], source_name="CPR_BUS_DIR")
         bus_source = "env"
-    elif home is None and configured_bus_dir is not None:
+    elif home is None and state_dir is None and configured_bus_dir is not None:
         effective_bus = Path(configured_bus_dir)
         bus_source = "config"
     else:

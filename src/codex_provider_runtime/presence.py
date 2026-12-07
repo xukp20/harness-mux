@@ -9,10 +9,11 @@ import json
 import os
 from pathlib import Path
 import time
+import uuid
 
 import psutil
 
-from .state import atomic_json, key, private_dir, read_json
+from .state import FileLock, atomic_json, key, read_json
 
 
 DEFAULT_PRESENCE_TTL = 300.0
@@ -82,49 +83,77 @@ class PresenceStore:
         resolved_instance = infer_instance_id(resolved_harness, self.node_id, instance_id)
         now = time.time()
         record_path = self.path(resolved_instance)
-        prev = read_json(record_path) if record_path.is_file() else None
-        prev_channels = (prev.get("channels") or []) if isinstance(prev, dict) else []
-        merged_channels = list(dict.fromkeys([*prev_channels, *(channels or [])]))
-        record = {
-            "agent": agent or (prev.get("agent") if isinstance(prev, dict) else None),
-            "instanceId": resolved_instance,
-            "node": self.node_id,
-            "harness": resolved_harness,
-            "pid": os.getpid(),
-            "bootTime": current_boot_time(),
-            "channels": merged_channels,
-            "armed": bool(armed),
-            "socketPaths": list(socket_paths or []),
-            "lastSeen": now,
-            "ttl": float(ttl),
-        }
         try:
-            private_dir(self.root)
-            atomic_json(record_path, record)
-            return record
-        except OSError:
+            with FileLock(record_path.with_suffix(".lock"), shared_fs=self.shared_fs):
+                prev = read_json(record_path)
+                if not isinstance(prev, dict):
+                    prev = {}
+                merged_channels = list(dict.fromkeys([*(prev.get("channels") or []), *(channels or [])]))
+                preserve_listener = prev.get("armed") and (
+                    prev.get("node") != self.node_id or self._local_listener_alive(prev)
+                )
+                record = {
+                    "agent": agent or prev.get("agent"),
+                    "instanceId": resolved_instance,
+                    "node": self.node_id,
+                    "harness": resolved_harness,
+                    "pid": os.getpid(),
+                    "bootTime": current_boot_time(),
+                    "channels": merged_channels,
+                    "armed": bool(armed),
+                    "socketPaths": list(socket_paths or []) if armed else [],
+                    "lastSeen": now,
+                    "ttl": float(ttl),
+                }
+                if armed:
+                    record.update(listenerId=uuid.uuid4().hex, armedAt=now)
+                elif preserve_listener:
+                    for field in ("node", "pid", "bootTime", "armed", "socketPaths", "listenerId", "ttl"):
+                        if field in prev:
+                            record[field] = prev[field]
+                    record["armedAt"] = prev.get("armedAt", prev.get("lastSeen", now))
+                atomic_json(record_path, record)
+                return record
+        except (ValueError, OSError):
             return None
 
-    def disarm(self, instance_id: str | None = None, *, harness: str | None = None) -> None:
+    @staticmethod
+    def _local_listener_alive(record: dict) -> bool:
+        local_boot = current_boot_time()
+        rec_boot = float(record.get("bootTime") or 0.0)
+        same_boot = local_boot == 0.0 or rec_boot == 0.0 or abs(local_boot - rec_boot) < 5.0
+        pid = record.get("pid")
+        return same_boot and isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid)
+
+    @staticmethod
+    def _remote_listener_recent(record: dict, now: float) -> bool:
+        armed_at = float(record.get("armedAt") or record.get("lastSeen") or 0.0)
+        return now - armed_at <= float(record.get("ttl") or DEFAULT_PRESENCE_TTL)
+
+    def disarm(
+        self, instance_id: str | None = None, *, harness: str | None = None, listener_id: str | None = None,
+    ) -> None:
         resolved_harness = infer_harness(harness)
         resolved_instance = infer_instance_id(resolved_harness, self.node_id, instance_id)
         record_path = self.path(resolved_instance)
-        prev = read_json(record_path)
-        if not isinstance(prev, dict):
-            return
-        prev["armed"] = False
-        prev["socketPaths"] = []
-        prev["lastSeen"] = time.time()
         try:
-            atomic_json(record_path, prev)
-        except OSError:
+            with FileLock(record_path.with_suffix(".lock"), shared_fs=self.shared_fs):
+                prev = read_json(record_path)
+                if not isinstance(prev, dict) or prev.get("node") != self.node_id or prev.get("pid") != os.getpid():
+                    return
+                if listener_id is not None and prev.get("listenerId") != listener_id:
+                    return
+                prev.update(armed=False, socketPaths=[], lastSeen=time.time())
+                prev.pop("listenerId", None)
+                prev.pop("armedAt", None)
+                atomic_json(record_path, prev)
+        except (ValueError, OSError):
             pass
 
     def list_instances(self, *, now: float | None = None) -> list[dict]:
         if not self.root.is_dir():
             return []
         current_now = time.time() if now is None else now
-        local_boot = current_boot_time()
         items: list[dict] = []
         for path in sorted(self.root.glob("*.json")):
             try:
@@ -139,17 +168,13 @@ class PresenceStore:
             is_local = rec.get("node") == self.node_id
             status = "stale"
             if is_local and rec.get("armed"):
-                pid = rec.get("pid")
-                rec_boot = float(rec.get("bootTime") or 0.0)
-                same_boot = local_boot == 0.0 or rec_boot == 0.0 or abs(local_boot - rec_boot) < 5.0
-                pid_alive = isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid)
                 sockets = rec.get("socketPaths") or []
                 sock_ok = (not sockets) or any(Path(p).exists() for p in sockets)
-                if same_boot and pid_alive and sock_ok:
+                if self._local_listener_alive(rec) and sock_ok:
                     status = "armed"
                 elif age <= ttl:
                     status = "recent"
-            elif rec.get("armed") and age <= ttl:
+            elif rec.get("armed") and self._remote_listener_recent(rec, current_now):
                 status = "armed"
             elif age <= ttl:
                 status = "recent"
@@ -171,19 +196,40 @@ class PresenceStore:
     def prune_stale(self, max_age_seconds: float, *, dry_run: bool = False) -> tuple[int, int]:
         if not self.root.is_dir():
             return 0, 0
-        cutoff = time.time() - max_age_seconds
+        now = time.time()
+        cutoff = now - max_age_seconds
         removed = 0
         bytes_freed = 0
-        for path in list(self.root.glob("*.json")):
+
+        def stale_size(path: Path) -> int | None:
+            rec = read_json(path)
+            if rec is None:
+                return None
+            if isinstance(rec, dict):
+                if rec.get("armed"):
+                    if rec.get("node") == self.node_id:
+                        if self._local_listener_alive(rec):
+                            return None
+                    elif self._remote_listener_recent(rec, now):
+                        return None
+                last_seen = float(rec.get("lastSeen") or 0.0)
+            else:
+                last_seen = path.stat().st_mtime
+            return path.stat().st_size if last_seen < cutoff else None
+
+        for path in self.root.glob("*.json"):
             try:
-                rec = read_json(path)
-                last_seen = float(rec.get("lastSeen") or 0.0) if isinstance(rec, dict) else path.stat().st_mtime
-                if last_seen < cutoff:
-                    size = path.stat().st_size
-                    if not dry_run:
-                        path.unlink(missing_ok=True)
-                    removed += 1
-                    bytes_freed += size
-            except OSError:
+                size = stale_size(path)
+                if size is None:
+                    continue
+                if not dry_run:
+                    with FileLock(path.with_suffix(".lock"), timeout=0, shared_fs=self.shared_fs):
+                        size = stale_size(path)
+                        if size is None:
+                            continue
+                        path.unlink()
+                removed += 1
+                bytes_freed += size
+            except (ValueError, OSError):
                 continue
         return removed, bytes_freed

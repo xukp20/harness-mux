@@ -1,100 +1,55 @@
 """Safe garbage collection for stale mutation receipts, finished watches, and optional inbox trimming."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, suppress
-import json
-import os
+from contextlib import contextmanager
+import math
 from pathlib import Path
 import time
 
 import psutil
 
+from .config import ConfigUsageError, default_local_node_id
 from .inbox import InboxStore
 from .presence import PresenceStore
-from .state import read_json
+from .state import FileLock, read_json
 
 
 def _safe_read_json(path: Path):
     try:
         return read_json(path), True
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None, False
 
 
 @contextmanager
-def _try_hold_existing_lock(lock_path: Path):
-    """Non-blocking lock probe on an existing lock file without mutating its contents or mtime.
-
-    Yields True if the lock was acquired (or did not exist), False if busy.
-    On POSIX, the lock remains held across the caller's unlink() to eliminate TOCTOU races.
-    """
-    if not lock_path.exists():
-        yield True
-        return
-    if os.name == "nt":
-        import msvcrt
-
-        try:
-            stream = lock_path.open("r+b")
-        except FileNotFoundError:
-            yield True
-            return
-        except OSError:
-            yield False
-            return
-        try:
-            stream.seek(0, 2)
-            size = stream.tell()
-            if size == 0:
-                stream.close()
-                yield True
-                return
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                yield False
-                return
-            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            stream.close()
-            yield True
-        finally:
-            if not stream.closed:
-                stream.close()
-        return
-
-    import fcntl
-
+def _cleanup_lock(path: Path, *, dry_run: bool):
+    lock = FileLock(path, timeout=0, create=not dry_run)
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
+        lock.acquire()
     except FileNotFoundError:
-        yield True
-        return
+        # A dry run may inspect records that have never had a lock file.
+        yield dry_run
     except OSError:
         yield False
-        return
-    acquired = False
-    try:
+    else:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except (BlockingIOError, OSError):
-            yield False
-            return
-        yield True
-    finally:
-        if acquired:
-            with suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        with suppress(OSError):
-            os.close(fd)
+            yield True
+        finally:
+            lock.release()
 
 
-def _file_size(path: Path) -> int:
+def _old_file(path: Path, cutoff: float) -> bool:
     try:
-        return path.stat().st_size
+        return path.stat().st_mtime <= cutoff
     except OSError:
-        return 0
+        return False
+
+
+def validate_gc_days(max_age_days: float, trim_inbox_days: float | None) -> None:
+    if not math.isfinite(max_age_days) or max_age_days < 0:
+        raise ConfigUsageError("--max-age-days must be finite and nonnegative")
+    if trim_inbox_days is not None and (not math.isfinite(trim_inbox_days) or trim_inbox_days < 0):
+        raise ConfigUsageError("--trim-inbox-days must be finite and nonnegative")
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -109,155 +64,98 @@ def run_gc(
     *,
     bus_dir: Path | None = None,
     shared_fs: bool = False,
+    node_id: str | None = None,
     max_age_days: float = 14.0,
     trim_inbox_days: float | None = None,
     dry_run: bool = False,
     now: float | None = None,
 ) -> dict:
     """Clean expired receipts/watches without touching mail, cursors, or active locks."""
-    if max_age_days < 0:
-        raise ValueError("--max-age-days must be nonnegative")
-    if trim_inbox_days is not None and trim_inbox_days < 0:
-        raise ValueError("--trim-inbox-days must be nonnegative")
-
+    validate_gc_days(max_age_days, trim_inbox_days)
     current_time = time.time() if now is None else now
     cutoff = current_time - max_age_days * 86400.0
 
     receipts_removed = 0
     watches_removed = 0
+    commits_removed = 0
     bytes_freed = 0
     skipped_active = 0
 
-    receipts_dir = state_dir / "receipts"
-    if receipts_dir.is_dir():
-        seen_stems: set[str] = set()
-        for path in sorted(receipts_dir.glob("*.json")):
-            stem = path.stem
-            seen_stems.add(stem)
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
+    def remove(path: Path) -> int:
+        nonlocal bytes_freed
+        try:
+            size = path.stat().st_size
+            if not dry_run:
+                path.unlink()
+        except OSError:
+            return 0
+        bytes_freed += size
+        return 1
+
+    for path in sorted((state_dir / "receipts").glob("*.json")):
+        if not _old_file(path, cutoff):
+            continue
+        with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
+            if not free:
+                skipped_active += 1
                 continue
-            if mtime > cutoff:
+            if not _old_file(path, cutoff):
                 continue
-            lock_path = receipts_dir / f"{stem}.lock"
-            with _try_hold_existing_lock(lock_path) as free:
-                if not free:
-                    skipped_active += 1
-                    continue
-                data, ok = _safe_read_json(path)
-                if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
-                    skipped_active += 1
-                    continue
-                for target in (path, lock_path):
-                    if target.exists():
-                        bytes_freed += _file_size(target)
-                        receipts_removed += 1
-                        if not dry_run:
-                            with suppress(OSError):
-                                target.unlink()
-        for lock_path in sorted(receipts_dir.glob("*.lock")):
-            if lock_path.stem in seen_stems:
+            data, ok = _safe_read_json(path)
+            if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
+                skipped_active += 1
                 continue
-            try:
-                if lock_path.stat().st_mtime > cutoff:
-                    continue
-            except OSError:
-                continue
-            with _try_hold_existing_lock(lock_path) as free:
-                if not free:
-                    skipped_active += 1
-                    continue
-                bytes_freed += _file_size(lock_path)
-                receipts_removed += 1
-                if not dry_run:
-                    with suppress(OSError):
-                        lock_path.unlink()
+            receipts_removed += remove(path)
 
     watches_dir = state_dir / "watches"
-    if watches_dir.is_dir():
-        seen_watch_stems: set[str] = set()
-        for path in sorted(watches_dir.glob("*.json")):
-            stem = path.stem
-            seen_watch_stems.add(stem)
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
+    watch_paths = set(watches_dir.glob("*.json"))
+    watch_paths.update(path.with_suffix(".json") for path in watches_dir.glob("*.log"))
+    for path in sorted(watch_paths):
+        log = path.with_suffix(".log")
+        candidate = path if path.exists() else log
+        if not _old_file(candidate, cutoff):
+            continue
+        with _cleanup_lock(path.with_suffix(".launch.lock"), dry_run=dry_run) as launch_free:
+            if not launch_free:
+                skipped_active += 1
                 continue
-            if mtime > cutoff:
-                continue
-            lock_path = watches_dir / f"{stem}.lock"
-            launch_lock = watches_dir / f"{stem}.launch.lock"
-            with ExitStack() as stack:
-                free_main = stack.enter_context(_try_hold_existing_lock(lock_path))
-                free_launch = stack.enter_context(_try_hold_existing_lock(launch_lock)) if free_main else False
-                if not (free_main and free_launch):
+            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
+                if not free:
                     skipped_active += 1
+                    continue
+                if not path.exists():
+                    if _old_file(log, cutoff):
+                        watches_removed += remove(log)
+                    continue
+                if not _old_file(path, cutoff):
                     continue
                 data, ok = _safe_read_json(path)
-                if not ok:
+                if not ok or (isinstance(data, dict) and (
+                    data.get("state") == "pending"
+                    or (data.get("state") == "running" and _pid_alive(data.get("pid")))
+                )):
                     skipped_active += 1
                     continue
-                if isinstance(data, dict):
-                    state = data.get("state")
-                    if state == "pending" or (state == "running" and _pid_alive(data.get("pid"))):
-                        skipped_active += 1
-                        continue
-                for target in (path, watches_dir / f"{stem}.log", lock_path, launch_lock):
-                    if target.exists():
-                        bytes_freed += _file_size(target)
-                        watches_removed += 1
-                        if not dry_run:
-                            with suppress(OSError):
-                                target.unlink()
-        for extra in sorted(watches_dir.iterdir()):
-            if not extra.is_file():
-                continue
-            stem = extra.name.removesuffix(".launch.lock").removesuffix(".lock").removesuffix(".log")
-            if stem in seen_watch_stems or extra.suffix == ".json":
-                continue
-            try:
-                if extra.stat().st_mtime > cutoff:
-                    continue
-            except OSError:
-                continue
-            if extra.name.endswith(".lock"):
-                with _try_hold_existing_lock(extra) as free:
-                    if not free:
-                        skipped_active += 1
-                        continue
-                    bytes_freed += _file_size(extra)
-                    watches_removed += 1
-                    if not dry_run:
-                        with suppress(OSError):
-                            extra.unlink()
-            else:
-                bytes_freed += _file_size(extra)
-                watches_removed += 1
-                if not dry_run:
-                    with suppress(OSError):
-                        extra.unlink()
+                if remove(path):
+                    watches_removed += 1 + remove(log)
 
     effective_bus_dir = bus_dir or state_dir
-
-    commits_removed = 0
-    commits_dir = state_dir / "commits"
-    if commits_dir.is_dir():
-        for path in sorted(commits_dir.iterdir()):
-            if not path.is_file():
+    for path in sorted((state_dir / "commits").glob("*.json")):
+        if not _old_file(path, cutoff):
+            continue
+        with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
+            if not free:
+                skipped_active += 1
                 continue
-            try:
-                if path.stat().st_mtime > cutoff:
-                    continue
-                bytes_freed += _file_size(path)
-                commits_removed += 1
-                if not dry_run:
-                    with suppress(OSError):
-                        path.unlink()
-            except OSError:
+            if not _old_file(path, cutoff):
                 continue
+            _, ok = _safe_read_json(path)
+            if ok:
+                commits_removed += remove(path)
+            else:
+                skipped_active += 1
 
-    presence_removed, presence_bytes = PresenceStore(effective_bus_dir, "gc", shared_fs=shared_fs).prune_stale(
+    presence_removed, presence_bytes = PresenceStore(effective_bus_dir, node_id or default_local_node_id(), shared_fs=shared_fs).prune_stale(
         max_age_seconds=max_age_days * 86400.0,
         dry_run=dry_run,
     )

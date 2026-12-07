@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
+from weakref import WeakValueDictionary
 
 
 _NETWORK_FS_TYPES = frozenset({
@@ -65,6 +67,28 @@ def atomic_json(path: Path, value) -> None:
             os.unlink(name)
 
 
+def decode_jsonl(raw: bytes) -> dict | None:
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def append_jsonl(path: Path, lines) -> None:
+    """Append serialized rows while the caller holds the log's write lock."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a+b") as stream:
+        if stream.seek(0, os.SEEK_END):
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.write(b"\n")
+        for line in lines:
+            stream.write(line.encode("utf-8") + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def detect_network_fs(path: Path) -> str | None:
     """Best-effort diagnostic check for network filesystems on Linux (/proc/mounts).
 
@@ -103,21 +127,46 @@ def detect_network_fs(path: Path) -> str | None:
     return None
 
 
+_local_locks = WeakValueDictionary()
+_local_locks_guard = threading.Lock()
+
+
 class FileLock:
-    def __init__(self, path: Path, timeout: float = 30, *, shared_fs: bool = False):
+    def __init__(self, path: Path, timeout: float = 30, *, shared_fs: bool = False, create: bool = True):
         self.path = path
         self.timeout = timeout
         self.shared_fs = bool(shared_fs)
+        self.create = create
         self.stream = None
+        self.local_lock = None
 
     def acquire(self):
-        private_dir(self.path.parent)
-        self.stream = self.path.open("a+b")
-        self.stream.seek(0, 2)
-        if self.stream.tell() == 0:
-            self.stream.write(b"\0")
-            self.stream.flush()
         deadline = time.monotonic() + self.timeout
+        if self.shared_fs and os.name != "nt":
+            # lockf locks are process-wide. Serialize local callers before opening the file.
+            path = self.path.resolve()
+            with _local_locks_guard:
+                local_lock = _local_locks.get(path)
+                if local_lock is None:
+                    local_lock = _local_locks[path] = threading.Lock()
+            if not local_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise TimeoutError(f"Lock is busy: {self.path}")
+            self.local_lock = local_lock
+        try:
+            if self.create:
+                private_dir(self.path.parent)
+                self.stream = self.path.open("a+b")
+                if self.stream.seek(0, os.SEEK_END) == 0:
+                    self.stream.write(b"\0")
+                    self.stream.flush()
+            else:
+                self.stream = self.path.open("r+b")
+            return self._acquire_file(deadline)
+        except BaseException:
+            self._close()
+            raise
+
+    def _acquire_file(self, deadline):
         while True:
             try:
                 self.stream.seek(0)
@@ -134,26 +183,35 @@ class FileLock:
                 return self
             except (BlockingIOError, OSError):
                 if time.monotonic() >= deadline:
-                    self.stream.close()
-                    self.stream = None
                     raise TimeoutError(f"Lock is busy: {self.path}")
                 time.sleep(.05)
 
     def release(self):
         if self.stream is None:
             return
-        if os.name == "nt":
-            import msvcrt
-            self.stream.seek(0)
-            msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            if self.shared_fs:
-                fcntl.lockf(self.stream.fileno(), fcntl.LOCK_UN)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.stream.seek(0)
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
-        self.stream.close()
-        self.stream = None
+                import fcntl
+                if self.shared_fs:
+                    fcntl.lockf(self.stream.fileno(), fcntl.LOCK_UN)
+                else:
+                    fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._close()
+
+    def _close(self):
+        try:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+        finally:
+            if self.local_lock is not None:
+                self.local_lock.release()
+                self.local_lock = None
 
     def __enter__(self):
         return self.acquire()
@@ -170,8 +228,10 @@ async def locked(path: Path, timeout: float = 30, *, shared_fs: bool = False):
     try:
         await asyncio.shield(task)
     except BaseException:
-        await task
-        lock.release()
+        try:
+            await task
+        finally:
+            lock.release()
         raise
     try:
         yield

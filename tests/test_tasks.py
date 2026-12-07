@@ -102,3 +102,66 @@ def test_json_result_roundtrips_unicode_in_gbk_console():
         assert cli.main(["doctor"]) == 0
         stream.flush()
         assert json.loads(buffer.getvalue().decode("ascii")) == result
+
+
+async def test_managed_start_failure_before_record_reaps_launched_child(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.toml").write_text('[model_providers.fixture]\nname="Fixture"\n', encoding="utf-8")
+    runtime = Runtime(home=home, binary=sys.executable, app_socket=str(tmp_path / "unused.sock"))
+    monkeypatch.setattr(runtime, "app", AsyncMock(side_effect=TransportError("isolated fixture")))
+    monkeypatch.setattr(runtime, "_probe", AsyncMock(side_effect=TransportError("isolated fixture")))
+    start_child = subprocess.Popen
+    children = []
+
+    def spawn_fixture(*args, **kwargs):
+        child = start_child([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+        children.append(child)
+        return child
+
+    def version_timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "Popen", spawn_fixture)
+    monkeypatch.setattr(subprocess, "run", version_timeout)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            await runtime.endpoint("fixture")
+        assert len(children) == 1 and children[0].returncode is not None
+        assert runtime.record("fixture") is None
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def test_watcher_launch_failure_is_recorded_and_retryable(tmp_path, monkeypatch):
+    import subprocess
+
+    runtime = SimpleNamespace(state=tmp_path, home=tmp_path, binary="fixture", app_socket="fixture.sock")
+    tasks = Tasks(runtime)
+    attempts = []
+
+    def spawn_fixture(*args, **kwargs):
+        attempts.append(args[0])
+        if len(attempts) == 1:
+            raise OSError("fixture spawn failed")
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(subprocess, "Popen", spawn_fixture)
+    args = ({"id": "source"}, "turn", {"id": "destination"}, "request")
+    with pytest.raises(OSError, match="fixture spawn failed"):
+        tasks.launch_watcher(*args)
+    path, = (tmp_path / "watches").glob("*.json")
+    failed = read_json(path)
+    assert failed["state"] == "failed" and failed["launchFailed"] is True
+    assert "fixture spawn failed" in failed["error"]
+    retried = tasks.launch_watcher(*args)
+    assert retried["watchFile"] == str(path) and retried["watchPid"] == 123
+    assert read_json(path)["state"] == "pending"
+    assert "launchFailed" not in read_json(path)
+    assert len(attempts) == 2

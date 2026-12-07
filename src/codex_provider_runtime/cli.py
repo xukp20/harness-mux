@@ -23,7 +23,7 @@ from .config import (
     save_node_config,
     save_state_dir,
 )
-from .gc import format_gc_text, run_gc
+from .gc import format_gc_text, run_gc, validate_gc_days
 from .inbox import ConsumerBusyError, InboxUsageError, format_inbox_list_text
 from .mail import (
     DEFAULT_SCOPE,
@@ -457,6 +457,32 @@ async def _run_node_command(args) -> dict:
     return {"nodes": [await _remote_inv(spec)]}
 
 
+def _inbox_payload(args):
+    if args.payload_json is not None:
+        raw, source = args.payload_json, "--payload-json"
+    elif args.payload_file is not None:
+        raw, source = Path(args.payload_file).read_text(encoding="utf-8"), "--payload-file JSON"
+    else:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise UsageFailure(f"Invalid {source}: {error}") from error
+
+
+def _wait_targets(args, registry: NodeRegistry, default_node: str | None):
+    local = {"threads": [], "names": [], "inboxes": []}
+    remote = {}
+    for bucket, targets in (("threads", args.thread), ("names", args.name), ("inboxes", args.inbox)):
+        for raw in targets:
+            node, bare = registry.parse_qualified_ref(raw, default_node=default_node)
+            if node is None or (bucket == "inboxes" and registry.is_same_bus(registry.get(node))):
+                local[bucket].append(bare)
+            else:
+                remote.setdefault(node, {"threads": [], "names": [], "inboxes": []})[bucket].append(bare)
+    return local["threads"], local["names"], local["inboxes"], remote
+
+
 async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor: str | None, explicit_actor: str | None, body: str | None, request_id: str) -> dict:
     command = args.command
     transport = SshTransport(spec)
@@ -516,7 +542,9 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             "timeout": float(getattr(args, "timeout", 3600)),
             "consumer": registry.qualify_sender(getattr(args, "consumer", None)) if getattr(args, "consumer", None) else None,
         }
-        call_timeout = float(args.timeout) + 30.0 if getattr(args, "wait", False) else 60.0
+        call_timeout = 60.0
+        if rpc_args["wait"]:
+            call_timeout = rpc_args["timeout"] + 30.0 if rpc_args["timeout"] else None
         return await transport.call(
             command, rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
@@ -527,17 +555,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
 
     if command == "inbox":
         if args.inbox_command == "push":
-            payload = None
-            if args.payload_json is not None:
-                try:
-                    payload = json.loads(args.payload_json)
-                except json.JSONDecodeError as error:
-                    raise UsageFailure(f"Invalid --payload-json: {error}") from error
-            elif args.payload_file is not None:
-                try:
-                    payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
-                except json.JSONDecodeError as error:
-                    raise UsageFailure(f"Invalid --payload-file JSON: {error}") from error
+            payload = _inbox_payload(args)
             rpc_args = {
                 "channel": args.channel,
                 "kind": args.kind,
@@ -640,7 +658,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     raise UsageFailure(f"Command '{command}' is not supported with remote --node '{spec.name}'")
 
 
-async def run(args, *, commit_callbacks=None):
+async def run(args, *, commit_callbacks=None, delivery_checks=None):
     command = args.command
     if command == "_watch":
         return await run_watcher(args.path)
@@ -798,74 +816,49 @@ async def run(args, *, commit_callbacks=None):
         if args.peek and not args.consumer:
             raise UsageFailure("--peek requires --consumer")
 
-        # Partition wait targets across local vs remote nodes when multi-node refs are present.
+        local_threads, local_names, local_inboxes, remote_targets = args.thread, args.name, args.inbox, {}
         if registry is not None:
-            local_threads: list[str] = []
-            local_names: list[str] = []
-            local_inboxes: list[str] = []
-            remote_targets: dict[str, dict[str, list[str]]] = {}
+            local_threads, local_names, local_inboxes, remote_targets = _wait_targets(args, registry, node_arg)
 
-            def _bucket(n: str) -> dict[str, list[str]]:
-                return remote_targets.setdefault(n, {"threads": [], "names": [], "inboxes": []})
-
-            for raw_t in args.thread:
-                rnode, bare = registry.parse_qualified_ref(raw_t, default_node=node_arg)
-                if rnode is None:
-                    local_threads.append(bare)
-                else:
-                    _bucket(rnode)["threads"].append(bare)
-            for raw_n in args.name:
-                rnode, bare = registry.parse_qualified_ref(raw_n, default_node=node_arg)
-                if rnode is None:
-                    local_names.append(bare)
-                else:
-                    _bucket(rnode)["names"].append(bare)
-            for raw_i in args.inbox:
-                rnode, bare = registry.parse_qualified_ref(raw_i, default_node=node_arg)
-                if rnode is not None and registry.is_same_bus(registry.get(rnode)):
-                    # Same shared bus -> listen directly on local busDir without SSH!
-                    rnode = None
-                if rnode is None:
-                    local_inboxes.append(bare)
-                else:
-                    _bucket(rnode)["inboxes"].append(bare)
-
-            if remote_targets:
-                if args.turn:
-                    raise UsageFailure("--turn is only supported for single-thread local wait")
-                local_tasks_obj = None
-                local_rows: list[dict] = []
-                if local_threads or local_names or local_inboxes:
-                    rt_local = Runtime(
-                        args.home,
-                        args.binary,
-                        args.app_socket,
-                        state_dir=getattr(args, "state_dir", None),
-                        bus_dir=getattr(args, "bus_dir", None),
-                        require_binary=bool(local_threads or local_names),
-                    )
-                    local_tasks_obj = Tasks(rt_local)
-                    for tid in local_threads:
-                        local_rows.append(await local_tasks_obj.resolve(thread=tid, provider=args.provider))
-                    for title in local_names:
-                        local_rows.append(await local_tasks_obj.resolve(name=title, provider=args.provider))
-                return await wait_across_nodes(
-                    registry=registry,
-                    local_tasks=local_tasks_obj,
-                    local_rows=local_rows,
-                    local_inboxes=local_inboxes,
-                    remote_targets=remote_targets,
-                    inbox_kinds=args.inbox_kind,
-                    markers=args.wake_on_marker,
-                    marker_mode=args.marker_match,
-                    consumer=args.consumer,
-                    no_advance=args.no_advance,
-                    timeout=args.timeout,
-                    idle_timeout=args.idle_timeout,
-                    sender=explicit_actor if args.external else actor,
-                    external=args.external,
-                    commit_callbacks=commit_callbacks,
+        if remote_targets:
+            if args.turn:
+                raise UsageFailure("--turn is only supported for single-thread local wait")
+            local_tasks_obj = None
+            local_rows: list[dict] = []
+            if local_threads or local_names or local_inboxes:
+                rt_local = Runtime(
+                    args.home,
+                    args.binary,
+                    args.app_socket,
+                    state_dir=getattr(args, "state_dir", None),
+                    bus_dir=getattr(args, "bus_dir", None),
+                    require_binary=bool(local_threads or local_names),
                 )
+                local_tasks_obj = Tasks(rt_local)
+                for tid in local_threads:
+                    local_rows.append(await local_tasks_obj.resolve(thread=tid, provider=args.provider))
+                for title in local_names:
+                    local_rows.append(await local_tasks_obj.resolve(name=title, provider=args.provider))
+            return await wait_across_nodes(
+                registry=registry,
+                local_tasks=local_tasks_obj,
+                local_rows=local_rows,
+                local_inboxes=local_inboxes,
+                remote_targets=remote_targets,
+                inbox_kinds=args.inbox_kind,
+                markers=args.wake_on_marker,
+                marker_mode=args.marker_match,
+                consumer=args.consumer,
+                no_advance=args.no_advance,
+                timeout=args.timeout,
+                idle_timeout=args.idle_timeout,
+                sender=explicit_actor if args.external else actor,
+                external=args.external,
+                commit_callbacks=commit_callbacks,
+                delivery_checks=delivery_checks,
+                peek=args.peek,
+                provider=args.provider,
+            )
 
         is_multi_wait = (
             (len(args.thread) + len(args.name) != 1)
@@ -886,10 +879,7 @@ async def run(args, *, commit_callbacks=None):
             raise UsageFailure("--seq must be nonnegative")
 
     if command == "gc":
-        if args.max_age_days < 0:
-            raise UsageFailure("--max-age-days must be nonnegative")
-        if args.trim_inbox_days is not None and args.trim_inbox_days < 0:
-            raise UsageFailure("--trim-inbox-days must be nonnegative")
+        validate_gc_days(args.max_age_days, args.trim_inbox_days)
 
     needs_binary = not (
         command in {"inbox", "mail", "gc", "commit"}
@@ -920,9 +910,10 @@ async def run(args, *, commit_callbacks=None):
     if command == "gc":
         return run_gc(
             runtime.state,
-            runtime.run,
+            runtime.doorbell_dir,
             bus_dir=runtime.bus_dir,
             shared_fs=runtime.shared_bus,
+            node_id=runtime.node_id,
             max_age_days=args.max_age_days,
             trim_inbox_days=args.trim_inbox_days,
             dry_run=args.dry_run,
@@ -988,17 +979,7 @@ async def run(args, *, commit_callbacks=None):
 
     if command == "inbox":
         if args.inbox_command == "push":
-            payload = None
-            if args.payload_json is not None:
-                try:
-                    payload = json.loads(args.payload_json)
-                except json.JSONDecodeError as error:
-                    raise UsageFailure(f"Invalid --payload-json: {error}") from error
-            elif args.payload_file is not None:
-                try:
-                    payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
-                except json.JSONDecodeError as error:
-                    raise UsageFailure(f"Invalid --payload-file JSON: {error}") from error
+            payload = _inbox_payload(args)
             if actor:
                 tasks.presence.touch(actor, channels=[args.channel], armed=False)
             push_desc = {
@@ -1104,16 +1085,16 @@ async def run(args, *, commit_callbacks=None):
         return {"threads": rows}
     if command == "wait":
         if not is_multi_wait:
-            row = await tasks.resolve(args.thread[0] if args.thread else None, args.name[0] if args.name else None, args.provider)
+            row = await tasks.resolve(local_threads[0] if local_threads else None, local_names[0] if local_names else None, args.provider)
             return await tasks.wait(row, args.turn, args.timeout)
         rows = []
-        for tid in args.thread:
+        for tid in local_threads:
             rows.append(await tasks.resolve(thread=tid, provider=args.provider))
-        for title in args.name:
+        for title in local_names:
             rows.append(await tasks.resolve(name=title, provider=args.provider))
         return await tasks.wait_multi(
             rows,
-            inboxes=args.inbox,
+            inboxes=local_inboxes,
             inbox_kinds=args.inbox_kind,
             markers=args.wake_on_marker,
             marker_mode=args.marker_match,
@@ -1124,6 +1105,7 @@ async def run(args, *, commit_callbacks=None):
             timeout=args.timeout,
             idle_timeout=args.idle_timeout,
             commit_callbacks=commit_callbacks,
+            delivery_checks=delivery_checks,
         )
     source = None
     if command == "fork":
@@ -1203,11 +1185,15 @@ async def run(args, *, commit_callbacks=None):
 def main(argv=None):
     args = parser().parse_args(argv)
     commit_callbacks = []
+    delivery_checks = []
     try:
-        result = asyncio.run(run(args, commit_callbacks=commit_callbacks))
+        result = asyncio.run(run(args, commit_callbacks=commit_callbacks, delivery_checks=delivery_checks))
+        output = _render_output(args, result)
+        for check in delivery_checks:
+            check()
         # ASCII JSON survives Windows legacy console encodings; JSON decoders
         # recover the original Unicode titles, messages and paths exactly.
-        print(_render_output(args, result), flush=True)
+        print(output, flush=True)
         for callback in commit_callbacks:
             callback()
         return status_code(result)

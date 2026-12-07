@@ -2,6 +2,20 @@
 
 All notable changes to `codex-provider-runtime` (`cpr`) are documented in this file.
 
+## [0.4.2] - 2026-12-07
+
+### Fixed
+- Isolated managed Codex services by home and state directory, while keeping inbox doorbells shared by bus.
+- Preserved GC locks, rejected invalid retention limits, and recovered mail and inbox appends after a truncated log line.
+- Fixed cross-node peek, provider selection, wait errors and timeouts, and same-bus target routing.
+- Protected cursor progress after lease preemption and preserved listener presence during ordinary bus activity.
+- Serialized configuration updates, restored explicit state-directory isolation, and cleaned up failed service and watcher launches.
+- Isolated SSH connection reuse by connection options.
+
+### Improved
+- Reduced inbox log parsing and shared CLI routing and payload parsing code.
+- Reported the package version during native RPC initialization.
+
 ## [0.4.1] - 2026-12-03
 
 ### Improved

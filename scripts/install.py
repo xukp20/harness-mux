@@ -24,6 +24,9 @@ import tempfile
 import tomllib
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from codex_provider_runtime.state import FileLock, atomic_json
+
 
 NAME = "codex-provider-runtime"
 CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks", "codex-provider-external", "codex-delegation")
@@ -213,10 +216,10 @@ def validate_state_dir(raw):
 
 
 def load_existing_config(path):
-    if not path.exists():
-        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
     except (json.JSONDecodeError, OSError) as error:
         raise InstallError(f"Invalid CPR config file {path}: {error}") from error
     if not isinstance(data, dict):
@@ -225,25 +228,10 @@ def load_existing_config(path):
 
 
 def write_state_dir_config(resolved_state_dir, path):
-    data = load_existing_config(path)
-    data["stateDir"] = str(resolved_state_dir)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".new-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    with FileLock(path.with_name(path.name + ".lock")):
+        data = load_existing_config(path)
+        data["stateDir"] = str(resolved_state_dir)
+        atomic_json(path, data)
     return path
 
 

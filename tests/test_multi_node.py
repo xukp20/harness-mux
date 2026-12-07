@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from codex_provider_runtime import cli, rpc as rpc_mod
+from codex_provider_runtime import cli, presence as presence_mod, rpc as rpc_mod
 from codex_provider_runtime.config import (
     ConfigUsageError,
     save_config_fields,
@@ -22,6 +22,8 @@ from codex_provider_runtime.inbox import ConsumerBusyError, CursorStore, InboxDo
 from codex_provider_runtime.nodes import NodeRegistry, NodeSpec
 from codex_provider_runtime.presence import PresenceStore
 from codex_provider_runtime.rpc import DeliveryUnknownError, PROTO_VERSION, SshTransport, build_ssh_argv
+from codex_provider_runtime.tasks import Tasks
+from codex_provider_runtime.transport import TransportError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -341,7 +343,8 @@ def test_daemon_free_presence_states_and_gc(tmp_path: Path):
     assert store.list_instances() == []
 
 
-def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, capsys):
+@pytest.mark.parametrize("peek", [False, True])
+def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, capsys, peek):
     """Verify real local-vs-remote wait orchestration + two-phase commit after stdout flush."""
     cfg_file = tmp_path / "local-cfg.json"
     local_state = tmp_path / "local-state"
@@ -393,7 +396,7 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
         [
             "wait", "--inbox", "local-ch", "--inbox", "cpu05:remote-ch",
             "--consumer", "lead", "--timeout", "10",
-        ],
+        ] + (["--peek"] if peek else []),
         capsys,
     )
     t_push.join(timeout=5)
@@ -404,6 +407,7 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
     assert waited["cursor"]["twoPhaseCommit"] is True
     assert waited["events"][0]["node"] == "cpu05"
     assert waited["events"][0]["summary"] == "Remote task done"
+    assert waited["cursor"]["advanced"] is not peek
 
     # Verify subcommand-level --as works identically on `wait` (matches mail/inbox UX)
     code, out, err = _run_cli(
@@ -416,13 +420,272 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
     assert code == 5, err
     assert json.loads(out)["status"] == "timeout"
 
-    # Confirm two-phase commit actually advanced the remote cursor after stdout flush!
+    unread = [
+        "--node", "cpu05", "inbox", "list", "--channel", "remote-ch",
+        "--consumer", "lead", "--unread-only",
+    ]
+    if peek:
+        code, out, err = _run_cli(unread, capsys)
+        assert code == 0, err
+        assert [row["seq"] for row in json.loads(out)["messages"]] == [1]
+        code, out, err = _run_cli(["--node", "cpu05", "commit", "--token", waited["commitToken"]], capsys)
+        assert code == 0, err
+        assert json.loads(out)["committed"] is True
+    else:
+        assert "commitToken" not in waited
+
     code, out, err = _run_cli(
-        [
-            "--node", "cpu05", "inbox", "list", "--channel", "remote-ch",
-            "--consumer", "lead", "--unread-only",
-        ],
-        capsys,
+        unread, capsys,
     )
     assert code == 0, err
     assert json.loads(out)["messages"] == []
+
+
+def test_ssh_control_path_distinguishes_connection_options(tmp_path, monkeypatch):
+    monkeypatch.setenv("CPR_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(rpc_mod.sys, "platform", "linux")
+
+    def socket_for(*options):
+        spec = NodeSpec(name="peer", target="same-host", ssh_options=options)
+        return next(arg for arg in build_ssh_argv(spec) if arg.startswith("ControlPath="))
+
+    first = socket_for("Port=22", "User=alice", "IdentityFile=/first", "IdentityFile=/second")
+    assert first == socket_for("user alice", "IdentityFile=/first", "PORT = 22", "IdentityFile=/second")
+    assert first != socket_for("Port=2222", "User=alice", "IdentityFile=/first", "IdentityFile=/second")
+    assert first != socket_for("Port=22", "User=bob", "IdentityFile=/first", "IdentityFile=/second")
+    assert first != socket_for("Port=22", "User=alice", "IdentityFile=/second", "IdentityFile=/first")
+    assert first != socket_for("Port=22", "User=alice", "IdentityFile=/first", "IdentityFile=/second", "Hostname=another")
+
+
+@pytest.mark.parametrize("qualifier", ["local", "peer"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_wait_uses_bare_same_bus_target_and_preserves_local_peek(tmp_path, monkeypatch, capsys, qualifier, mixed):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    save_config_fields(bus="lab", node_id="this-node", config_path=cfg)
+    save_node_config("peer", {"target": "peer-host", "bus": "lab"}, config_path=cfg)
+    save_node_config("other", {"target": "other-host"}, config_path=cfg)
+    base = ["--state-dir", str(tmp_path / "state"), "--bus-dir", str(tmp_path / "bus")]
+
+    async def inactive_remote(self, args, **kwargs):
+        assert mixed and self.spec.name == "other"
+        await asyncio.Future()
+
+    monkeypatch.setattr(SshTransport, "call_wait", inactive_remote)
+    code, _, err = _run_cli(base + ["inbox", "push", "--channel", "coord", "--kind", "done", "--summary", "ready"], capsys)
+    assert code == 0, err
+    targets = ["--inbox", f"{qualifier}:coord"] + (["--inbox", "other:coord"] if mixed else [])
+    code, out, err = _run_cli(base + ["wait", *targets, "--peek", "--consumer", "lead", "--timeout", "1"], capsys)
+    assert code == 0, err
+    result = json.loads(out)
+    assert result["events"][0]["channel"] == "coord"
+    assert result["cursor"]["advanced"] is False
+    if mixed:
+        assert result["node"] == "this-node"
+    assert CursorStore(tmp_path / "bus", tmp_path / "run").load("lead")["inboxes"] == {}
+    code, out, err = _run_cli(base + ["commit", "--token", result["commitToken"]], capsys)
+    assert code == 0 and json.loads(out)["committed"], err
+
+
+def test_cross_node_wait_passes_provider_to_remote_thread_resolution(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    save_node_config("peer", {"target": "peer-host"}, config_path=cfg)
+    resolved = []
+
+    async def call_wait(self, args, **kwargs):
+        envelope = self._build_envelope("wait", {
+            **args, "stateDir": str(tmp_path / "remote"), "binary": sys.executable,
+        })
+        return await rpc_mod.dispatch_rpc_request(envelope)
+
+    async def resolve(self, thread=None, name=None, provider=None):
+        resolved.append((thread, name, provider))
+        return {"id": thread or "by-name", "modelProvider": provider}
+
+    async def wait_multi(self, rows, **kwargs):
+        return {"status": "events", "events": [{"id": row["id"]} for row in rows]}
+
+    monkeypatch.setattr(SshTransport, "call_wait", call_wait)
+    monkeypatch.setattr(Tasks, "resolve", resolve)
+    monkeypatch.setattr(Tasks, "wait_multi", wait_multi)
+    code, out, err = _run_cli([
+        "wait", "--thread", "peer:t1", "--name", "peer:Named thread", "--provider", "fixture",
+    ], capsys)
+    assert code == 0, err
+    assert json.loads(out)["node"] == "peer"
+    assert resolved == [("t1", None, "fixture"), (None, "Named thread", "fixture")]
+
+
+@pytest.mark.parametrize("timeouts", [False, True])
+def test_cross_node_wait_reports_all_failures_but_preserves_real_timeout(tmp_path, monkeypatch, capsys, timeouts):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    for node in ("one", "two"):
+        save_node_config(node, {"target": node}, config_path=cfg)
+
+    async def call_wait(self, args, **kwargs):
+        if timeouts and self.spec.name == "two":
+            return {"status": "timeout"}
+        raise TransportError(f"{self.spec.name} unreachable")
+
+    monkeypatch.setattr(SshTransport, "call_wait", call_wait)
+    code, out, err = _run_cli(["wait", "--inbox", "one:coord", "--inbox", "two:coord", "--timeout", "0"], capsys)
+    if timeouts:
+        assert code == 5
+        assert json.loads(out)["nodeErrors"][0]["error"] == "one unreachable"
+    else:
+        assert code == 1 and not out
+        assert "unreachable" in json.loads(err)["error"]
+
+
+@pytest.mark.parametrize("command", ["send", "create", "fork", "resume"])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_remote_mutation_wait_zero_has_no_deadline_and_preserves_delivery_unknown(
+    tmp_path, monkeypatch, capsys, command, disconnect,
+):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    save_node_config("peer", {"target": "peer-host"}, config_path=cfg)
+    original = SshTransport.call
+    timeouts = []
+
+    async def call(self, op, args, **kwargs):
+        assert op == command and args["wait"] and args["timeout"] == 0
+        timeouts.append(kwargs["timeout"])
+        return await original(self, op, args, **kwargs)
+
+    success = 'import sys; sys.stdin.read(); print(\'{"ok":true,"result":{"status":"completed"}}\')'
+    lost = 'import sys; sys.stdin.read(); sys.exit(255)'
+    monkeypatch.setattr(SshTransport, "call", call)
+    monkeypatch.setattr(rpc_mod, "build_ssh_argv", lambda spec: [sys.executable, "-c", lost if disconnect else success])
+    target = [] if command == "create" else ["--thread", "t1"]
+    code, out, err = _run_cli([
+        "--node", "peer", command, *target, "--message", "fixture", "--wait", "--timeout", "0",
+        "--request-id", "disconnect-fixture",
+    ], capsys)
+    assert timeouts == [None]
+    if disconnect:
+        assert code == 7 and not out
+        result = json.loads(err)
+        assert result["status"] == "delivery_unknown" and result["requestId"] == "disconnect-fixture"
+    else:
+        assert code == 0, err
+        assert json.loads(out)["status"] == "completed"
+
+
+def test_presence_activity_keeps_listener_pid_sockets_and_owner(tmp_path, monkeypatch, capsys):
+    bus = tmp_path / "bus"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setenv("CPR_NODE_ID", "test-node")
+    monkeypatch.setenv("CPR_INSTANCE_ID", "script:test-node:session")
+    store = PresenceStore(bus, "test-node")
+    pid = os.getpid()
+    listener_pid = pid + 1
+    monkeypatch.setattr(presence_mod.psutil, "pid_exists", lambda value: value in {pid, listener_pid})
+    doorbell = tmp_path / "listener.sock"
+    doorbell.touch()
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(presence_mod, "os", SimpleNamespace(getpid=lambda: listener_pid, environ=os.environ))
+    listener = store.touch("agent", armed=True, channels=["coord"], socket_paths=[str(doorbell)])
+    monkeypatch.setattr(presence_mod, "os", os)
+    base = ["--state-dir", str(tmp_path / "state"), "--bus-dir", str(bus), "--as", "agent"]
+    assert _run_cli(base + ["mail", "check"], capsys)[0] == 0
+    assert _run_cli(base + ["inbox", "push", "--channel", "coord", "--kind", "done", "--summary", "ready"], capsys)[0] == 0
+
+    store.disarm(listener["instanceId"])
+    record = json.loads(store.path(listener["instanceId"]).read_text(encoding="utf-8"))
+    assert record["pid"] == listener_pid and record["lastSeen"] >= listener["lastSeen"]
+    assert record["armed"] and record["socketPaths"] == [str(doorbell)]
+    assert store.list_instances()[0]["status"] == "armed"
+
+    replacement = store.touch("agent", armed=True, channels=["coord"], socket_paths=[str(doorbell)])
+    store.disarm(listener["instanceId"], listener_id=listener["listenerId"])
+    assert store.list_instances()[0]["status"] == "armed"
+    store.disarm(replacement["instanceId"], listener_id=replacement["listenerId"])
+    assert store.list_instances()[0]["status"] == "recent"
+
+
+async def test_legacy_commit_token_applies_and_rejects_newer_cursor_progress(tmp_path):
+    from codex_provider_runtime.inbox import InboxUsageError
+    from codex_provider_runtime.state import atomic_json
+
+    store = CursorStore(tmp_path, tmp_path / "run")
+    await store.anchor_thread("lead", "thread", baseline_turn_id="t1")
+
+    def stage_legacy(token, turn, seq):
+        atomic_json(tmp_path / "commits" / f"{token}.json", {
+            "token": token, "consumer": "lead", "stagedAt": time.time(), "committed": False,
+            "cursor": {"threads": {"thread": {"baselineTurnId": turn}}, "inboxes": {"coord": {"lastSeq": seq}}},
+        })
+
+    stage_legacy("cmt-legacy", "t2", 2)
+    assert (await store.apply_commit(tmp_path, "cmt-legacy"))["committed"]
+    assert store.load("lead")["threads"]["thread"]["baselineTurnId"] == "t2"
+    stage_legacy("cmt-legacy-stale", "t3", 3)
+    await store.anchor_thread("lead", "thread", baseline_turn_id="t4")
+    await store.ack_inbox("lead", "coord", 4)
+    with pytest.raises(InboxUsageError, match="Stale commit token"):
+        await store.apply_commit(tmp_path, "cmt-legacy-stale")
+    current = store.load("lead")
+    assert current["threads"]["thread"]["baselineTurnId"] == "t4"
+    assert current["inboxes"]["coord"]["lastSeq"] == 4
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_inbox_payload_file_uses_same_parser_for_local_and_remote(tmp_path, monkeypatch, capsys, remote):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("CPR_CONFIG_FILE", str(cfg))
+    save_node_config("peer", {"target": "peer-host"}, config_path=cfg)
+
+    async def call(self, op, args, **kwargs):
+        return await rpc_mod.dispatch_rpc_request(self._build_envelope(op, {
+            **args, "stateDir": str(tmp_path / "remote"),
+        }))
+
+    monkeypatch.setattr(SshTransport, "call", call)
+    payload_file = tmp_path / "payload.json"
+    payload = {"phase": "阶段", "items": [1, 2]}
+    payload_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    base = ["--node", "peer"] if remote else ["--state-dir", str(tmp_path / "local")]
+    argv = base + ["inbox", "push", "--channel", "coord", "--kind", "done", "--summary", "ready",
+                   "--payload-file", str(payload_file)]
+    code, out, err = _run_cli(argv, capsys)
+    assert code == 0, err
+    assert json.loads(out)["payload"] == payload
+    payload_file.write_text("{bad", encoding="utf-8")
+    code, out, err = _run_cli(argv, capsys)
+    assert code == 2 and not out
+    assert "Invalid --payload-file JSON" in json.loads(err)["error"]
+
+
+async def test_rpc_flushes_one_response_before_deferred_cursor_commit(monkeypatch, capsys):
+    import io
+    from types import SimpleNamespace
+
+    class FlushedOutput(io.StringIO):
+        flushed = False
+
+        def flush(self):
+            self.flushed = True
+            super().flush()
+
+    output = FlushedOutput()
+
+    def commit():
+        assert output.flushed
+        raise ConsumerBusyError("lease superseded during flush")
+
+    async def dispatch(envelope, *, commit_callbacks, **kwargs):
+        commit_callbacks.append(commit)
+        return {"status": "events"}
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(rpc_mod.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'{"op":"wait"}\n')))
+        patcher.setattr(rpc_mod.sys, "stdout", output)
+        patcher.setattr(rpc_mod, "dispatch_rpc_request", dispatch)
+        assert await rpc_mod.run_rpc_stdio() == 2
+    assert json.loads(output.getvalue())["result"]["status"] == "events"
+    assert json.loads(capsys.readouterr().err)["errorType"] == "ConsumerBusyError"

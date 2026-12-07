@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import csv
 from dataclasses import asdict, dataclass
 import json
@@ -97,11 +98,15 @@ class Runtime:
         self.nodes_config = resolved["nodes"]
         # Keep AF_UNIX paths short. This is transient machine-local state.
         base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
-        run_seed = str(self.bus_dir) if self.bus_source in {"cli", "env", "config"} else (
-            str(self.state) if resolved["usingCustomState"] else str(self.home)
-        )
-        self.run = private_dir(base/("cpr-"+key(run_seed+str(os.getuid() if hasattr(os, "getuid") else Path.home()))[:12]))
+        user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
+        run_seed = str(self.home) + user
+        if self.state != self.home / "provider-runtime":
+            run_seed = f"{self.home}\0{self.state}\0{user}"
+        self.run = base / ("cpr-" + key(run_seed)[:12])
         private_socket_directory(self.run)
+        self.doorbell_dir = base / ("cpr-b" + key(f"{self.bus_dir}\0{user}")[:12])
+        if os.name != "nt":
+            private_socket_directory(self.doorbell_dir)
         self.config = self._read_config()
         profile = self.config.get("profiles", {}).get(self.config.get("profile"), {})
         self.default_provider = profile.get("model_provider", self.config.get("model_provider", "openai"))
@@ -194,7 +199,6 @@ class Runtime:
             log_path = self.run/(key(provider)+".log")
             with log_path.open("ab") as log:
                 process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
-            record = None
             try:
                 created = psutil.Process(process.pid).create_time()
                 version = subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
@@ -211,10 +215,17 @@ class Runtime:
                         await asyncio.sleep(.15)
                 raise RuntimeFailure(f"Native server did not become ready; inspect {log_path}")
             except BaseException:
-                if process.poll() is None and self.process_matches(record):
-                    process.terminate()
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+                try:
                     await asyncio.to_thread(process.wait, 10)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    await asyncio.to_thread(process.wait)
                 self.record_path(provider).unlink(missing_ok=True)
+                Path(sock).unlink(missing_ok=True)
                 raise
 
     async def catalog(self):

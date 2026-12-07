@@ -36,7 +36,7 @@
 By default, all persistent state across Codex, Claude, and Gemini converges into a single shared state directory (`$CODEX_HOME/provider-runtime`). Users who want to keep agent homes completely clean (or who do not use Codex) can persist a neutral directory once via `cpr config set --state-dir <DIR>` or `install.py --state-dir <DIR>`:
 
 - **State directory precedence**: `--state-dir` > `CPR_STATE_DIR` > explicit `--home` > neutral user config (`~/.config/cpr/config.json`, `%APPDATA%\cpr\config.json` on Windows, or `CPR_CONFIG_FILE`) > default `$CODEX_HOME/provider-runtime`.
-- **Doorbell alignment**: when using a custom state directory (`cli`, `env`, or `config`), transient sockets in `/tmp/cpr-<hash>/` are keyed by `stateDir` rather than `CODEX_HOME`, so all local agents share the same doorbell directory even if their `CODEX_HOME` differs or does not exist.
+- **Doorbell alignment**: local agents using the same `busDir` share a doorbell directory. Managed Codex services have a separate local directory keyed by `CODEX_HOME` and `stateDir`.
 
 ```text
 <state_dir>/                       # Node-local default: $CODEX_HOME/provider-runtime (or custom stateDir)
@@ -57,14 +57,17 @@ By default, all persistent state across Codex, Claude, and Gemini converges into
 │   ├── <ch_hash>.meta.json        #   Monotonic high-watermark lastSeq
 │   └── <ch_hash>.lock             #   Channel FileLock
 ├── presence/                      # Daemon-free opportunistic instance presence (armed/recent/stale)
-│   └── <instance_hash>.json       #   Written on wait arm/disarm and commands (0 heartbeat thread)
-└── cursors/                       # Constant 2 files per consumer (+ bus lease when shared)
+│   ├── <instance_hash>.json       #   Written on wait arm/disarm and commands (0 heartbeat thread)
+│   └── <instance_hash>.lock       #   Presence FileLock
+└── cursors/                       # Cursor and lease files per consumer
     ├── <consumer_hash>.json       #   Inbox & thread watermarks + sticky state
-    └── <consumer_hash>.lock       #   Cursor FileLock
+    ├── consumer-<hash>.lease.json #   Wait ownership and epoch
+    └── <consumer_hash>.lock       #   Shared by cursor and lease updates
 
-/tmp/cpr-<hash>/                   # Transient local sockets (excluded from backups)
-├── ibx-<ch8>-<pid>-<rand>.sock    # Active AF_UNIX DGRAM inbox doorbells
-├── consumer-<hash>.lock           # Single-owner non-blocking consumer lease
+/tmp/cpr-b<hash>/                  # Transient local sockets keyed by busDir
+└── ibx-<ch8>-<pid>-<rand>.sock    # Active AF_UNIX DGRAM inbox doorbells
+
+/tmp/cpr-<hash>/                   # Managed local services keyed by CODEX_HOME and stateDir
 └── <key(provider)[:12]>.sock / <key(provider)>.json  # Owned extra-provider App Server sockets & metadata
 ```
 
