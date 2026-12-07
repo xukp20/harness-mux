@@ -1,28 +1,28 @@
 # Usage
 
-Run `python scripts/run.py` from the runtime root, or use the absolute path to that script from another working directory. It imports the shared CLI from `src`; choose the installed Python environment containing the project's dependencies. Global options precede the command:
+Use the installed `hmux` entry point. From a portable bundle or checkout, you can also run `python scripts/run.py` using a Python environment with the runtime dependencies. Global options precede the command.
 
 ```text
-hmux [--config-file PATH] [--home PATH] [--state-dir PATH] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
+hmux [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
 ```
 
-`hmux` is the installed entry point. The `cpr` command and `python -m codex_provider_runtime.cli` remain compatible. For detailed documentation of Layer 2 symmetric messaging (`mail`, `inbox`, `gc`), see [messaging](messaging.md). For dual-layer architecture, disk layout, and safety boundaries, see [architecture](architecture.md).
+The `cpr` command and `python -m codex_provider_runtime.cli` remain compatible in v0.x. For Layer 2 messaging and storage details, see [messaging](messaging.md) and [architecture](https://github.com/xukp20/harness-mux/blob/main/docs/architecture.md). For Codex, Claude Code, Gemini/AGY, DSH, and Pi setup, see the [harness guides](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md).
 
 On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to `CODEX_HOME` or `~/.codex`. `--state-dir` (or `HMUX_STATE_DIR`) overrides the persistent runtime state root. `--as` (or `HMUX_AGENT`, alias `--sender`) sets symmetric agent identity; conflicting explicit `--as` and `--sender` values exit `2`. Provider IDs and authentication come from native Codex configuration and its environment. Never put credential values in command arguments or messages.
 
-Pure Layer 2 commands (`mail`, `inbox`, `gc`, and inbox-only `wait`) require **no Codex binary**.
+Layer 2 commands (`mail`, `inbox`, `gc`, and inbox-only `wait`) require **no Codex binary**. Use `gc --bus-only` when a sandbox grants write access only to `busDir`.
 
 Command results and runtime errors are JSON; argparse help and usage errors use its standard text output. Inspect both process status and returned operation status. A transport timeout, a receipt, or a successful send does not establish successful inference. Commands that mutate state accept `--request-id` for receipt deduplication; retain that ID and inspect current state before retrying an uncertain write. Deduplication does not justify replaying an operation under a new ID.
 
 ## Inspect and connect
 
 ```bash
-python scripts/run.py doctor
-python scripts/run.py server status --provider PROVIDER_ID
-python scripts/run.py list --name "part of a title"
-python scripts/run.py find --name "Exact or unique title" --provider PROVIDER_ID
-python scripts/run.py list --archived
-python scripts/run.py read --thread THREAD_ID
+hmux doctor
+hmux server status --provider PROVIDER_ID
+hmux list --name "part of a title"
+hmux find --name "Exact or unique title" --provider PROVIDER_ID
+hmux list --archived
+hmux read --thread THREAD_ID
 ```
 
 List, find, read and wait do not start inference. Titles resolve by exact match first, then a unique case-insensitive substring. Ambiguity returns candidates and performs no delivery. Prefer the resolved thread ID for later operations.
@@ -30,8 +30,8 @@ List, find, read and wait do not start inference. Titles resolve by exact match 
 Existing threads route through the provider recorded in their metadata. An explicit conflicting `--provider` fails before delivery. Create and fork may select a target provider. Sending, creating and resuming ensure the selected provider's service automatically. The default App is connection-only: if unavailable, the command reports an error rather than starting another service in its place. Other providers have at most one tool-managed service per local provider ID.
 
 ```bash
-python scripts/run.py server ensure --provider PROVIDER_ID --request-id ENSURE_REQUEST_ID
-python scripts/run.py server stop --provider PROVIDER_ID --request-id STOP_REQUEST_ID
+hmux server ensure --provider PROVIDER_ID --request-id ENSURE_REQUEST_ID
+hmux server stop --provider PROVIDER_ID --request-id STOP_REQUEST_ID
 ```
 
 Stop applies only to an owned service whose recorded process identity still matches. It never stops the default App. A registry entry or socket file alone does not prove the service is alive. Additional provider services need not be visible in the App interface. This runtime manages local services; it does not replace the App's cross-machine transport.
@@ -39,9 +39,9 @@ Stop applies only to an owned service whose recorded process identity still matc
 ## Create, fork and resume
 
 ```bash
-python scripts/run.py create --provider PROVIDER_ID --title "Review" --cwd /absolute/project --model gpt-6.2-sol --effort high --context-window 100000 --auto-compact-token-limit 80000 --request-id CREATE_REQUEST_ID
-python scripts/run.py fork --thread SOURCE_THREAD --provider TARGET_PROVIDER_ID --title "Experiment" --request-id FORK_REQUEST_ID
-python scripts/run.py resume --thread THREAD_ID --request-id RESUME_REQUEST_ID
+hmux create --provider PROVIDER_ID --title "Review" --cwd /absolute/project --model gpt-6.2-sol --effort high --context-window 100000 --auto-compact-token-limit 80000 --request-id CREATE_REQUEST_ID
+hmux fork --thread SOURCE_THREAD --provider TARGET_PROVIDER_ID --title "Experiment" --request-id FORK_REQUEST_ID
+hmux resume --thread THREAD_ID --request-id RESUME_REQUEST_ID
 ```
 
 Create and fork without `--message` create a thread without starting a turn. Fork preserves native source history at the supported completion boundary. Add `--message "Task brief" --wait` to create or fork and execute. Model, effort, context-window, auto-compaction threshold and working directory are per-task inputs; preserve the user's requested values. Full access and no approvals are fixed settings, with no CLI switches to redefine them.
@@ -53,10 +53,10 @@ Existing-thread commands accept `--thread ID` or `--name TITLE`; choose one. An 
 ## Send, wait and interrupt
 
 ```bash
-python scripts/run.py send --thread THREAD_ID --message "Follow-up brief" --mode followup --request-id SEND_REQUEST_ID
-python scripts/run.py send --name "Exact title" --message-file /absolute/path/brief.txt --mode start --wait --request-id ANOTHER_REQUEST_ID
-python scripts/run.py wait --thread THREAD_ID --turn TURN_ID --timeout 3600
-python scripts/run.py interrupt --thread THREAD_ID --turn TURN_ID --request-id INTERRUPT_REQUEST_ID
+hmux send --thread THREAD_ID --message "Follow-up brief" --mode followup --request-id SEND_REQUEST_ID
+hmux send --name "Exact title" --message-file /absolute/path/brief.txt --mode start --wait --request-id ANOTHER_REQUEST_ID
+hmux wait --thread THREAD_ID --turn TURN_ID --timeout 3600
+hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INTERRUPT_REQUEST_ID
 ```
 
 Send accepts exactly one message source: `--message` or `--message-file`.
@@ -95,13 +95,13 @@ External supervisors (such as AGY or Claude Code) and long-running multi-turn co
 
 ```bash
 # Anchor the consumer cursor before dispatching work to prevent send-to-wait races
-python scripts/run.py --external --sender Antigravity send --thread THREAD_A --message "Start phase 1" --consumer agy-main --request-id REQ_1
+hmux --external --sender Antigravity send --thread THREAD_A --message "Start phase 1" --consumer agy-main --request-id REQ_1
 
 # Monitor multiple threads + an inbox channel in one command
-python scripts/run.py --external wait \
+hmux --external wait \
   --thread THREAD_A --thread THREAD_B \
   --inbox agy-coord --inbox-kind blocked --inbox-kind decision --inbox-kind done \
-  --wake-on-marker "::cpr:escalate" --wake-on-marker "::cpr:done" \
+  --wake-on-marker "::hmux:escalate" --wake-on-marker "::hmux:done" \
   --consumer agy-main --timeout 0
 ```
 
@@ -110,23 +110,23 @@ Multi-target mode activates automatically whenever more than one thread/name is 
 Key behaviors in multi-target mode:
 
 - **Unified event delivery**: returns exit `0` with `status: "events"`, `worst` (`info` | `warning` | `error`), `events` (all ready events drained together), `threads` (status snapshot), and `cursor`. Non-zero exits are reserved for `wait` itself (`5` timeout, `2` usage/consumer conflict, `1` runtime error, `130` interrupted).
-- **Semantic markers (`--wake-on-marker`)**: scans only `agentMessage` items (never `userMessage`, `reasoning`, or command output) during active turns and at turn completion. Default `--marker-match line` matches markers at line start outside Markdown code fences (recommended prefix `::cpr:...`, e.g. `::cpr:escalate`); pass `--marker-match substring` for plain substring matching. Normal marker-less turn completions do not wake, while `failed`, `interrupted`, `waitingForInput`, and sustained endpoint disconnects always wake immediately.
-- **Persistent consumer cursor (`--consumer NAME`)**: stored under `<stateDir>/cursors/` or `<busDir>/cursors/`, depending on the wait target with a non-blocking lease lock (concurrent waiters on the same consumer exit `2`). On wake, JSON is flushed to stdout before atomically advancing the cursor; use `--no-advance` for read-only inspection. Sticky error states are deduplicated by state transition so re-arming never loops infinitely.
+- **Semantic markers (`--wake-on-marker`)** scan `agentMessage` items during active turns and at completion. The default `--marker-match line` matches the agreed marker at the start of a line outside Markdown code fences. Existing strings such as `::cpr:escalate` continue to work when both sides use them. Use `--marker-match substring` for substring matching. With markers configured, ordinary completions without a marker stay quiet. Failed, interrupted, waiting-for-input, and sustained disconnect events still wake the waiter.
+- **Persistent consumer cursors (`--consumer NAME`)** live in `<busDir>/cursors/`. A conflicting lease exits `2`. On wake, the command flushes JSON to stdout before advancing the cursor. Use `--no-advance` to inspect events or `--peek` to obtain a commit token. Sticky error states are deduplicated by state transition.
 - **Idle watchdog (`--idle-timeout SECONDS`)**: optionally emits `thread_idle_timeout` if a watched thread stays continuously idle without starting a new turn.
 
 ### Inbox commands
 
-Append-only JSONL channels live under `<busDir>/inboxes/` with `FileLock` serialization, monotonic high-watermark sequence numbers, and zero-polling `AF_UNIX` DGRAM doorbells on Linux/POSIX (automatic stat-polling fallback on Windows):
+Append-only JSONL channels live under `<busDir>/inboxes/`. File locks serialize appends, and sequence numbers increase monotonically. Waiters use file polling with optional local `AF_UNIX` datagram doorbells.
 
 ```bash
 # Push a mid-turn structured escalation (external callers must include --as or --sender)
-python scripts/run.py inbox push --as worker-1 --channel agy-coord --kind blocked --summary "Build failed on stage 2" --thread THREAD_A --phase B --details-path /abs/path/report.md --request-id PUSH_1
+hmux inbox push --as worker-1 --channel agy-coord --kind blocked --summary "Build failed on stage 2" --thread THREAD_A --phase B --details-path /abs/path/report.md --request-id PUSH_1
 
 # Audit channel history or unread items (supports --format json|text)
-python scripts/run.py inbox list --channel agy-coord --consumer agy-main --unread-only --limit 20 --format text
+hmux inbox list --channel agy-coord --consumer agy-main --unread-only --limit 20 --format text
 
 # Manually advance a consumer's inbox cursor (e.g. skip backlog before arming)
-python scripts/run.py inbox ack --channel agy-coord --consumer agy-main --latest
+hmux inbox ack --channel agy-coord --consumer agy-main --latest
 ```
 
 Ignored kinds (such as `progress` heartbeats when waiting with `--inbox-kind blocked`) remain persisted in the channel JSONL for audit via `inbox list` without waking the listener.
@@ -146,8 +146,8 @@ For full details and examples of `hmux mail send|check|list|read|ack` (scoped si
 ## Reply delivery
 
 ```bash
-python scripts/run.py send --thread WORK_THREAD --message "Task brief" --reply-to DESTINATION_THREAD --request-id WORK_REQUEST_ID
-python scripts/run.py reply --thread DESTINATION_THREAD --source WORK_THREAD --turn SOURCE_TURN --wait --request-id REPLY_REQUEST_ID
+hmux send --thread WORK_THREAD --message "Task brief" --reply-to DESTINATION_THREAD --request-id WORK_REQUEST_ID
+hmux reply --thread DESTINATION_THREAD --source WORK_THREAD --turn SOURCE_TURN --wait --request-id REPLY_REQUEST_ID
 ```
 
 `--reply-to` starts a single-use watcher so the initiating process need not remain waiting. When the source turn reaches a terminal state, the watcher sends the result to the destination using `followup` and verifies readback, then exits. An active destination is steered; an idle destination starts a new turn.
@@ -161,12 +161,12 @@ Report source completion, destination delivery/readback and destination turn exe
 External callers use the same entry point and local service registry, with global `--external`:
 
 ```bash
-python scripts/run.py --external find --name "Task title"
-python scripts/run.py --external --as Claude send --thread THREAD_ID --message-file /absolute/path/brief.txt --wait --request-id EXTERNAL_REQUEST_ID
+hmux --external find --name "Task title"
+hmux --external --as Claude send --thread THREAD_ID --message-file /absolute/path/brief.txt --wait --request-id EXTERNAL_REQUEST_ID
 ```
 
 Read-only operations do not require identity attribution. Mutating operations require `--as` or `--sender`; this label records origin and adds no permission. External send/create/resume use the same automatic service ensure and provider checks. Claude's installed external skill resolves its own code tree and calls this shared CLI; no old wrapper is needed.
 
 ## Native delegation
 
-For a native subagent assignment, use the independently installed `codex-delegation` skill. Read `$CODEX_HOME/codex-delegation/division.md` if present, or use the default division shipped with that skill. Ordinary task operations do not need this reference. Pass supported model and effort fields directly to `spawn_agent`; there is no profile apply step or global provider routing mode.
+For a native subagent assignment, use the separately installed skill. Read `$CODEX_HOME/codex-delegation/division.md` if present, or use the default division shipped with the skill. Pass supported model and effort fields directly to `spawn_agent`. [Codex Delegation](https://github.com/xukp20/codex-delegation)

@@ -1,14 +1,14 @@
 # Changelog
 
-All notable changes to `harness-mux` (formerly `codex-provider-runtime`) are documented in this file.
+Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
 ## [0.6.0] - 2026-12-07
 
-- Run Layer 2 messaging with only `busDir` writable. Inbox mutation receipts and inbox-only peek tokens live on the bus, with `gc --bus-only` for maintenance.
+- Release as `harness-mux` with `hmux` as the primary CLI, following the v0.5.0 rename. Keep the `cpr` entry point and legacy config and environment compatibility in v0.x. Native Codex delegation is maintained in [xukp20/codex-delegation](https://github.com/xukp20/codex-delegation).
+- Run Layer 2 messaging in sandboxes with only `busDir` writable. Inbox mutation receipts and inbox-only peek tokens live on the bus, with `hmux gc --bus-only` for maintenance.
 - Declare receiver doorbells in presence records. Local Unix datagrams support legacy senders, and file polling recovers missed notifications and sandbox bind failures.
-- Recognize Pi and DSH session identities and preserve listener presence across PID namespaces.
-- Add read-only `harness list` and `harness doctor`, a preview-first `harness setup` with backups and revert, and portable installer targets for Pi and DSH.
-- Harden bus-only GC, listener and cursor ownership, and v0.4.1 service and doorbell discovery.
+- Add first-class DSH and Pi support with portable installer targets and session detection. Add read-only `hmux harness list` and `hmux harness doctor`, plus preview-first `hmux harness setup` with backups and revert for all five supported harnesses.
+- Build on v0.4.2's managed-service isolation and flush-before-commit fixes. Preserve legacy listeners across PID namespaces, fence replayed wait leases across epoch units, and discover v0.4.1 managed services and doorbells.
 - Preserve shared-directory retries across upgrades. Use one inbox writer release on split buses and reconcile outstanding request IDs before rolling back, because pre-0.6 and 0.6 check different receipt directories.
 
 ## [0.5.0] - 2026-12-07

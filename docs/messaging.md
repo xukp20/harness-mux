@@ -1,6 +1,6 @@
 # Local Multi-Agent Messaging (`mail`, `inbox`, `wait`, `gc`)
 
-Layer 2 of `harness-mux` is a symmetric, file-backed collaboration bus for Codex, Claude Code, Gemini/AGY, Pi, DSH, and shell scripts. It requires no Codex binary or App server. `cpr` remains a compatible command alias.
+Layer 2 of `harness-mux` is a symmetric, file-backed collaboration bus for Codex, Claude Code, Gemini/AGY, Pi, DSH, and shell scripts. It requires no Codex binary or App server. `cpr` remains a compatible command alias in v0.x.
 
 It provides two orthogonal primitives:
 
@@ -123,9 +123,11 @@ hmux inbox ack --channel lean-coord --consumer agy-main --latest
 
 ## Pi and DSH
 
+For help installing or checking any of the five integrations, see the [harness guides](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md).
+
 - **Pi 1.8.0** can use the pinned `pi-async@0.5.4` extension to run `hmux wait --inbox` in the background and wake an idle session. Preview the skill and extension changes with `hmux harness setup pi --with-async-ext --format text`. Add `--apply` to confirm interactively or `--apply --yes` in scripts. Setup honors `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Background Pi children without `PI_SESSION_ID` use a process-scoped presence ID.
 - **DSH 0.2.2-rc.5** supports background `bash(run_in_background=true)`. Create the bus as a physical directory and launch headless DSH with `dsh --profile headless --permission-mode workspace-write --add-dir "$HMUX_BUS_DIR"`. DSH supplies its own endpoint for the DeepSeek provider. Set `DEEPSEEK_API_KEY` and leave `DEEPSEEK_BASE_URL` unset for that provider. A session with the default unlimited wake budget can continue waking while background completions arrive. Use `hmux harness doctor dsh` to inspect profile limits and any quiet delivery setting.
-- `hmux harness list` reports the five integrations. `hmux harness doctor [NAME]` reads host metadata and reports bus access and skill link status. `hmux harness setup dsh` previews skill links and an optional standalone overlay for the stock headless profile. It skips the overlay when an existing home or headless patch defines its own sandbox policy. After setup, preview a restore with `hmux harness setup NAME --revert` and confirm with `--apply`.
+- `hmux harness list` reports the five integrations. `hmux harness doctor [NAME]` reads host metadata and reports bus access and skill link status. `hmux harness setup dsh` previews skill links and an optional standalone overlay for the stock headless profile. The overlay is skipped for a custom bundle configuration or an existing home or headless patch that defines a sandbox policy. After setup, preview a restore with `hmux harness setup NAME --revert` and confirm with `--apply`.
 
 ## State Hygiene (`hmux gc`)
 

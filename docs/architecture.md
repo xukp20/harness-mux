@@ -1,15 +1,15 @@
 # Architecture & Storage Design
 
-`harness-mux` (`hmux`) is organized into two orthogonal layers sharing a single local state directory, symmetric identity model, and zero-polling doorbell primitive:
+`harness-mux` (`hmux`) has a provider-isolated Codex task runtime and a file-backed collaboration bus. The bus defaults to `stateDir`. A separate `busDir` lets messaging run in a sandbox that can write only to that directory.
 
 ```text
 +-----------------------------------------------------------------------+
 |  Layer 2: Universal Local Agent Collaboration Bus (Zero Codex Dep)    |
-|  Works symmetrically across Codex, Claude Code, Gemini/AGY, scripts   |
+|  Codex, Claude Code, Gemini/AGY, DSH, Pi, and shell scripts             |
 |  - Identity: --as / --sender / HMUX_AGENT                              |
 |  - Offline Mail: hmux mail (scoped single-table JSONL + per-reader ack)|
-|  - Online Wake:  hmux inbox + hmux wait --inbox (AF_UNIX DGRAM doorbell)|
-|  - Maintenance:  hmux gc (prune stale receipts/watches, optional trim) |
+|  - Online wake: hmux inbox + hmux wait --inbox (doorbell and polling)  |
+|  - Bus maintenance: hmux gc --bus-only                                |
 +-----------------------------------+-----------------------------------+
                                     | shares doorbell, cursor, & identity
 +-----------------------------------v-----------------------------------+
@@ -24,25 +24,30 @@
 
 ## Collaboration Matrix
 
+Supported external harnesses are Claude Code, Gemini/AGY, DSH, and Pi. See the [harness guides](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md) for setup and diagnostics.
+
 | Direction | Online Wake (Receiver-Armed) | Offline Pull-Only | Native Thread Control |
 | --- | --- | --- | --- |
 | Codex <-> Codex | `inbox push` + `wait --inbox` | `mail send` / `check` | `send` / `--reply-to` |
-| Claude / Gemini -> Codex | `inbox push` + `wait --inbox` | `mail send` / `check` | `send` (`--external --as`) |
-| Codex -> Claude / Gemini | `inbox push` wakes `wait` | `mail send` / `check` | Never injects external server |
-| Gemini <-> Gemini / Claude | `inbox push` wakes `wait` | `mail send` / `check` | Never injects external server |
+| External harness → Codex | `inbox push` + `wait --inbox` | `mail send` / `check` | `send` (`--external --as`) |
+| Codex → external harness | `inbox push` + `wait --inbox` | `mail send` / `check` | — |
+| External harness ↔ external harness | `inbox push` + `wait --inbox` | `mail send` / `check` | — |
 
 ## Storage & Backup Layout
 
-A fresh installation uses a [neutral state directory](usage.md#persistent-configuration). Existing state stays in place when only the legacy directory contains data. Select a directory explicitly when both defaults contain data. `hmux config set --state-dir <DIR>` and `install.py --state-dir <DIR>` persist an explicit choice. `cpr` remains a compatible CLI alias.
+A fresh installation uses a [neutral state directory](usage.md#persistent-configuration). Existing state stays in place when only the legacy directory contains data. Select a directory explicitly when both defaults contain data. `hmux config set --state-dir <DIR>` and `install.py --state-dir <DIR>` persist an explicit choice. `cpr` remains a compatible CLI alias in v0.x.
+
 ```text
 <state_dir>/                       # Node-local effective stateDir
 ├── contexts/                      # Saved custom context-window limits (Layer 1, node-local)
 ├── initial/                       # Unstarted thread settings before turn 1 (Layer 1, node-local)
-├── receipts/                      # Idempotency receipts (prune with `hmux gc`)
-├── commits/                       # Two-phase remote wait commit tokens (prune with `hmux gc`)
+├── receipts/                      # Task mutation receipts
+├── commits/                       # Peek tokens for waits that include Codex threads
 └── watches/                       # --reply-to watcher logs (prune with `hmux gc`)
 
-<bus_dir>/                         # Equals <state_dir> on single-machine; optionally shared on CephFS/NFSv4
+<bus_dir>/                         # Defaults to stateDir; can be shared on CephFS/NFSv4
+├── receipts/                      # Inbox push receipts
+├── commits/                       # Inbox-only peek tokens
 ├── mail/<scope>/                  # Constant 4 files per project scope
 │   ├── messages.jsonl             #   Append-only canonical mail (m-<seq>)
 │   ├── acks.jsonl                 #   Append-only per-reader ack receipts
@@ -53,15 +58,16 @@ A fresh installation uses a [neutral state directory](usage.md#persistent-config
 │   ├── <ch_hash>.meta.json        #   Monotonic high-watermark lastSeq
 │   └── <ch_hash>.lock             #   Channel FileLock
 ├── presence/                      # Daemon-free opportunistic instance presence (armed/recent/stale)
-│   ├── <instance_hash>.json       #   Written on wait arm/disarm and commands (0 heartbeat thread)
+│   ├── <instance_hash>.json       #   Instance activity and per-listener heartbeat and doorbell
 │   └── <instance_hash>.lock       #   Presence FileLock
-└── cursors/                       # Cursor and lease files per consumer
-    ├── <consumer_hash>.json       #   Inbox & thread watermarks + sticky state
-    ├── consumer-<hash>.lease.json #   Wait ownership and epoch
-    └── <consumer_hash>.lock       #   Shared by cursor and lease updates
+├── cursors/                       # Cursor and lease files per consumer
+│   ├── <consumer_hash>.json       #   Inbox and thread watermarks
+│   ├── consumer-<hash>.lease.json #   Wait ownership and epoch
+│   └── <consumer_hash>.lock       #   Shared by cursor and lease updates
+└── .sock/                         # Optional transient datagram sockets on a local bus
 
-/tmp/cpr-b<hash>/                  # Transient local sockets keyed by busDir
-└── ibx-<ch8>-<pid>-<rand>.sock    # Active AF_UNIX DGRAM inbox doorbells
+/tmp/cpr-b<hash>/                  # Legacy-compatible local doorbell socket directory
+└── ibx-<ch8>-<pid>-<rand>.sock    # Datagram sockets or aliases
 
 /tmp/cpr-<hash>/                   # Managed local services keyed by CODEX_HOME and stateDir
 └── <key(provider)[:12]>.sock / <key(provider)>.json  # Owned extra-provider App Server sockets & metadata
@@ -69,7 +75,7 @@ A fresh installation uses a [neutral state directory](usage.md#persistent-config
 
 ## Safety Boundaries
 
-1. **No external server injection**: `hmux` never pushes or injects messages into AGY/Gemini or Claude internal servers. Online wakeups happen strictly via receiver-armed `wait --inbox` doorbells; offline `mail` is 100% pull-only.
+1. **External agent messaging**. Online wakeups use receiver-armed `wait --inbox`. Offline mail is pull-only. Harness Mux never injects messages into external harness servers.
 2. **Default Codex App preservation**: `hmux` connects to the user's running default Codex App Server and never stops, restarts, or replaces it.
 3. **No silent provider switching**: existing Codex threads always route to the provider recorded in their metadata; conflicting `--provider` flags fail before delivery.
 4. **No auto-approval of unknown reverse requests**: unknown Codex server-to-client requests remain unanswered and surface as `waitingForInput`.

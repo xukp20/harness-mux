@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug or unexpected behavior in codex-provider-runtime
+description: Report a bug or unexpected behavior in Harness Mux
 labels: ["bug"]
 body:
   - type: textarea
@@ -13,11 +13,25 @@ body:
     id: env
     attributes:
       label: Environment
-      placeholder: "e.g., Linux/macOS/Windows, Python 3.11, cpr version, single-node or SSH multi-node"
+      placeholder: "e.g., Linux, Python 3.11, hmux 0.6.0, wheel, SSH multi-node"
+    validations:
+      required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Affected harnesses
+      multiple: true
+      options:
+        - Codex
+        - Claude Code
+        - Gemini/AGY
+        - DSH
+        - Pi
+        - Shell script or other
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
       label: Steps to reproduce / doctor output
-      description: Redact any private hostnames, provider names, or tokens.
+      description: Include the exact hmux command, exit code, and redacted output. For setup issues, run `hmux harness doctor <name> --format text` with `codex`, `claude`, `gemini`, `dsh`, or `pi`. For native Codex provider issues, use `hmux doctor`. Redact private paths, hostnames, provider names, and credentials.

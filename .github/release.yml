@@ -3,11 +3,11 @@ changelog:
     labels:
       - ignore-for-release
   categories:
-    - title: Features
+    - title: Harness Mux Features
       labels:
         - enhancement
         - feature
-    - title: Bug Fixes
+    - title: Bug Fixes and Compatibility
       labels:
         - bug
     - title: Documentation

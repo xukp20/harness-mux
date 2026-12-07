@@ -1,9 +1,9 @@
-# Contributing to `codex-provider-runtime`
+# Contributing to Harness Mux
 
-Contributions are welcome! Please keep changes focused, clean, and aligned with the project's core invariants:
+Report bugs and propose changes in the [Harness Mux repository](https://github.com/xukp20/harness-mux). Keep changes focused on these project invariants.
 
 1. **Zero persistent broker daemons**: preserve the single-machine zero-daemon experience and zero host-server injection boundary.
-2. **Strict backward compatibility**: single-machine workflows must work unchanged without multi-node configuration.
+2. **Backward compatibility**: keep single-machine workflows usable without multi-node configuration and preserve the v0.x `cpr` compatibility entry point.
 3. **Cross-platform hygiene**: keep code working across Linux, macOS, and Windows (Python 3.11+, UTF-8 JSON I/O, no POSIX-only assumptions on Windows paths).
 4. **Security first**: never bypass SSH host key verification, never interpolate user payloads into shell strings, and never log or transmit API credentials.
 
@@ -11,9 +11,14 @@ Contributions are welcome! Please keep changes focused, clean, and aligned with 
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e ".[test]"
-.venv/bin/pytest -q tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py tests/test_multi_node.py
+source .venv/bin/activate
+python -m pip install -e ".[test]"
+hmux --help
+python -m pytest -q tests/
 ```
 
-- When modifying `scripts/install.py` or `docs/`, verify `tests/test_install.py` passes and no private paths or credentials appear in tracked files.
-- Keep `skills/*/SKILL.md` concise; place detailed setup or reference material in `docs/` so agents load it only on demand.
+Use `HMUX_TEST_BINARY=/path/to/codex python -m pytest -q tests/` to include isolated native Codex and byte-proxy coverage.
+
+- Use `hmux` in current examples and keep `cpr` in compatibility examples.
+- For installer or documentation changes, check `tests/test_install.py` and keep private paths and credentials out of tracked files.
+- Keep `skills/*/SKILL.md` concise. Put detailed setup and reference material in `docs/`.

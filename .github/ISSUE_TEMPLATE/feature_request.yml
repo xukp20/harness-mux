@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new capability or improvement
+description: Propose an improvement to Harness Mux
 labels: ["enhancement"]
 body:
   - type: textarea
@@ -8,7 +8,20 @@ body:
       label: Use case / problem statement
     validations:
       required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Relevant harnesses
+      multiple: true
+      options:
+        - Codex
+        - Claude Code
+        - Gemini/AGY
+        - DSH
+        - Pi
+        - Shell script or other
   - type: textarea
     id: proposal
     attributes:
       label: Proposed design
+      description: Name the hmux command or integration you would change, if known.

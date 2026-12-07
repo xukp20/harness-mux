@@ -1,4 +1,4 @@
-name: Release Packages & Checksums
+name: Harness Mux Release Packages
 
 on:
   release:
@@ -64,7 +64,7 @@ jobs:
           python3 -m pip install --upgrade pip build
           python3 -m pip install -e ".[test]"
 
-      - name: Run unit test suite
+      - name: Run release tests
         run: |
           pytest -q tests/
 
@@ -88,12 +88,21 @@ jobs:
           tar -C build_bundle -czf "dist/harness-mux-${TAG}-bundle.tar.gz" "harness-mux-${TAG}"
           (cd build_bundle && zip -qr "../dist/harness-mux-${TAG}-bundle.zip" "harness-mux-${TAG}")
 
-          (cd dist && sha256sum *.whl *.tar.gz *.zip > SHA256SUMS.txt)
+          (
+            cd dist
+            sha256sum harness_mux-*.whl harness_mux-*.tar.gz \
+              "harness-mux-${TAG}-bundle.tar.gz" "harness-mux-${TAG}-bundle.zip" \
+              > SHA256SUMS.txt
+          )
           ls -lh dist/
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "$REPO" --clobber \
+            dist/harness_mux-*.whl dist/harness_mux-*.tar.gz \
+            "dist/harness-mux-${TAG}-bundle.tar.gz" "dist/harness-mux-${TAG}-bundle.zip" \
+            dist/SHA256SUMS.txt

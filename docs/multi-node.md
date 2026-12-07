@@ -16,8 +16,10 @@ To keep multi-machine setups unambiguous, `hmux` distinguishes four orthogonal l
 | :--- | :--- | :--- |
 | **1. Machine (Node)** | `node` (e.g. `local`, `cpu05`, `win-pc`) | Physical or virtual host owning compute, local filesystem, and SSH endpoint |
 | **2. Codex Provider Server** | `provider` (e.g. `openai`, `my-provider`) | Host-local `codex app-server` bound to a specific `node` (Layer 1) |
-| **3. Agent Harness** | `harness` (`codex`, `claude`, `gemini`, `script`) | Host agent runtime; only `codex` supports native thread control, all others use symmetric `mail`/`inbox` |
+| **3. Agent Harness** | `harness` (`codex`, `claude`, `gemini`, `dsh`, `pi`, `script`) | Host agent runtime. `mail` and `inbox` work across harnesses. Native thread control targets Codex threads. |
 | **4. Session vs Logical Address** | `threadId` / `instanceId` vs `agent@node` / `channel` / `scope` | Ephemeral session instances vs stable Layer 2 messaging addresses owned by a `bus` |
+
+Use the harness guides to set up each host integration before registering it as a node. [Harness setup and diagnostics](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md)
 
 ---
 
@@ -28,7 +30,7 @@ To keep multi-machine setups unambiguous, `hmux` distinguishes four orthogonal l
   - Without a shared filesystem, every node is its own implicit bus (`bus == node`).
   - With a reliable shared POSIX filesystem (CephFS or locked NFSv4), multiple nodes may declare the same logical `bus` name and shared `busDir`.
 - **Single routing rule**:
-  - Target belongs to the **same `bus`** as the local node -> operate directly on `busDir` (with hybrid local `AF_UNIX` + lightweight `stat()` wake).
+  - Target belongs to the **same `bus`** as the local node -> operate directly on `busDir`. Receivers detect shared-bus updates through file polling.
   - Target belongs to a **different `bus`**, or target is a **Layer 1 remote Codex object** -> forward a JSON-RPC envelope over the node's transport (`ssh`).
 
 > **Rule of thumb**: Have reliable CephFS/NFSv4 across Linux nodes? Share `busDir` for Layer 2 and use SSH for Layer 1. No shared filesystem (or mixing Windows/macOS/Linux)? Use SSH for both layers.
@@ -41,73 +43,73 @@ To keep multi-machine setups unambiguous, `hmux` distinguishes four orthogonal l
 
 Prerequisites:
 - Passwordless SSH already works (`ssh <target> ...`) using your normal `~/.ssh/config` and `known_hosts`.
-- Install `hmux` on the remote node. With the default bootstrap, a shell command lookup failure falls back to `cpr` for nodes still running the previous release. Use `--remote-command` for a custom launcher. Existing `--remote-cpr` flags and `remoteCpr` config keys are still accepted, with `remoteCommand` taking precedence when both keys are present.
+- Install `hmux` on the remote node. With the default bootstrap, a shell command lookup failure falls back to `cpr` for older v0.x nodes. Use `--remote-command` for a custom launcher. `--remote-cpr` and `remoteCpr` remain compatible, and `remoteCommand` takes precedence when both config keys are present.
 
 ```bash
 # Register a Linux/macOS node with a custom launcher
-python scripts/run.py node add cpu05 --ssh cpu05.internal \
+hmux node add cpu05 --ssh cpu05.internal \
   --remote-command "python3 /abs/path/to/harness-mux/scripts/run.py"
 
 # Optional: bind a specific isolated CODEX_HOME on the remote node
-python scripts/run.py node add cpu05 --ssh cpu05.internal \
+hmux node add cpu05 --ssh cpu05.internal \
   --remote-command "python3 /abs/path/to/harness-mux/scripts/run.py" \
   --codex-home /home/user/.codex-node5
 
 # Register a Windows node (via OpenSSH Server or SSH ReverseForward alias)
-python scripts/run.py node add win-pc --ssh my-win \
+hmux node add win-pc --ssh my-win \
   --remote-os windows \
   --remote-command "python C:/Users/alice/.codex/tool-sources/harness-mux/scripts/run.py"
 
 # Verify connectivity, protocol handshake, clock skew, and Codex status
-python scripts/run.py node doctor cpu05
-python scripts/run.py node list --format text
+hmux node doctor cpu05
+hmux node list --format text
 ```
 
 ### Shared-FS Bus Configuration (Optional, CephFS / NFSv4 Only)
 
-Keep `stateDir` strictly **node-local** (for Layer 1 `contexts/`, `initial/`, `receipts/`, `watches/`), and point only `busDir` to the shared mount:
+Keep `stateDir` **node-local** for task runtime state. Point `busDir` to the shared mount for mail, inboxes, cursors, and inbox receipts.
 
 ```bash
 # On each Linux node sharing the mount (use distinct node IDs!)
-python scripts/run.py config set --node-id cpu04 --bus cluster-a --bus-dir /cephfs/team/cpr-bus
+hmux config set --node-id cpu04 --bus cluster-a --bus-dir /cephfs/team/hmux-bus
 # On node 2:
-python scripts/run.py config set --node-id cpu05 --bus cluster-a --bus-dir /cephfs/team/cpr-bus
+hmux config set --node-id cpu05 --bus cluster-a --bus-dir /cephfs/team/hmux-bus
 
 # Record the peer's matching bus name so Layer 2 commands automatically use local busDir
-python scripts/run.py node add cpu05 --ssh cpu05.internal --bus cluster-a \
+hmux node add cpu05 --ssh cpu05.internal --bus cluster-a \
   --remote-command "python3 /abs/path/to/scripts/run.py"
 
-# Verify cross-node POSIX locking and hybrid wake before relying on shared bus
-python scripts/run.py node doctor cpu05 --bus
+# Verify cross-node POSIX locking and shared-bus visibility
+hmux node doctor cpu05 --bus
 ```
 
-> **NEVER share `$CODEX_HOME` across active hosts.** Codex session rollouts, SQLite indices, and auth refreshes are not safe for concurrent multi-host writes. `hmux doctor` flags network-mounted `$CODEX_HOME` paths as an error.
+> **Keep `$CODEX_HOME` local to each active host.** Codex session rollouts, SQLite indices, and auth refreshes are not safe for concurrent multi-host writes. `hmux doctor` reports a warning when it detects a network-mounted Codex home.
 > **Unsupported for shared `busDir`**: SMB/CIFS, generic FUSE mounts, or NFSv3 without cross-host POSIX record locking. Use SSH transport instead.
 
 ---
 
 ## 4. Everyday Usage
 
-Single-machine commands remain **100% unchanged** — omit `--node` for local operations.
+Omit `--node` for local operations.
 
 ```bash
 # Discover Codex threads, providers, active presence, and channels across all nodes
-python scripts/run.py node inventory --node all --format text
-python scripts/run.py list --node all
+hmux node inventory --node all --format text
+hmux --node all list
 
 # Control a remote Codex thread (explicit --external + --as attribution still enforced)
-python scripts/run.py --node cpu05 --external --as gemini list
-python scripts/run.py --node cpu05 --external --as gemini send --thread THREAD_ID \
+hmux --node cpu05 --external --as gemini list
+hmux --node cpu05 --external --as gemini send --thread THREAD_ID \
   --message "Run benchmark suite" --request-id req-cpu05-1
 
 # Send offline mail or online inbox notification to a remote node
-python scripts/run.py --node cpu05 mail send --as gemini --scope proj --to astra --new \
+hmux --node cpu05 mail send --as gemini --scope proj --to astra --new \
   --subject "Stage 1 ready" --body "Artifacts are on cpu04."
-python scripts/run.py --node cpu05 inbox push --as gemini --channel coord \
+hmux --node cpu05 inbox push --as gemini --channel coord \
   --kind milestone --summary "Build green"
 
 # Multiplexed cross-node wait (one local background bash process!)
-python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
+hmux wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
   --consumer lead --timeout 3600
 ```
 
@@ -137,13 +139,10 @@ python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:c
 
 ## 6. Daemon-Free Presence (`presence/`)
 
-Because `hmux wait` exits immediately on delivery, checking local `ibx-*.sock` alone misclassifies busy agents as offline. Each `hmux` command and `wait` arm/disarm opportunistically updates `<busDir>/presence/<instance_hash>.json` (zero heartbeat daemon):
+Presence records in `<busDir>/presence/<instance_hash>.json` are updated when a waiter arms or disarms and during messaging activity. Active waiters refresh their own listener entries without a heartbeat daemon.
 
-- Fields: `agent` (logical address), `instanceId`, `node`, `harness`, `pid`, `bootTime` (cross-platform via `psutil.boot_time()`), `channels`, `armed`, `lastSeen`, `ttl`.
-- Derived states:
-  - `armed`: actively listening (`armed=true`, process/boot verified locally or within TTL remotely);
-  - `recent`: active within `ttl` (default 300s);
-  - `stale`: older than `ttl` (pruned by `hmux gc`).
+- `agent`, `instanceId`, `node`, `harness`, and `channels` identify an instance. Each listener has its own heartbeat and may declare a datagram socket or polling mode.
+- An instance is `armed` while at least one listener is live. Liveness can use local process or socket checks and uses heartbeat TTL across PID namespaces. An instance with recent activity but no live listener is `recent`. Older activity is `stale` and eligible for `hmux gc --bus-only` under the configured retention limit.
 
 ---
 
