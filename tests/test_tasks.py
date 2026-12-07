@@ -1,14 +1,17 @@
 import asyncio
 import json
+import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from harness_mux import runtime as runtime_mod
 
 from codex_provider_runtime.cli import parser, run, status_code
 from codex_provider_runtime.runtime import RuntimeFailure, Runtime
-from codex_provider_runtime.state import atomic_json, read_json
+from codex_provider_runtime.state import atomic_json, key, read_json
 from codex_provider_runtime.tasks import Tasks, select_name
 from codex_provider_runtime.transport import TransportError
 
@@ -22,6 +25,47 @@ def test_exact_name_and_ambiguity():
         select_name(rows, "rev")
     with pytest.raises(RuntimeFailure, match="exactly one"):
         select_name(rows, "missing")
+
+
+@pytest.mark.parametrize("outcome", ["reuse", "foreign-home", "provider-mismatch"])
+async def test_v041_provider_endpoint_reused_only_with_verified_identity(tmp_path, monkeypatch, outcome):
+    home, state, run_root = tmp_path / "codex", tmp_path / "custom-state", tmp_path / "run"
+    home.mkdir()
+    (home / "config.toml").write_text("[model_providers.fixture]\nname='fixture'\n")
+    monkeypatch.setenv("HMUX_RUNTIME_DIR", str(run_root))
+    monkeypatch.setenv("CPR_RUNTIME_DIR", str(run_root))
+    service = Runtime(home=home, binary=sys.executable, state_dir=state, config_path=tmp_path / "config.json")
+    service._app_checked = True
+    user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
+    legacy = run_root / ("cpr-" + key(str(state) + user)[:12])
+    socket_path = legacy / (key("fixture")[:12] + ".sock")
+    pid = 321
+    atomic_json(legacy / (key("fixture") + ".json"),
+                {"owned": True, "pid": pid, "created": 123.0, "provider": "fixture",
+                 "socket": str(socket_path), "binary": sys.executable})
+    fixture_process = SimpleNamespace(
+        create_time=lambda: 123.0, cmdline=lambda: ["codex", "app-server", f"unix://{socket_path}"],
+        environ=lambda: {"CODEX_HOME": str(tmp_path / "other" if outcome == "foreign-home" else home)},
+    )
+    monkeypatch.setattr(runtime_mod.psutil, "pid_exists", lambda value: value == pid)
+    monkeypatch.setattr(runtime_mod.psutil, "Process", lambda value: fixture_process)
+    monkeypatch.setattr(runtime_mod.subprocess, "Popen", lambda *a, **kw: pytest.fail("A second provider server was started"))
+
+    async def probe(endpoint):
+        assert endpoint.socket == str(socket_path)
+        if outcome == "provider-mismatch":
+            raise RuntimeFailure("Endpoint provider mismatch")
+        return endpoint
+
+    monkeypatch.setattr(service, "_probe", probe)
+    assert service.legacy_run == legacy and service.run != legacy
+    if outcome == "reuse":
+        result = await service.endpoint("fixture")
+        assert result.owned and result.pid == pid and result.socket == str(socket_path)
+    else:
+        with pytest.raises(RuntimeFailure, match=r"v0\.4\.1 managed provider fixture"):
+            await service.endpoint("fixture")
+    assert not service.record_path("fixture").exists()
 
 
 async def test_receipt_reuses_success_and_rejects_different_body(tmp_path):

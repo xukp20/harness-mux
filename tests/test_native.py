@@ -50,6 +50,10 @@ model_provider="fixture-a"
 [features]
 code_mode_host=true
 multi_agent=true
+# Keep plugin resolution and its background checkout out of the fixture.
+plugins=false
+plugin_discovery_prefetch=false
+remote_plugin=false
 [model_providers.fixture-a]
 name="Fixture A"
 base_url="{mock.url}/a/v1"

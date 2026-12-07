@@ -12,7 +12,7 @@ import sys
 import tempfile
 import uuid
 
-from .base import create_skill_link, is_link, read_metadata, skill_source, skill_status
+from .base import INSTALL_NAME, create_skill_link, is_link, read_metadata, skill_source, skill_status
 from ..config import ConfigUsageError
 from ..state import FileLock, atomic_json, private_dir
 
@@ -21,7 +21,21 @@ BACKUP_DIR = ".hmux-backups"
 
 
 def _setup_plan(adapter, home: Path, bus: Path, with_async: bool) -> dict:
-    source = skill_source(home)
+    if adapter.name == "codex":
+        installed = home / "tool-sources" / INSTALL_NAME
+        source = installed / "skills"
+        required = [(source / name / "SKILL.md") for name in adapter.skills]
+        try:
+            self_contained = installed.resolve() == installed and all(
+                path.is_file() and path.resolve().is_relative_to(installed) for path in required
+            )
+        except (OSError, RuntimeError):
+            self_contained = False
+        if not self_contained:
+            return {"changes": [], "conflicts": [str(installed)],
+                    "installHint": "Install the self-contained source first with scripts/install.py --target codex."}
+    else:
+        source = skill_source(home)
     changes = []
     conflicts = []
     for row in skill_status(adapter, home, source):
@@ -172,7 +186,10 @@ def setup(adapter, home: Path, bus: Path, *, apply: bool, yes: bool, revert: boo
     if not apply:
         return {**result, **plan}
     if plan.get("conflicts"):
-        raise ConfigUsageError("Existing paths require manual review: " + ", ".join(plan["conflicts"]))
+        detail = "Setup paths require review: " + ", ".join(plan["conflicts"])
+        if "installHint" in plan:
+            detail += ". " + plan["installHint"]
+        raise ConfigUsageError(detail)
     if not plan["changes"] and "command" not in plan:
         return {**result, **plan, "applied": False}
     if not yes:
@@ -231,6 +248,9 @@ def format_text(result: dict) -> str:
         lines.append(f"Existing DSH policy needs review before adding an overlay  {path}")
     for path in result.get("conflicts", []):
         lines.append(f"Review existing path  {path}")
+    for key in ("installHint", "patchHint"):
+        if key in result:
+            lines.append(result[key])
     if "restoreFrom" in result:
         lines.append(f"Restore from  {result['restoreFrom']}")
     lines.append(f"Backup  {result.get('backup', result['backupDirectory'])}")

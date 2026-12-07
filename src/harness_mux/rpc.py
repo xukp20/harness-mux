@@ -100,7 +100,8 @@ def _control_path_for(spec: NodeSpec) -> str:
     options.sort(key=lambda pair: pair[0])
     identity = json.dumps([spec.target, options], separators=(",", ":"))
     # Keep Unix ControlPath short (<104 bytes on macOS).
-    return str(ctrl_dir / f"cm-{key(identity)[:12]}.sock")
+    directory = str(ctrl_dir).replace("%", "%%")
+    return str(Path(directory) / f"cm-{key(identity)[:12]}.sock")
 
 
 def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None) -> list[str]:
@@ -674,7 +675,7 @@ async def dispatch_rpc_request(
                 details_path=args.get("detailsPath"),
                 payload=args.get("payload"),
                 request_id=request_id,
-                recover_legacy_request=bool(envelope.get("requestId")) and runtime.bus_dir != runtime.state,
+                recover_legacy_request=bool(envelope.get("requestId")),
             ),
             bus_only=True,
         )
@@ -912,11 +913,13 @@ async def wait_across_nodes(
         )
         remote_commits: list = []
         token = res.get("commitToken")
-        if token and not no_advance and not peek:
+        if consumer and not no_advance and not peek:
             def _commit_remote():
                 # Run after local stdout flush (at-least-once + event-id dedup).
-                with suppress(Exception):
-                    asyncio.run(
+                try:
+                    if not token:
+                        raise RuntimeFailure("The remote wait returned no commit token")
+                    result = asyncio.run(
                         transport.call(
                             "commit",
                             {"token": token},
@@ -925,6 +928,10 @@ async def wait_across_nodes(
                             timeout=15.0,
                         )
                     )
+                    if result.get("committed") is not True:
+                        raise RuntimeFailure("The remote node did not confirm the commit")
+                except Exception as error:
+                    raise RuntimeFailure(f"Cursor commit failed on {node_name}: {error}") from error
             remote_commits.append(_commit_remote)
         return node_name, res, remote_commits, []
 
@@ -961,6 +968,8 @@ async def wait_across_nodes(
 
     if winner is not None:
         node_name, res, commits, checks = winner
+        remote = node_name != registry.local_node_id
+        pending_commit = remote and bool(commits) and commit_callbacks is not None
         tagged_events = [{**ev, "node": ev.get("node") or node_name} for ev in res.get("events") or []]
         if delivery_checks is not None:
             delivery_checks.extend(checks)
@@ -980,12 +989,13 @@ async def wait_across_nodes(
             "threads": res.get("threads") or {},
             "cursor": {
                 "consumer": consumer,
-                "advanced": bool(consumer and not no_advance and not peek),
-                "twoPhaseCommit": node_name != registry.local_node_id,
+                "advanced": bool(consumer and not no_advance and not peek and not pending_commit),
+                "twoPhaseCommit": remote,
+                **({"commitPending": True} if pending_commit else {}),
                 **({"peek": True} if peek else {}),
             },
         }
-        if peek and res.get("commitToken"):
+        if (peek or pending_commit) and res.get("commitToken"):
             out["commitToken"] = res["commitToken"]
         if errors:
             out["nodeErrors"] = errors

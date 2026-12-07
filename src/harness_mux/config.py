@@ -218,29 +218,32 @@ def validate_node_spec(name: str, spec: dict, *, source_name: str = "node config
 
 
 def _write_config_file(path: Path, data: dict) -> None:
-    if data:
-        atomic_json(path, data)
-        if os.name != "nt":
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-    else:
-        path.unlink(missing_ok=True)
+    if isinstance(data.get("nodes"), dict):
+        data = {**data, "nodes": {
+            name: {**spec, "remoteCommand": get_remote_command(spec), "remoteCpr": get_remote_command(spec)}
+            if "remoteCommand" in spec or "remoteCpr" in spec else spec
+            for name, spec in data["nodes"].items()
+        }}
+    atomic_json(path, data)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def load_user_config(config_path: str | Path | None = None) -> tuple[Path, dict, bool]:
     """Load user config JSON. Returns (path, data, exists)."""
     path = default_config_path(config_path)
-    data, source = _read_user_config(path, allow_fallback=config_path is None, normalize_nodes=True)
+    data, source = _read_user_config(path, config_path=config_path, normalize_nodes=True)
     return path, data, source is not None
 
 
-def _read_user_config(path: Path, *, allow_fallback: bool, normalize_nodes: bool) -> tuple[dict, Path | None]:
+def _read_user_config(path: Path, *, config_path: str | Path | None, normalize_nodes: bool) -> tuple[dict, Path | None]:
     data, exists = _load_config_file(path, normalize_nodes=normalize_nodes)
     if exists:
         return data, path
-    if allow_fallback:
+    if config_path is None and env_get("HMUX_CONFIG_FILE") is None:
         legacy = legacy_config_path(_config_base()).expanduser().resolve()
         if legacy != path:
             data, exists = _load_config_file(legacy, normalize_nodes=normalize_nodes)
@@ -290,9 +293,9 @@ def _edit_user_config(config_path: str | Path | None):
     path = default_config_path(config_path)
     with FileLock(path.with_name(path.name + ".lock")):
         # Preserve the original representation and unknown fields on unrelated edits.
-        data, source = _read_user_config(path, allow_fallback=config_path is None, normalize_nodes=False)
+        data, source = _read_user_config(path, config_path=config_path, normalize_nodes=False)
         yield path, data
-        if source == path or data:
+        if source is not None or data:
             _write_config_file(path, data)
 
 
@@ -309,7 +312,7 @@ def save_state_dir(raw: str | Path, config_path: str | Path | None = None) -> di
 
 
 def clear_state_dir(config_path: str | Path | None = None) -> dict:
-    """Remove stateDir from user config (deleting the file if it becomes empty)."""
+    """Remove stateDir, retaining a primary config to mask legacy settings."""
     return clear_config_fields(state_dir=True, config_path=config_path)
 
 
@@ -380,10 +383,6 @@ def clear_config_fields(
                     cleared_any = True
                 data.pop(key_name, None)
                 out[key_name] = None
-        legacy = legacy_config_path(_config_base()).expanduser().resolve()
-        if not data and path != legacy and legacy.is_file():
-            out["legacyConfigPresent"] = True
-            out["warning"] = f"Without a primary config, default lookups can read the legacy config at {legacy}."
     out["cleared"] = cleared_any
     return out
 
@@ -444,7 +443,7 @@ def resolve_state_dir(
     bus_only: bool = False,
 ) -> dict:
     """Resolve directories without writing, honoring CLI, environment, home and config."""
-    codex_home = Path(home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
+    codex_home = Path(home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().absolute()
     cfg_path = default_config_path(config_path)
     cfg_exists = cfg_path.exists()
     cfg_source: Path | None = None
@@ -466,7 +465,7 @@ def resolve_state_dir(
         if cfg_loaded:
             return
         cfg_loaded = True
-        data, cfg_source = _read_user_config(cfg_path, allow_fallback=config_path is None, normalize_nodes=True)
+        data, cfg_source = _read_user_config(cfg_path, config_path=config_path, normalize_nodes=True)
         raw_cfg = data.get("stateDir")
         if raw_cfg is not None:
             if bus_only and (bus_dir is not None or env_bus is not None or
@@ -501,6 +500,9 @@ def resolve_state_dir(
                 raise
     use_config_bus = home is None and state_dir is None
     independent_bus = bus_dir is not None or env_bus is not None or (use_config_bus and configured_bus_dir is not None)
+    if not bus_only or not (independent_bus or state_dir is not None or env_state is not None
+                            or (home is None and configured_state is not None)):
+        codex_home = codex_home.resolve()
 
     def state_path(raw, source_name):
         if bus_only and independent_bus:

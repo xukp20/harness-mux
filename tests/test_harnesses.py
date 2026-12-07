@@ -85,7 +85,7 @@ def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, 
     bus = tmp_path / "bus"
     bus.mkdir()
     profiles = home / "profiles"
-    for name in ("headless", "tui"):
+    for name in ("headless", "web"):
         (profiles / name).mkdir(parents=True)
     raw = b"- id: user-plugin\n  config:\n    command: !!js process.env.SOME_USER_SETTING\n"
     patch = home / "cordis.patch.yml"
@@ -94,7 +94,7 @@ def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, 
         f'- id: sandbox-policy\n  config: {{additionalWritableRoots: ["{bus}"]}}\n'
         '- id: tool-jobs\n  config: {maxConsecutiveWakes: 4}\n'
     )
-    (profiles / "tui/cordis.patch.yml").write_text(
+    (profiles / "web/cordis.patch.yml").write_text(
         "- id: tool-jobs\n  config: {completionDelivery: quiet, maxConsecutiveWakes: 2}\n"
     )
     before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in home.rglob("*.yml")}
@@ -104,13 +104,45 @@ def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, 
     info = result["harnesses"][0]
     assert info["profiles"]["headless"]["additionalWritableRoots"]["status"] == "includes-bus"
     assert info["profiles"]["headless"]["maxConsecutiveWakes"] == {"status": "limited", "limit": 4}
-    assert info["profiles"]["tui"]["maxConsecutiveWakes"]["status"] == "quiet"
+    assert info["profiles"]["web"]["maxConsecutiveWakes"]["status"] == "quiet"
     assert info["headlessCommand"][-2:] == ["--add-dir", str(bus)]
     assert before == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in home.rglob("*.yml")}
     assert not (home / BACKUP_DIR).exists()
     preview = call(capsys, "harness", "setup", "dsh")
     assert preview["patchConflicts"] == [str(profiles / "headless/cordis.patch.yml")]
     assert "patchCommand" not in preview and not (home / "skills").exists()
+
+
+@pytest.mark.parametrize("bundles", [
+    ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"],
+    ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "file:../read-only-policy"],
+    ["@deepseek-ai/dsh-headless", "@deepseek-ai/dsh-base"],
+])
+def test_dsh_overlay_requires_stock_bundle_order(homes, capsys, bundles):
+    home = homes["dsh"]
+    profile = home / "profiles/headless"
+    profile.mkdir(parents=True)
+    manifest = profile / "package.json"
+    content = json.dumps({"dsh": {"profile": {"bundles": bundles}}})
+    manifest.write_text(content)
+    stock = bundles == ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"]
+    row = call(capsys, "harness", "doctor", "dsh")["harnesses"][0]
+    assert row["additionalWritableRoots"]["status"] == ("cli" if stock else "unknown")
+    assert row["maxConsecutiveWakes"]["status"] == ("unlimited" if stock else "unknown")
+    result = call(capsys, "harness", "setup", "dsh", "--apply", "--yes")
+    assert (home / dsh.PATCH_FILENAME).is_file() is stock
+    assert ("patchCommand" in result) is stock
+    if not stock:
+        assert result["patchConflicts"] == [str(manifest)]
+        assert "--add-dir" in result["patchHint"]
+    assert manifest.read_text() == content
+
+
+def seed_codex_sources(home):
+    for name in ("agent-mailbox", "codex-provider-tasks"):
+        path = home / "tool-sources/harness-mux/skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("fixture")
 
 
 def test_pi_doctor_detects_installed_version_and_physical_bus(homes, tmp_path, capsys):
@@ -131,17 +163,21 @@ def test_pi_doctor_detects_installed_version_and_physical_bus(homes, tmp_path, c
 @pytest.mark.parametrize("name", ["codex", "claude", "gemini", "pi", "dsh"])
 def test_setup_dry_run_apply_and_revert_exact_skill_set(homes, name, tmp_path, capsys, monkeypatch):
     home = homes[name]
+    if name == "codex":
+        seed_codex_sources(home)
     expected = {"agent-mailbox", "codex-provider-tasks" if name == "codex" else "codex-provider-external"}
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     preview = call(capsys, "harness", "setup", name)
-    assert preview["dryRun"] and not home.exists()
+    assert preview["dryRun"] and not (home / "skills").exists()
     assert {Path(change["path"]).name for change in preview["changes"] if change["action"] == "link"} == expected
     assert "requires --apply --yes" in call(capsys, "harness", "setup", name, "--apply", code=2)["error"]
-    assert not home.exists()
+    assert not (home / "skills").exists()
     result = call(capsys, "harness", "setup", name, "--apply", "--yes")
     assert result["applied"] and (Path(result["backup"]) / "manifest.json").is_file()
     assert {entry.name for entry in (home / "skills").iterdir()} == expected
     assert all((home / "skills" / skill / "SKILL.md").is_file() for skill in expected)
+    if name == "codex":
+        assert all((home / "skills" / skill).resolve().is_relative_to(home) for skill in expected)
     if name == "dsh":
         patch = (home / dsh.PATCH_FILENAME).read_text()
         assert "headlessStartup.additionalWritableRoots ?? []" in patch and "!!js" in patch
@@ -161,6 +197,7 @@ def test_setup_dry_run_apply_and_revert_exact_skill_set(homes, name, tmp_path, c
 
 def test_setup_detects_and_restores_old_codex_links(homes, capsys):
     home = homes["codex"]
+    seed_codex_sources(home)
     skills = home / "skills"
     skills.mkdir(parents=True)
     wrong = skills / "codex-provider-external"
@@ -172,6 +209,21 @@ def test_setup_detects_and_restores_old_codex_links(homes, capsys):
     assert not wrong.is_symlink()
     call(capsys, "harness", "setup", "codex", "--revert", "--apply", "--yes")
     assert os.readlink(wrong) == legacy
+
+
+@pytest.mark.parametrize("external_source", [False, True])
+def test_codex_setup_refuses_missing_or_external_source(homes, tmp_path, capsys, external_source):
+    home = homes["codex"]
+    if external_source:
+        outside = tmp_path / "outside"
+        seed_codex_sources(outside)
+        (home / "tool-sources").mkdir(parents=True)
+        (home / "tool-sources/harness-mux").symlink_to(outside / "tool-sources/harness-mux", target_is_directory=True)
+    preview = call(capsys, "harness", "setup", "codex")
+    assert not preview["changes"] and "scripts/install.py --target codex" in preview["installHint"]
+    error = call(capsys, "harness", "setup", "codex", "--apply", "--yes", code=2)
+    assert "scripts/install.py --target codex" in error["error"]
+    assert not (home / "skills").exists() and not (home / BACKUP_DIR).exists()
 
 
 def test_pi_async_install_runs_only_on_apply_and_restores_backup(homes, capsys, monkeypatch):

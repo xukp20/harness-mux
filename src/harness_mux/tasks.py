@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from .inbox import CursorStore, InboxDoorbell, InboxStore, match_markers, validate_name
+from .inbox import CursorStore, InboxDoorbell, InboxStore, InboxUsageError, match_markers, validate_name
 from .mail import MailStore
 from .presence import PresenceStore
 from .runtime import Endpoint, Runtime, RuntimeFailure
@@ -70,7 +70,8 @@ class Tasks:
 
     @property
     def inboxes(self) -> InboxStore:
-        return InboxStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus, node_id=self._node_id)
+        return InboxStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus, node_id=self._node_id,
+                          legacy_dir=getattr(self.runtime, "legacy_run", None))
 
     @property
     def cursors(self) -> CursorStore:
@@ -468,6 +469,7 @@ class Tasks:
                     hybrid_poll=self._shared_bus,
                     mode=doorbell_mode or getattr(self.runtime, "doorbell_mode", "auto"),
                     socket_dir=getattr(self.runtime, "socket_dir", None),
+                    legacy_dir=getattr(self.runtime, "legacy_run", None),
                 ) as bell:
                     yield bell
             else:
@@ -947,6 +949,11 @@ class Tasks:
             try:
                 result = await operation()
             except BaseException as error:
+                if bus_only and isinstance(error, InboxUsageError):
+                    # Validation happens before append. A rejected payload must not
+                    # claim the ID of a retained event whose receipt was removed.
+                    path.unlink()
+                    raise
                 record.update(state="uncertain" if isinstance(error, (TransportError, asyncio.CancelledError)) else "failed", error=str(error))
                 atomic_json(path, record)
                 raise

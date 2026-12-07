@@ -8,6 +8,8 @@ All notable changes to `harness-mux` (formerly `codex-provider-runtime`) are doc
 - Declare receiver doorbells in presence records. Local Unix datagrams support legacy senders, and file polling recovers missed notifications and sandbox bind failures.
 - Recognize Pi and DSH session identities and preserve listener presence across PID namespaces.
 - Add read-only `harness list` and `harness doctor`, a preview-first `harness setup` with backups and revert, and portable installer targets for Pi and DSH.
+- Harden bus-only GC, listener and cursor ownership, and v0.4.1 service and doorbell discovery.
+- Preserve shared-directory retries across upgrades. Use one inbox writer release on split buses and reconcile outstanding request IDs before rolling back, because pre-0.6 and 0.6 check different receipt directories.
 
 ## [0.5.0] - 2026-12-07
 

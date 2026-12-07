@@ -131,7 +131,9 @@ hmux inbox ack --channel lean-coord --consumer agy-main --latest
 
 Inbox push receipts and inbox-only `wait --peek` tokens live under `<busDir>/receipts/` and `<busDir>/commits/`. Commit a peeked cursor with `hmux commit --token TOKEN`. Task receipts, task wait tokens and watcher logs use the node-local state directory. Full GC prunes expired files across both directories and preserves mail, cursors, pending receipts, active locks, and live watches.
 
-After upgrading a split bus from 0.5, an explicit inbox retry can recover a matching retained event on its original channel. Check the old node-local receipt before retrying a request with no matching event on disk.
+When `stateDir` and `busDir` are the same physical directory, old and new releases read the same inbox receipts. Keep those receipts through the rollback window. The current release can also recover a matching retained event when an explicit request ID is retried on its original channel.
+
+With a separate `busDir`, pre-0.6 writers consult node-local receipts and 0.6 writers consult bus receipts. Pause writers during upgrades and use a single release for inbox writes on that bus. Before rolling back, reconcile outstanding request IDs against retained events and receipts. An old writer retrying a request accepted by 0.6 on a split bus can deliver it twice.
 
 ```bash
 # Preview reclaimable files and bytes

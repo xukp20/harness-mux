@@ -78,12 +78,12 @@ def test_config_lifecycle_and_zero_agent_home_pollution(tmp_path: Path, monkeypa
     assert checked["storePath"] == str((custom_state / "mail" / "demo").resolve())
     assert not fake_codex_home.exists()
 
-    # 5. Unset removes the empty config file and reverts to default
+    # 5. Unset retains an empty config and selects the default state.
     code, out, err = _run_cli(["config", "unset", "--state-dir"], capsys)
     assert code == 0, err
     cleared = json.loads(out)
     assert cleared["cleared"] is True
-    assert not cfg_file.exists()
+    assert json.loads(cfg_file.read_bytes()) == {}
 
     code, out, err = _run_cli(["config", "show"], capsys)
     assert code == 0, err
@@ -268,6 +268,7 @@ def test_first_write_preserves_all_legacy_fields(neutral_home, capsys, command):
         fields["nodes"]["new-peer"] = {"transport": "ssh", "target": "new-host", "remoteOs": "auto"}
     code, _, err = _run_cli(args, capsys)
     assert code == 0, err
+    fields["nodes"]["old-peer"]["remoteCommand"] = ["python3", "/old/run.py"]
     assert json.loads(primary.read_bytes()) == fields
     assert legacy.read_bytes() == original_bytes
 
@@ -276,7 +277,7 @@ def test_first_write_preserves_all_legacy_fields(neutral_home, capsys, command):
     assert f"configSource: {primary} (legacyFallback: false)" in out
 
 
-def test_unset_empty_primary_reports_remaining_legacy_config(neutral_home, capsys):
+def test_unset_empty_primary_masks_remaining_legacy_config(neutral_home, capsys):
     home = neutral_home
     for namespace in ("hmux", "cpr"):
         config = home / "config" / namespace / "config.json"
@@ -285,15 +286,43 @@ def test_unset_empty_primary_reports_remaining_legacy_config(neutral_home, capsy
 
     code, out, err = _run_cli(["config", "unset", "--state-dir"], capsys)
     assert code == 0, err
-    cleared = json.loads(out)
-    assert cleared["legacyConfigPresent"] is True
-    assert str(home / "config/cpr/config.json") in cleared["warning"]
-    assert not (home / "config/hmux/config.json").exists()
+    assert json.loads(out)["cleared"] is True
+    assert json.loads((home / "config/hmux/config.json").read_bytes()) == {}
 
     code, out, err = _run_cli(["config", "show"], capsys)
     assert code == 0, err
-    assert json.loads(out)["effectiveStateDir"] == str(home / "cpr")
-    assert json.loads(out)["legacyFallback"] is True
+    assert json.loads(out)["effectiveStateDir"] == str(home / "state/harness-mux")
+    assert json.loads(out)["legacyFallback"] is False
+
+
+def test_removing_last_legacy_node_creates_empty_primary(neutral_home, capsys):
+    legacy = neutral_home / "config/cpr/config.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"nodes":{"peer":{"target":"host"}}}')
+    code, out, err = _run_cli(["node", "remove", "peer"], capsys)
+    assert code == 0, err
+    assert json.loads(out)["removed"]
+    assert json.loads((neutral_home / "config/hmux/config.json").read_bytes()) == {}
+    code, out, err = _run_cli(["node", "list"], capsys)
+    assert code == 0, err
+    assert json.loads(out)["nodes"] == []
+    assert json.loads(legacy.read_bytes())["nodes"]
+
+
+@pytest.mark.parametrize("variable", ["HMUX_CONFIG_FILE", "CPR_CONFIG_FILE"])
+def test_explicit_missing_config_environment_never_falls_back(neutral_home, capsys, monkeypatch, variable):
+    legacy = neutral_home / "config/cpr/config.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"busDir": str(neutral_home / "legacy-bus"), "nodes": {"peer": {"target": "host"}}}))
+    explicit = neutral_home / "isolated.json"
+    monkeypatch.setenv(variable, str(explicit))
+    code, out, err = _run_cli(["config", "show"], capsys)
+    assert code == 0, err
+    assert json.loads(out)["configSource"] is None
+    assert json.loads(out)["nodeCount"] == 0
+    code, _, err = _run_cli(["node", "add", "new", "--ssh", "other"], capsys)
+    assert code == 0, err
+    assert set(json.loads(explicit.read_bytes())["nodes"]) == {"new"}
 
 
 def test_default_state_probe_uses_neutral_or_legacy_and_refuses_split(neutral_home, capsys):

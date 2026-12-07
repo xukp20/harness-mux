@@ -121,10 +121,11 @@ python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:c
 - **Two-phase remote `wait` (`peek` + `commit`)**:
   - Remote `wait` runs in `peek` mode and returns `{..., "commitToken": "..."}` without advancing the remote consumer cursor prematurely.
   - Local `hmux wait` prints and flushes `stdout` first, then calls `commit` with `commitToken` on the winning node and cancels sibling waits by closing their SSH `stdin`.
+  - For an automatic remote commit, stdout reports `cursor.advanced: false` and `cursor.commitPending: true` at delivery. Exit code 0 confirms the commit. A failed commit reports the error on stderr and exits nonzero. Retry it with `hmux --node NAME commit --token TOKEN` using the token from stdout.
   - Cross-node delivery semantics are explicitly **at-least-once** with event ID deduplication.
 - **Disconnect cleanup & epoch leases**:
   - Remote `wait` watches `stdin` EOF via a lightweight daemon thread (identical on Linux, macOS, and Windows), immediately releasing doorbells and leases when SSH closes.
-  - Consumer leases carry `{consumer, epoch, node, pid}` so a reconnecting caller with a higher epoch can preempt a stale lease left behind by a half-open network partition.
+  - Consumer leases carry `{consumer, epoch, lastEpoch, node, pid}`. A higher epoch can preempt a held lease, and `lastEpoch` fences delayed requests with lower epochs after release.
 - **Uncertain transport (`delivery_unknown`)**:
   - Mutating commands always generate `requestId` locally before transport.
   - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can inspect or safely retry with the **same** `requestId`.

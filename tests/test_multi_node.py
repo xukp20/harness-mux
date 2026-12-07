@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -312,6 +313,22 @@ async def test_epoch_lease_preemption_and_shared_bus_hybrid_wake(tmp_path: Path)
         assert woken is True
 
 
+async def test_released_epoch_fences_delayed_wait_without_invalidating_peek(tmp_path):
+    store = CursorStore(tmp_path, tmp_path / "run", node_id="remote")
+    consumer = "lead"
+    async with store.lease(consumer, epoch=200) as lease:
+        baseline = store.load(consumer)
+        working = {**baseline, "inboxes": {"coord": {"lastSeq": 1}}}
+        token = store.stage_commit(tmp_path, consumer, lease, baseline, working, bus_only=True)
+    metadata = json.loads(store.lease_meta_path(consumer).read_bytes())
+    assert not metadata["active"] and metadata["lastEpoch"] == 200
+    with pytest.raises(ConsumerBusyError, match="stale epoch 100"):
+        async with store.lease(consumer, epoch=100):
+            pytest.fail("A delayed lease superseded a released cursor token")
+    assert (await store.apply_commit(tmp_path, token))["committed"]
+    assert store.load(consumer)["inboxes"]["coord"]["lastSeq"] == 1
+
+
 def test_daemon_free_presence_states_and_gc(tmp_path: Path):
     bus_dir = tmp_path / "bus"
     state_dir = tmp_path / "state"
@@ -407,7 +424,8 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
     assert waited["cursor"]["twoPhaseCommit"] is True
     assert waited["events"][0]["node"] == "cpu05"
     assert waited["events"][0]["summary"] == "Remote task done"
-    assert waited["cursor"]["advanced"] is not peek
+    assert waited["cursor"]["advanced"] is False
+    assert bool(waited["cursor"].get("commitPending")) is not peek
 
     # Verify subcommand-level --as works identically on `wait` (matches mail/inbox UX)
     code, out, err = _run_cli(
@@ -432,7 +450,7 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
         assert code == 0, err
         assert json.loads(out)["committed"] is True
     else:
-        assert "commitToken" not in waited
+        assert waited["commitToken"].startswith("cmt-bus-")
 
     code, out, err = _run_cli(
         unread, capsys,
@@ -455,6 +473,49 @@ def test_ssh_control_path_distinguishes_connection_options(tmp_path, monkeypatch
     assert first != socket_for("Port=22", "User=bob", "IdentityFile=/first", "IdentityFile=/second")
     assert first != socket_for("Port=22", "User=alice", "IdentityFile=/second", "IdentityFile=/first")
     assert first != socket_for("Port=22", "User=alice", "IdentityFile=/first", "IdentityFile=/second", "Hostname=another")
+
+
+@pytest.mark.parametrize("error_response", ["raise", "not-committed"])
+def test_cross_node_wait_reports_commit_failure_after_one_flushed_event(tmp_path, monkeypatch, capsys, error_response):
+    cfg = tmp_path / "config.json"
+    save_config_fields(node_id="local-id", state_dir=tmp_path / "state", config_path=cfg)
+    save_node_config("peer", {"target": "peer-host"}, config_path=cfg)
+    token = "cmt-bus-retry"
+    stdout = []
+
+    async def remote_wait(self, args, **kwargs):
+        assert args["peek"] and args["consumer"] == "lead@local-id"
+        return {"status": "events", "events": [{"summary": "ready"}], "commitToken": token}
+
+    async def commit(self, op, args, **kwargs):
+        assert op == "commit" and args == {"token": token}
+        out = capsys.readouterr()
+        assert not out.err and len(out.out.splitlines()) > 1
+        stdout.append(json.loads(out.out))
+        if error_response == "raise":
+            raise TransportError("fixture connection lost")
+        return {"committed": False}
+
+    monkeypatch.setattr(SshTransport, "call_wait", remote_wait)
+    monkeypatch.setattr(SshTransport, "call", commit)
+    code = cli.main(["--config-file", str(cfg), "wait", "--inbox", "peer:coord", "--consumer", "lead", "--timeout", "1"])
+    output = capsys.readouterr()
+    assert code == 1 and not output.out
+    assert "Cursor commit failed on peer" in json.loads(output.err)["error"]
+    assert len(stdout) == 1 and stdout[0]["events"][0]["summary"] == "ready"
+    assert stdout[0]["commitToken"] == token
+    assert not stdout[0]["cursor"]["advanced"] and stdout[0]["cursor"]["commitPending"]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("ssh"), reason="OpenSSH POSIX multiplexing")
+def test_ssh_control_path_escapes_literal_percent(tmp_path, monkeypatch):
+    directory = tmp_path / "contains-%q"
+    monkeypatch.setenv("HMUX_RUNTIME_DIR", str(directory))
+    argv = build_ssh_argv(NodeSpec(name="peer", target="example.test"))
+    assert any(arg.startswith(f"ControlPath={str(directory).replace('%', '%%')}/") for arg in argv)
+    result = subprocess.run([argv[0], "-G", "-F", os.devnull, *argv[1:]], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert any(str(directory) in row for row in result.stdout.splitlines() if row.startswith("controlpath "))
 
 
 @pytest.mark.parametrize("qualifier", ["local", "peer"])
@@ -605,7 +666,7 @@ def test_presence_activity_keeps_listener_pid_sockets_and_owner(tmp_path, monkey
     store.disarm(listener["instanceId"], listener_id=listener["listenerId"])
     assert store.list_instances()[0]["status"] == "armed"
     store.disarm(replacement["instanceId"], listener_id=replacement["listenerId"])
-    assert store.list_instances()[0]["status"] == "recent"
+    assert store.list_instances()[0]["status"] == "armed"
 
 
 async def test_legacy_commit_token_applies_and_rejects_newer_cursor_progress(tmp_path):
@@ -708,7 +769,10 @@ def test_remote_command_precedence_and_legacy_flag(tmp_path, capsys):
         ], capsys)
         assert code == 0, err
         assert json.loads(out)["spec"]["remoteCommand"] == "cpr"
-    assert json.loads(cfg.read_bytes())["nodes"]["old"]["remoteCpr"] == ["python3", "/old/run.py"]
+    persisted = json.loads(cfg.read_bytes())["nodes"]
+    assert persisted["old"]["remoteCpr"] == persisted["old"]["remoteCommand"] == ["python3", "/old/run.py"]
+    assert persisted["both"]["remoteCpr"] == persisted["both"]["remoteCommand"] == ["python3", "/new/run.py"]
+    assert persisted["custom"]["remoteCpr"] == persisted["custom"]["remoteCommand"] == "cpr"
 
 
 @pytest.mark.parametrize("wait", [False, True])

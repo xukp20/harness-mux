@@ -1,6 +1,7 @@
 """Stage 3 messaging runs through the CLI and RPC without a Codex runtime."""
 import asyncio
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from harness_mux import cli, inbox, presence, rpc, runtime
 from harness_mux.inbox import InboxDoorbell, InboxStore, doorbell_prefix, poke_doorbells
 from harness_mux.state import atomic_json, key
+from harness_mux.tasks import Tasks
 
 
 def _cli(capsys, args, expected=0):
@@ -98,8 +100,10 @@ def test_full_gc_removes_layer1_and_bus_records(isolated_bus, capsys):
     _, state, bus = isolated_bus
     state.chmod(0o700)
     for root in (state, bus):
-        atomic_json(root / "receipts" / "old.json", {"state": "succeeded"})
-        atomic_json(root / "commits" / "cmt-old.json", {"committed": True})
+        fields = {"storage": "bus"} if root == bus else {}
+        atomic_json(root / "receipts" / "old.json", {"state": "succeeded", **fields})
+        token = "cmt-bus-old.json" if root == bus else "cmt-old.json"
+        atomic_json(root / "commits" / token, {"committed": True})
     atomic_json(state / "watches" / "done.json", {"state": "finished"})
     result = _cli(capsys, ["gc", "--bus-only", "--max-age-days", "0"])
     assert result["receiptsFilesRemoved"] == result["commitsFilesRemoved"] == 1
@@ -107,6 +111,38 @@ def test_full_gc_removes_layer1_and_bus_records(isolated_bus, capsys):
     assert (state / "commits/cmt-old.json").exists()
     result = _cli(capsys, ["gc", "--max-age-days", "0"])
     assert result["receiptsFilesRemoved"] == result["watchesFilesRemoved"] == result["commitsFilesRemoved"] == 1
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_gc_bus_only_keeps_task_records_when_roots_share_a_directory(isolated_bus, tmp_path, capsys, symlink):
+    _, _, bus = isolated_bus
+    state = bus
+    if symlink:
+        state = tmp_path / "state-alias"
+        state.symlink_to(bus, target_is_directory=True)
+    atomic_json(bus / "receipts/task.json", {"state": "succeeded"})
+    atomic_json(bus / "receipts/bus.json", {"state": "succeeded", "storage": "bus"})
+    atomic_json(bus / "commits/cmt-task.json", {"committed": True})
+    atomic_json(bus / "commits/cmt-bus-test.json", {"committed": True})
+    result = _cli(capsys, ["--state-dir", str(state), "gc", "--bus-only", "--max-age-days", "0"])
+    assert result["receiptsFilesRemoved"] == result["commitsFilesRemoved"] == 1
+    assert sorted(path.name for path in (bus / "receipts").glob("*.json")) == ["task.json"]
+    assert sorted(path.name for path in (bus / "commits").glob("*.json")) == ["cmt-task.json"]
+
+
+@pytest.mark.parametrize("directory_flag", ["--bus-dir", "--state-dir", "HMUX_BUS_DIR"])
+def test_explicit_layer2_directory_never_resolves_codex_home(isolated_bus, tmp_path, capsys, monkeypatch, directory_flag):
+    _, _, bus = isolated_bus
+    loop = tmp_path / "codex-loop"
+    loop.symlink_to(loop.name, target_is_directory=True)
+    monkeypatch.setenv("CODEX_HOME", str(loop))
+    if directory_flag == "HMUX_BUS_DIR":
+        base = []
+    else:
+        monkeypatch.delenv("HMUX_BUS_DIR")
+        base = [directory_flag, str(bus)]
+    assert _cli(capsys, base + ["inbox", "list", "--channel", "coord"])["messages"] == []
+    assert _cli(capsys, base + ["mail", "check", "--as", "reader"])["unreadCount"] == 0
 
 
 def test_legacy_split_bus_retry_uses_retained_event(isolated_bus, capsys):
@@ -118,6 +154,28 @@ def test_legacy_split_bus_retry_uses_retained_event(isolated_bus, capsys):
     assert retry["reusedReceipt"] and retry["id"] == old["id"]
     assert store.latest_seq("coord") == old["seq"]
     assert not list(state.iterdir())
+
+
+def test_shared_directory_receipts_and_event_recovery_survive_rollback(isolated_bus, capsys):
+    _, _, bus = isolated_bus
+    push = ["--state-dir", str(bus), "inbox", "push", "--channel", "coord",
+            "--kind", "done", "--request-id", "mixed-release"]
+    first = _cli(capsys, push + ["--summary", "one delivery"])
+    receipt = bus / "receipts" / f"{key('mixed-release')}.json"
+    expected = {"command": "inbox.push", "channel": "coord", "kind": "done", "summary": "one delivery",
+                "sender": None, "thread": None, "phase": None, "detailsPath": None, "payload": None}
+    # v0.4.2 reads this same state-root receipt and computes the same fingerprint.
+    stored = json.loads(receipt.read_bytes())
+    assert stored["fingerprint"] == hashlib.sha256(json.dumps(expected, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    assert stored["state"] == "succeeded" and stored["result"]["id"] == first["id"]
+    # With just the durable log left, reject a mismatch without poisoning the ID.
+    receipt.unlink()
+    result = _cli(capsys, push + ["--summary", "different"], expected=2)
+    assert "different inbox event" in result["error"]
+    assert not receipt.exists()
+    retry = _cli(capsys, push + ["--summary", "one delivery"])
+    assert retry["reusedReceipt"] and retry["id"] == first["id"]
+    assert InboxStore(bus, bus / "unused").latest_seq("coord") == 1
 
 
 def test_doorbell_config_and_environment_precedence(isolated_bus, tmp_path, capsys, monkeypatch):
@@ -167,6 +225,60 @@ async def test_bus_local_declarations_and_legacy_sender(short_dir, monkeypatch):
         assert store.list_instances()[0]["armed"]
     assert not list(legacy.glob("*.sock"))
     assert not list((bus / ".sock").glob("*.sock"))
+
+
+@pytest.mark.skipif(not inbox.UNIX_DGRAM_SUPPORTED, reason="Unix datagram sockets")
+async def test_v041_and_current_doorbells_wake_in_both_directions(short_dir, monkeypatch):
+    bus, base = short_dir / "bus", short_dir / "run"
+    monkeypatch.setenv("CPR_RUNTIME_DIR", str(base))
+    rt = runtime.Runtime(home=short_dir / "unread-home", bus_dir=bus, config_path=short_dir / "cfg", bus_only=True)
+    user = str(os.getuid())
+    old_dir = base / ("cpr-" + key(str(bus) + user)[:12])
+    assert rt.legacy_run == old_dir and old_dir != rt.doorbell_dir
+    old_dir.mkdir(parents=True, mode=0o700)
+    old_path = old_dir / f"{doorbell_prefix('old')}999999-f0a111.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as old_socket:
+        old_socket.bind(str(old_path))
+        old_socket.setblocking(False)
+        sent = await Tasks(rt).inboxes.push("old", kind="done", summary="current to old")
+        assert sent["notifiedListeners"] == 1
+        assert old_socket.recv(1) == b"1"
+    async with InboxDoorbell(rt.doorbell_dir, bus, ["new"], legacy_dir=rt.legacy_run, poll_interval=10) as bell:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as old_sender:
+            # v0.4.1 discovers the socket solely by its channel prefix in Runtime.run.
+            alias, = old_dir.glob(f"{doorbell_prefix('new')}*.sock")
+            old_sender.sendto(b"1", str(alias))
+        assert await bell.wait(0.2)
+
+
+@pytest.mark.skipif(not inbox.UNIX_DGRAM_SUPPORTED, reason="Unix datagram sockets")
+async def test_old_presence_socket_paths_and_multiple_listeners(short_dir):
+    bus = short_dir / "bus"
+    store = presence.PresenceStore(bus, "host")
+    legacy_socket = short_dir / "old.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as old:
+        old.bind(str(legacy_socket))
+        atomic_json(store.path("old"), {"instanceId": "old", "node": "host", "armed": True,
+                                        "channels": ["old"], "socketPaths": [str(legacy_socket)],
+                                        "lastSeen": time.time()})
+        assert poke_doorbells(short_dir / "unrelated", "old", bus_dir=bus, node_id="host") == 1
+        assert old.recv(1) == b"1"
+        assert poke_doorbells(short_dir / "unrelated", "old", bus_dir=bus, node_id="other") == 0
+    async with InboxDoorbell(short_dir / "legacy", bus, ["a"], poll_interval=10) as first:
+        a = store.touch("pi", instance_id="pi:host:s1", armed=True, channels=["a"],
+                        doorbell=first.declaration("host"), socket_paths=first.socket_paths)
+        async with InboxDoorbell(short_dir / "legacy", bus, ["b"], poll_interval=10) as second:
+            b = store.touch("pi", instance_id=a["instanceId"], armed=True, channels=["b"],
+                            doorbell=second.declaration("host"), socket_paths=second.socket_paths)
+            assert len(json.loads(store.path(a["instanceId"]).read_text())["listeners"]) == 2
+            assert poke_doorbells(short_dir / "unrelated", "b", bus_dir=bus, node_id="host") == 1
+            assert await second.wait(0.2)
+            store.disarm(b["instanceId"], listener_id=b["listenerId"])
+        assert not list(store.doorbell_paths("b"))
+        assert poke_doorbells(short_dir / "unrelated", "a", bus_dir=bus, node_id="host") == 1
+        assert await first.wait(0.2)
+        store.disarm(a["instanceId"], listener_id=a["listenerId"])
+        assert not list(store.doorbell_paths("a"))
 
 
 @pytest.mark.skipif(not inbox.UNIX_DGRAM_SUPPORTED, reason="Unix datagram sockets")
@@ -258,7 +370,28 @@ def test_unknown_pid_namespace_preserves_poll_listener_until_ttl(tmp_path, monke
     assert store.prune_stale(0)[0] == 0
     path = store.path(listener["instanceId"])
     record = json.loads(path.read_text())
+    record["listeners"][listener["listenerId"]]["listenerSeen"] = time.time() - 60
     record["lastSeen"] = time.time() - 60
     atomic_json(path, record)
     assert not store.list_instances()[0]["armed"]
     assert store.prune_stale(0)[0] == 1
+
+
+def test_activity_does_not_extend_cross_namespace_listener_ttl(tmp_path, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(presence.time, "time", lambda: now)
+    store = presence.PresenceStore(tmp_path, "host")
+    monkeypatch.setattr(presence, "pid_namespace", lambda: "sandbox")
+    listener = store.touch("pi", armed=True, channels=["x"], doorbell={"kind": "poll", "host": "host"}, ttl=10)
+    now += 5
+    store.refresh_listener(listener)
+    monkeypatch.setattr(presence, "pid_namespace", lambda: "outside")
+    monkeypatch.setattr(presence.psutil, "pid_exists", lambda _pid: pytest.fail("cross-namespace PID lookup"))
+    now += 6
+    activity = store.touch("pi", instance_id=listener["instanceId"])
+    assert activity["lastSeen"] == 111
+    assert activity["listeners"][listener["listenerId"]]["listenerSeen"] == 105
+    assert store.list_instances()[0]["status"] == "armed"
+    assert store.list_instances(now=116)[0]["status"] == "recent"
+    now = 117
+    assert not store.touch("pi", instance_id=listener["instanceId"])["listeners"]

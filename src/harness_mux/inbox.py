@@ -91,7 +91,8 @@ def doorbell_prefix(channel: str) -> str:
     return f"ibx-{key(channel)[:8]}-"
 
 
-def poke_doorbells(run_dir: Path, channel: str, *, bus_dir: Path | None = None, node_id: str | None = None) -> int:
+def poke_doorbells(run_dir: Path, channel: str, *, bus_dir: Path | None = None, node_id: str | None = None,
+                   legacy_dir: Path | None = None) -> int:
     """Ring receiver declarations first, then scan the legacy local directory."""
     if not UNIX_DGRAM_SUPPORTED:
         return 0
@@ -100,8 +101,10 @@ def poke_doorbells(run_dir: Path, channel: str, *, bus_dir: Path | None = None, 
     if bus_dir is not None:
         with suppress(OSError):
             paths.extend(PresenceStore(bus_dir, node_id).doorbell_paths(channel))
-    with suppress(OSError):
-        paths.extend(run_dir.glob(f"{doorbell_prefix(channel)}*.sock"))
+    for directory in dict.fromkeys((run_dir, legacy_dir)):
+        if directory is not None:
+            with suppress(OSError):
+                paths.extend(directory.glob(f"{doorbell_prefix(channel)}*.sock"))
     notified = 0
     seen = set()
     try:
@@ -161,6 +164,7 @@ class InboxDoorbell:
         hybrid_poll: bool = False,
         mode: str = "auto",
         socket_dir: Path | None = None,
+        legacy_dir: Path | None = None,
     ):
         self.run_dir = run_dir
         self.state_dir = state_dir
@@ -169,6 +173,7 @@ class InboxDoorbell:
         self.shared_bus = hybrid_poll
         self.mode = validate_doorbell_mode(mode)
         self.socket_dir = socket_dir
+        self.legacy_dir = legacy_dir
         self.event = asyncio.Event()
         self._socket: socket.socket | None = None
         self._socket_path: Path | None = None
@@ -230,14 +235,17 @@ class InboxDoorbell:
 
         # Old senders scan for a per-channel socket in their local runtime dir.
         # A symlink rings the same listener without creating duplicate readers.
-        legacy_dir = self.run_dir.absolute()
-        for channel in self.channels:
-            alias = legacy_dir / (doorbell_prefix(channel) + suffix)
-            if alias != path and _socket_path_fits(alias):
-                with suppress(OSError):
-                    _private_bell_directory(legacy_dir)
-                    alias.symlink_to(path)
-                    self._aliases.append(alias)
+        for directory in dict.fromkeys((self.run_dir, self.legacy_dir)):
+            if directory is None:
+                continue
+            directory = directory.absolute()
+            for channel in self.channels:
+                alias = directory / (doorbell_prefix(channel) + suffix)
+                if alias != path and _socket_path_fits(alias):
+                    with suppress(OSError):
+                        _private_bell_directory(directory)
+                        alias.symlink_to(path)
+                        self._aliases.append(alias)
 
     async def __aenter__(self):
         self._loop = asyncio.get_running_loop()
@@ -297,9 +305,11 @@ class InboxDoorbell:
 class InboxStore:
     """Append-only JSONL inbox channels with monotonic high-watermark sequence numbers."""
 
-    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False, node_id: str | None = None):
+    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False, node_id: str | None = None,
+                 legacy_dir: Path | None = None):
         self.state_dir = state_dir
         self.node_id = node_id
+        self.legacy_dir = legacy_dir
         self.run_dir = run_dir
         self.shared_fs = bool(shared_fs)
         self.root = state_dir / "inboxes"
@@ -326,17 +336,18 @@ class InboxStore:
                 names.add(meta["channel"])
         return sorted(names)
 
-    def _read_lines(self, channel: str) -> list[dict]:
+    def _iter_lines(self, channel: str):
         path = self.events_path(channel)
         if not path.is_file():
-            return []
-        rows: list[dict] = []
+            return
         with path.open("rb") as stream:
             for raw in stream:
                 parsed = decode_jsonl(raw)
                 if parsed is not None and isinstance(parsed.get("seq"), int):
-                    rows.append(parsed)
-        return rows
+                    yield parsed
+
+    def _read_lines(self, channel: str) -> list[dict]:
+        return list(self._iter_lines(channel))
 
     def _meta_seq(self, channel: str) -> int:
         meta = read_json(self.meta_path(channel), {}) or {}
@@ -378,7 +389,7 @@ class InboxStore:
         details_path: str | None = None,
         payload=None,
         request_id: str | None = None,
-        recover_legacy_request: bool = False,
+        recover_legacy_request: bool = True,
     ) -> dict:
         channel = validate_name(channel, "channel")
         kind = validate_name(kind, "kind")
@@ -419,10 +430,10 @@ class InboxStore:
             if request_id is not None:
                 record["requestId"] = request_id
                 if recover_legacy_request:
-                    # With separate roots, pre-0.6 receipts are outside the bus.
-                    # A retained event can establish a successful retry on this channel.
+                    # A retained event proves a successful delivery even if the
+                    # receipt expired or was written in an older runtime's stateDir.
                     event_fields = record.keys() - {"id", "seq", "ts"}
-                    for previous in self._read_lines(channel):
+                    for previous in self._iter_lines(channel):
                         if previous.get("requestId") != request_id:
                             continue
                         payload_fields = event_fields | (previous.keys() - {"id", "seq", "ts"})
@@ -436,7 +447,8 @@ class InboxStore:
                 )
             append_jsonl(self.events_path(channel), [serialized])
             atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": seq, "updatedAt": now})
-        notified = poke_doorbells(self.run_dir, channel, bus_dir=self.state_dir, node_id=self.node_id)
+        notified = poke_doorbells(self.run_dir, channel, bus_dir=self.state_dir, node_id=self.node_id,
+                                  legacy_dir=self.legacy_dir)
         result = {**record, "notifiedListeners": notified}
         if new_channel_warning is not None:
             result["warning"] = new_channel_warning
@@ -721,6 +733,14 @@ class CursorStore:
 
         async with locked(lock_path, timeout=15, shared_fs=self.shared_fs):
             existing = read_json(meta_path)
+            last_epoch = None
+            if isinstance(existing, dict):
+                last_epoch = max(int(existing.get("lastEpoch", existing.get("epoch") or 0)),
+                                 int(existing.get("epoch") or 0))
+                if epoch is not None and my_epoch < last_epoch:
+                    raise ConsumerBusyError(
+                        f"Consumer '{consumer}' rejected stale epoch {my_epoch}; highest seen is {last_epoch}"
+                    )
             if isinstance(existing, dict) and existing.get("active"):
                 ex_epoch = int(existing.get("epoch") or 0)
                 ex_node = existing.get("node")
@@ -748,6 +768,7 @@ class CursorStore:
                 "consumer": consumer,
                 "leaseId": lease_id,
                 "epoch": my_epoch,
+                "lastEpoch": max(last_epoch, my_epoch) if last_epoch is not None else my_epoch,
                 "node": self.node_id,
                 "pid": os.getpid(),
                 "bootTime": my_boot,

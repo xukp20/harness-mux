@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -157,8 +158,15 @@ async def test_inbox_cli_external_requires_sender_and_supports_list_ack(tmp_path
     assert listed_after["messages"] == [] and listed_after["cursorSeq"] == 1
 
 
-async def test_inbox_doorbell_both_orders_kind_filter_and_stale_socket_cleanup(tmp_path):
-    rt = FakeRuntime(tmp_path, {})
+@pytest.fixture
+def short_socket_root():
+    with tempfile.TemporaryDirectory(prefix="hmux-") as path:
+        yield Path(path).resolve()
+
+
+@pytest.mark.skipif(not inbox_mod.UNIX_DGRAM_SUPPORTED, reason="Unix datagram sockets")
+async def test_inbox_doorbell_both_orders_kind_filter_and_stale_socket_cleanup(short_socket_root):
+    rt = FakeRuntime(short_socket_root, {})
     tasks = Tasks(rt)
 
     # Order A: push before wait (race-free disk scan)
@@ -170,29 +178,28 @@ async def test_inbox_doorbell_both_orders_kind_filter_and_stale_socket_cleanup(t
     assert tasks.cursors.load("c1")["inboxes"]["agy"]["lastSeq"] == 2
 
     # Create a dead AF_UNIX socket matching the channel prefix; poke must unlink it.
-    if inbox_mod.UNIX_DGRAM_SUPPORTED:
-        stale = rt.run / f"{doorbell_prefix('agy')}999999-dead00.sock"
-        dead_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    stale = rt.run / f"{doorbell_prefix('agy')}999999-dead00.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as dead_sock:
         dead_sock.bind(str(stale))
-        dead_sock.close()
-        assert stale.exists()
+    assert stale.exists()
 
     # Order B: wait armed first, push arrives 60ms later (must wake fast via doorbell, not 5s fallback)
     async def delayed_push():
-        await asyncio.sleep(0.06)
+        while not list(tasks.presence.doorbell_paths("agy")):
+            await asyncio.sleep(0.01)
         await tasks.inboxes.push("agy", kind="progress", summary="ignored heartbeat")
         await asyncio.sleep(0.03)
-        await tasks.inboxes.push("agy", kind="done", summary="phase complete")
+        return await tasks.inboxes.push("agy", kind="done", summary="phase complete")
 
     started = time.monotonic()
     push_task = asyncio.create_task(delayed_push())
-    res_b = await tasks.wait_multi([], inboxes=["agy"], inbox_kinds=["blocked", "done"], consumer="c1", timeout=5)
+    res_b = await tasks.wait_multi([], inboxes=["agy"], inbox_kinds=["blocked", "done"],
+                                   consumer="c1", timeout=5, poll_interval=10)
     elapsed = time.monotonic() - started
-    await push_task
+    assert (await asyncio.wait_for(push_task, timeout=1))["notifiedListeners"] >= 1
     assert res_b["status"] == "events" and res_b["events"][0]["inboxKind"] == "done"
     assert elapsed < 1.5
-    if inbox_mod.UNIX_DGRAM_SUPPORTED:
-        assert not stale.exists()
+    assert not stale.exists()
 
 
 async def test_inbox_doorbell_windows_stat_polling_fallback(tmp_path, monkeypatch):

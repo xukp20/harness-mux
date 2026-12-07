@@ -18,6 +18,8 @@ from .state import FileLock, atomic_json, key, read_json
 
 
 DEFAULT_PRESENCE_TTL = 300.0
+_LISTENER_FIELDS = ("node", "pid", "bootTime", "pidNamespace", "ttl", "armedAt", "listenerSeen",
+                    "listenerChannels", "socketPaths", "doorbell", "container")
 VALID_HARNESSES = frozenset({"codex", "claude", "gemini", "pi", "dsh", "script"})
 
 _SESSION_ENV = {
@@ -80,6 +82,31 @@ class PresenceStore:
     def path(self, instance_id: str) -> Path:
         return self.root / f"{key(instance_id)}.json"
 
+    @staticmethod
+    def _listeners(record: dict) -> dict[str, dict]:
+        listeners = record.get("listeners")
+        if isinstance(listeners, dict):
+            return {identity: entry for identity, entry in listeners.items() if isinstance(entry, dict)}
+        if not record.get("armed"):
+            return {}
+        # Pre-0.6 records exposed a single listener at the top level.
+        listener = {field: record[field] for field in _LISTENER_FIELDS if field in record}
+        listener["listenerChannels"] = record.get("listenerChannels", record.get("channels") or [])
+        listener["listenerSeen"] = record.get("listenerSeen") or record.get("armedAt") or record.get("lastSeen", 0)
+        return {record.get("listenerId") or "legacy": listener}
+
+    @staticmethod
+    def _publish_listeners(record: dict, listeners: dict[str, dict]) -> None:
+        record["listeners"] = listeners
+        record["armed"] = bool(listeners)
+        # Keep a single-listener projection for older presence readers.
+        for field in ("listenerId", "listenerSeen", "armedAt", "listenerChannels", "doorbell"):
+            record.pop(field, None)
+        record["socketPaths"] = []
+        if listeners:
+            identity = max(listeners, key=lambda key: listeners[key].get("armedAt") or 0)
+            record.update(listeners[identity], listenerId=identity)
+
     def touch(
         self,
         agent: str | None,
@@ -92,7 +119,7 @@ class PresenceStore:
         instance_id: str | None = None,
         ttl: float = DEFAULT_PRESENCE_TTL,
     ) -> dict | None:
-        """Best-effort atomic update of this instance's presence record."""
+        """Update activity and optionally register a new independent listener."""
         if not agent and not channels:
             return None
         resolved_harness = infer_harness(harness)
@@ -104,45 +131,48 @@ class PresenceStore:
                 prev = read_json(record_path)
                 if not isinstance(prev, dict):
                     prev = {}
-                merged_channels = list(dict.fromkeys([*(prev.get("channels") or []), *(channels or [])]))
-                preserve_listener = self._listener_alive(prev, now)
-                record = {
-                    "agent": agent or prev.get("agent"),
-                    "instanceId": resolved_instance,
+                listeners = {identity: entry for identity, entry in self._listeners(prev).items()
+                             if self._listener_alive(entry, now)}
+                identity_fields = {
                     "node": self.node_id,
-                    "harness": resolved_harness,
                     "pid": os.getpid(),
                     "bootTime": current_boot_time(),
                     "pidNamespace": pid_namespace(),
-                    "channels": merged_channels,
-                    "armed": bool(armed),
-                    "socketPaths": list(socket_paths or []) if armed else [],
-                    "lastSeen": now,
                     "ttl": float(ttl),
                 }
+                record = {
+                    **identity_fields,
+                    "agent": agent or prev.get("agent"),
+                    "instanceId": resolved_instance,
+                    "harness": resolved_harness,
+                    "channels": list(dict.fromkeys([*(prev.get("channels") or []), *(channels or [])])),
+                    "lastSeen": now,
+                }
+                listener_id = None
                 if armed:
-                    record.update(listenerId=uuid.uuid4().hex, armedAt=now, listenerChannels=list(channels or []))
-                    if doorbell is not None:
-                        record["doorbell"] = doorbell
-                elif preserve_listener:
-                    for field in ("node", "pid", "bootTime", "pidNamespace", "armed", "socketPaths",
-                                  "listenerId", "listenerChannels", "doorbell", "ttl"):
-                        if field in prev:
-                            record[field] = prev[field]
-                    record["armedAt"] = prev.get("armedAt", prev.get("lastSeen", now))
+                    listener_id = uuid.uuid4().hex
+                    listeners[listener_id] = {
+                        **identity_fields,
+                        "armedAt": now,
+                        "listenerSeen": now,
+                        "listenerChannels": list(channels or []),
+                        "socketPaths": list(socket_paths or []),
+                        **({"doorbell": doorbell} if doorbell is not None else {}),
+                    }
+                self._publish_listeners(record, listeners)
                 atomic_json(record_path, record)
-                return record
+                return {**record, "listenerId": listener_id} if armed else record
         except (ValueError, OSError):
             return None
 
-    def _listener_alive(self, record: dict, now: float) -> bool:
-        if not record.get("armed"):
-            return False
-        recent = now - float(record.get("lastSeen") or 0) <= float(record.get("ttl") or DEFAULT_PRESENCE_TTL)
-        if record.get("node") != self.node_id:
+    def _listener_alive(self, listener: dict, now: float) -> bool:
+        recent = now - float(listener.get("listenerSeen") or 0) <= float(listener.get("ttl") or DEFAULT_PRESENCE_TTL)
+        namespace = pid_namespace()
+        if (listener.get("node") != self.node_id or not namespace
+                or listener.get("pidNamespace") != namespace or listener.get("container")):
             return recent
         # Connecting a datagram socket checks reachability without waking the waiter.
-        paths = record.get("socketPaths") or []
+        paths = listener.get("socketPaths") or []
         for path in paths:
             if not isinstance(path, str) or not hasattr(socket, "AF_UNIX"):
                 continue
@@ -153,14 +183,11 @@ class PresenceStore:
                     return True
             except (OSError, ValueError):
                 continue
-        namespace = pid_namespace()
-        if not namespace or record.get("pidNamespace") != namespace or record.get("container"):
-            return recent
         local_boot = current_boot_time()
-        rec_boot = float(record.get("bootTime") or 0.0)
+        rec_boot = float(listener.get("bootTime") or 0.0)
         same_boot = local_boot == 0.0 or rec_boot == 0.0 or abs(local_boot - rec_boot) < 5.0
-        pid = record.get("pid")
-        legacy_socket = record.get("doorbell") is None and any(
+        pid = listener.get("pid")
+        legacy_socket = listener.get("doorbell") is None and any(
             isinstance(path, str) and Path(path).exists() for path in paths
         )
         return (same_boot and (not paths or legacy_socket) and isinstance(pid, int)
@@ -168,14 +195,24 @@ class PresenceStore:
 
     def doorbell_paths(self, channel: str):
         for record in self._records():
-            doorbell = record.get("doorbell")
-            channels = record.get("listenerChannels", record.get("channels"))
-            if (record.get("armed") and isinstance(channels, list) and channel in channels
-                    and isinstance(doorbell, dict) and doorbell.get("kind") == "unix"
-                    and doorbell.get("host") == self.node_id):
-                path = doorbell.get("path")
-                if isinstance(path, str) and Path(path).is_absolute():
-                    yield Path(path)
+            for listener in self._listeners(record).values():
+                channels = listener.get("listenerChannels")
+                if listener.get("node") != self.node_id or not isinstance(channels, list) or channel not in channels:
+                    continue
+                doorbell = listener.get("doorbell")
+                if isinstance(doorbell, dict):
+                    if doorbell.get("kind") != "unix" or doorbell.get("host") != self.node_id:
+                        continue
+                    paths = [doorbell.get("path")]
+                else:
+                    paths = listener.get("socketPaths") or []
+                for path in paths:
+                    if isinstance(path, str) and Path(path).is_absolute():
+                        yield Path(path)
+
+    def _owns_listener(self, listener: dict) -> bool:
+        return (listener.get("node") == self.node_id and listener.get("pid") == os.getpid()
+                and (not listener.get("pidNamespace") or listener["pidNamespace"] == pid_namespace()))
 
     def disarm(
         self, instance_id: str | None = None, *, harness: str | None = None, listener_id: str | None = None,
@@ -185,19 +222,17 @@ class PresenceStore:
         record_path = self.path(resolved_instance)
         try:
             with FileLock(record_path.with_suffix(".lock"), shared_fs=self.shared_fs):
-                prev = read_json(record_path)
-                if not isinstance(prev, dict) or prev.get("node") != self.node_id or prev.get("pid") != os.getpid():
+                record = read_json(record_path)
+                if not isinstance(record, dict):
                     return
-                if listener_id is not None and prev.get("listenerId") != listener_id:
+                listeners = self._listeners(record)
+                identity = listener_id or record.get("listenerId") or "legacy"
+                if identity not in listeners or not self._owns_listener(listeners[identity]):
                     return
-                if prev.get("pidNamespace") and prev["pidNamespace"] != pid_namespace():
-                    return
-                prev.update(armed=False, socketPaths=[], lastSeen=time.time())
-                prev.pop("listenerId", None)
-                prev.pop("armedAt", None)
-                prev.pop("listenerChannels", None)
-                prev.pop("doorbell", None)
-                atomic_json(record_path, prev)
+                del listeners[identity]
+                record["lastSeen"] = time.time()
+                self._publish_listeners(record, listeners)
+                atomic_json(record_path, record)
         except (ValueError, OSError):
             pass
 
@@ -206,8 +241,13 @@ class PresenceStore:
         try:
             with FileLock(path.with_suffix(".lock"), shared_fs=self.shared_fs):
                 record = read_json(path)
-                if isinstance(record, dict) and record.get("listenerId") == listener["listenerId"]:
-                    record["lastSeen"] = time.time()
+                if not isinstance(record, dict):
+                    return
+                listeners = self._listeners(record)
+                entry = listeners.get(listener["listenerId"])
+                if entry is not None and self._owns_listener(entry):
+                    entry["listenerSeen"] = time.time()
+                    self._publish_listeners(record, listeners)
                     atomic_json(path, record)
         except (ValueError, OSError):
             pass
@@ -231,7 +271,8 @@ class PresenceStore:
             ttl = float(rec.get("ttl") or DEFAULT_PRESENCE_TTL)
             age = max(0.0, current_now - last_seen)
             status = "stale"
-            if self._listener_alive(rec, current_now):
+            live = [listener for listener in self._listeners(rec).values() if self._listener_alive(listener, current_now)]
+            if live:
                 status = "armed"
             elif age <= ttl:
                 status = "recent"
@@ -246,7 +287,7 @@ class PresenceStore:
                 "lastSeen": last_seen,
                 "ageSeconds": round(age, 1),
                 "ttl": ttl,
-                **({"doorbell": rec["doorbell"]} if status == "armed" and "doorbell" in rec else {}),
+                **({"doorbell": live[-1]["doorbell"]} if live and "doorbell" in live[-1] else {}),
             })
         items.sort(key=lambda x: (0 if x["status"] == "armed" else (1 if x["status"] == "recent" else 2), -x["lastSeen"]))
         return items
@@ -264,7 +305,7 @@ class PresenceStore:
             if rec is None:
                 return None
             if isinstance(rec, dict):
-                if self._listener_alive(rec, now):
+                if any(self._listener_alive(listener, now) for listener in self._listeners(rec).values()):
                     return None
                 last_seen = float(rec.get("lastSeen") or 0.0)
             else:

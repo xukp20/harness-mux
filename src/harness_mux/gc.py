@@ -96,7 +96,12 @@ def run_gc(
     effective_bus_dir = bus_dir or state_dir
     roots = [effective_bus_dir]
     if not bus_only and state_dir != effective_bus_dir:
-        roots.append(state_dir)
+        try:
+            same_directory = state_dir.samefile(effective_bus_dir)
+        except OSError:
+            same_directory = state_dir.resolve() == effective_bus_dir.resolve()
+        if not same_directory:
+            roots.append(state_dir)
     for root in roots:
         for path in sorted((root / "receipts").glob("*.json")):
             if not _old_file(path, cutoff):
@@ -105,9 +110,7 @@ def run_gc(
             if not ok:
                 skipped_active += 1
                 continue
-            bus_record = root == effective_bus_dir and (
-                root != state_dir or (isinstance(data, dict) and data.get("storage") == "bus")
-            )
+            bus_record = isinstance(data, dict) and data.get("storage") == "bus"
             if bus_only and not bus_record:
                 continue
             with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run, shared_fs=bus_record and shared_fs) as free:
@@ -119,6 +122,8 @@ def run_gc(
                 data, ok = _safe_read_json(path)
                 if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
                     skipped_active += 1
+                    continue
+                if bus_only and (not isinstance(data, dict) or data.get("storage") != "bus"):
                     continue
                 receipts_removed += remove(path)
 
@@ -159,7 +164,7 @@ def run_gc(
     for root in roots:
         for path in sorted((root / "commits").glob("*.json")):
             bus_token = path.name.startswith("cmt-bus-")
-            if (bus_only and root == state_dir and not bus_token) or not _old_file(path, cutoff):
+            if (bus_only and not bus_token) or not _old_file(path, cutoff):
                 continue
             with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run,
                                shared_fs=bus_token and shared_fs) as free:

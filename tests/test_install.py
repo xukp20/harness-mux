@@ -362,7 +362,10 @@ class InstallTests(unittest.TestCase):
             result = self.install(target='codex', state_dir=self.root / 'state')
         primary = cfg_root / 'hmux/config.json'
         self.assertEqual(result['configFile'], str(primary))
-        self.assertEqual(json.loads(primary.read_bytes()), {**fields, 'stateDir': str(self.root / 'state')})
+        self.assertEqual(json.loads(primary.read_bytes()), {
+            **fields, 'stateDir': str(self.root / 'state'),
+            'nodes': {'peer': {**fields['nodes']['peer'], 'remoteCommand': 'cpr'}},
+        })
         self.assertEqual(json.loads(legacy.read_bytes()), fields)
 
     def test_invalid_state_dir_or_failed_install_does_not_mutate_config(self):

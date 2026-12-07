@@ -1057,7 +1057,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     details_path=args.details_path,
                     payload=payload,
                     request_id=request_id,
-                    recover_legacy_request=bool(args.request_id) and runtime.bus_dir != runtime.state,
+                    recover_legacy_request=bool(args.request_id),
                 ),
                 bus_only=True,
             )
