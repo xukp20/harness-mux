@@ -70,7 +70,7 @@ class Tasks:
 
     @property
     def inboxes(self) -> InboxStore:
-        return InboxStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus)
+        return InboxStore(self._bus_dir, self._doorbell_dir, shared_fs=self._shared_bus, node_id=self._node_id)
 
     @property
     def cursors(self) -> CursorStore:
@@ -435,6 +435,7 @@ class Tasks:
         idle_timeout: float = 0,
         disconnect_grace: float = 15.0,
         poll_interval: float = 0.5,
+        doorbell_mode: str | None = None,
         commit_callbacks: list | None = None,
         delivery_checks: list | None = None,
     ) -> dict:
@@ -465,6 +466,8 @@ class Tasks:
                     channels,
                     poll_interval=poll_interval,
                     hybrid_poll=self._shared_bus,
+                    mode=doorbell_mode or getattr(self.runtime, "doorbell_mode", "auto"),
+                    socket_dir=getattr(self.runtime, "socket_dir", None),
                 ) as bell:
                     yield bell
             else:
@@ -690,6 +693,7 @@ class Tasks:
             async def watch_inboxes(bell: InboxDoorbell):
                 if scan_inboxes():
                     return
+                refresh_at = time.monotonic() + 60
                 while not wake_event.is_set():
                     rem = remaining_time()
                     if rem is not None and rem <= 0:
@@ -698,6 +702,9 @@ class Tasks:
                     await bell.wait(timeout=step)
                     if scan_inboxes():
                         return
+                    if listener is not None and time.monotonic() >= refresh_at:
+                        presence.refresh_listener(listener)
+                        refresh_at = time.monotonic() + 60
 
             async def watch_provider_group(provider: str, group_rows: list[dict]):
                 disconnected_since: float | None = None
@@ -806,6 +813,7 @@ class Tasks:
                         channels=channels,
                         armed=True,
                         socket_paths=bell.socket_paths if bell is not None else [],
+                        doorbell=bell.declaration(self._node_id) if bell is not None else None,
                         ttl=max(300.0, float(timeout or 300.0)),
                     )
                 watcher_tasks: list[asyncio.Task] = []
@@ -876,7 +884,8 @@ class Tasks:
                 if consumer:
                     if peek_only and not no_advance:
                         commit_token = await asyncio.to_thread(
-                            cursors.stage_commit, self.runtime.state, consumer, lease_id, baseline_cursor, working_cursor,
+                            cursors.stage_commit, self.runtime.state if unique_rows else self._bus_dir,
+                            consumer, lease_id, baseline_cursor, working_cursor, bus_only=not unique_rows,
                         )
                     else:
                         await asyncio.to_thread(check_delivery)
@@ -918,11 +927,12 @@ class Tasks:
             await c.request("turn/interrupt", {"threadId": row["id"], "turnId": active["id"]})
             return {"threadId": row["id"], "turnId": active["id"], "interruptRequested": True}
 
-    async def mutate(self, request_id, description, operation):
+    async def mutate(self, request_id, description, operation, *, bus_only=False):
         request_id = request_id or str(uuid.uuid4())
-        path = self.runtime.state/"receipts"/(key(request_id)+".json")
+        root = self._bus_dir if bus_only else self.runtime.state
+        path = root/"receipts"/(key(request_id)+".json")
         fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        async with locked(path.with_suffix(".lock"), timeout=60):
+        async with locked(path.with_suffix(".lock"), timeout=60, shared_fs=bus_only and self._shared_bus):
             previous = read_json(path)
             if previous:
                 if previous["fingerprint"] != fingerprint:
@@ -931,6 +941,8 @@ class Tasks:
                     return {**previous["result"], "requestId": request_id, "reusedReceipt": True}
                 raise RuntimeFailure(f"Request {request_id} is {previous['state']}; inspect thread/history and receipt {path}, do not blindly resend")
             record = {"requestId": request_id, "fingerprint": fingerprint, "state": "pending", "started": time.time()}
+            if bus_only:
+                record["storage"] = "bus"
             atomic_json(path, record)
             try:
                 result = await operation()
@@ -941,6 +953,10 @@ class Tasks:
             result = {**result, "requestId": request_id}
             atomic_json(path, {**record, "state": "succeeded", "result": result})
             return result
+
+    async def commit_wait(self, token: str) -> dict:
+        root = self._bus_dir if token.strip().startswith("cmt-bus-") else self.runtime.state
+        return await self.cursors.apply_commit(root, token)
 
     async def reply(self, destination, source, turn_id, *, request_id=None):
         result = await self.wait(source, turn_id, timeout=1)

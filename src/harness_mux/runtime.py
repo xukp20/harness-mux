@@ -26,6 +26,18 @@ class RuntimeFailure(RuntimeError):
     pass
 
 
+def doorbell_base() -> Path:
+    # tempfile.gettempdir() tests candidates by creating files. Bus clients only
+    # need the legacy path for best-effort notification, even when it is read-only.
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+            return Path(candidate).resolve()
+    return Path("/tmp") if os.name != "nt" else Path.cwd()
+
+
 def discover_binary(explicit: str | None = None) -> str:
     candidate = explicit or env_get("HMUX_CODEX_BINARY")
     if candidate:
@@ -76,9 +88,30 @@ class Endpoint:
 
 
 class Runtime:
-    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None, config_path=None, require_binary: bool = True):
-        resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir, config_path=config_path)
+    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None,
+                 config_path=None, require_binary: bool = True, bus_only: bool = False,
+                 resolve_legacy_state: bool = False):
+        resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir, config_path=config_path,
+                                     bus_only=bus_only and not resolve_legacy_state)
         self.home = resolved["codexHome"]
+        self.state = resolved["effectiveStateDir"]
+        self.state_source = resolved["stateSource"]
+        self.config_file = resolved["configFile"]
+        self.bus_dir = resolved["effectiveBusDir"]
+        self.bus_source = resolved["busSource"]
+        self.bus_name = resolved["effectiveBus"]
+        self.shared_bus = bool(resolved["sharedBus"])
+        self.node_id = resolved["effectiveNodeId"]
+        self.nodes_config = resolved["nodes"]
+        self.socket_dir = resolved["effectiveSocketDir"]
+        self.doorbell_mode = resolved["doorbellMode"]
+        # Keep the machine-local path compatible with existing senders and waiters.
+        user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
+        bell_base = Path(env_get("HMUX_RUNTIME_DIR") or doorbell_base())
+        self.doorbell_dir = bell_base / (RUNTIME_PREFIX + "b" + key(f"{self.bus_dir}\0{user}")[:12])
+        if bus_only:
+            return
+
         if require_binary:
             self.binary = discover_binary(binary)
         else:
@@ -87,28 +120,17 @@ class Runtime:
             except RuntimeFailure:
                 self.binary = binary or "codex"
         self.app_socket = str(app_socket or os.environ.get("CODEX_APP_SERVER_SOCKET") or self.home/"app-server-control"/"app-server-control.sock")
-        self.state_source = resolved["stateSource"]
-        self.config_file = resolved["configFile"]
-        self.state = private_dir(resolved["effectiveStateDir"])
+        private_dir(self.state)
         home_state = self.home / HOME_STATE_NAME
         self.custom_state = str(self.state) if resolved["usingCustomState"] or self.state != home_state else None
-        self.bus_dir = private_dir(resolved["effectiveBusDir"])
-        self.bus_source = resolved["busSource"]
-        self.bus_name = resolved["effectiveBus"]
-        self.shared_bus = bool(resolved["sharedBus"])
-        self.node_id = resolved["effectiveNodeId"]
-        self.nodes_config = resolved["nodes"]
+        private_dir(self.bus_dir)
         # Keep AF_UNIX paths short. This is transient machine-local state.
         base = Path(env_get("HMUX_RUNTIME_DIR") or tempfile.gettempdir())
-        user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
         run_seed = str(self.home) + user
         if self.state != home_state:
             run_seed = f"{self.home}\0{self.state}\0{user}"
         self.run = base / (RUNTIME_PREFIX + key(run_seed)[:12])
         private_socket_directory(self.run)
-        self.doorbell_dir = base / (RUNTIME_PREFIX + "b" + key(f"{self.bus_dir}\0{user}")[:12])
-        if os.name != "nt":
-            private_socket_directory(self.doorbell_dir)
         self.config = self._read_config()
         profile = self.config.get("profiles", {}).get(self.config.get("profile"), {})
         self.default_provider = profile.get("model_provider", self.config.get("model_provider", "openai"))

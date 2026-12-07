@@ -27,12 +27,11 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from harness_mux.compat import LEGACY_INSTALL_NAME as LEGACY_NAME
 from harness_mux.config import ConfigError, ConfigUsageError, load_user_config, save_state_dir, validate_state_dir
+from harness_mux.harnesses.base import ALL_SKILLS, CODEX_SKILLS, EXTERNAL_SKILLS, create_skill_link
+from harness_mux.harnesses.registry import ADAPTERS
 
 
 NAME = "harness-mux"
-ALL_SKILLS = ("agent-mailbox", "codex-provider-external", "codex-provider-tasks")
-CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks")
-EXTERNAL_SKILLS = ("agent-mailbox", "codex-provider-external")
 FILES = (
     "README.md",
     "README.zh-CN.md",
@@ -129,9 +128,9 @@ def install_dependencies(stage, python):
     checked = subprocess.run([
         python, "-I", "-B", "-c",
         "import sys; from pathlib import Path; assert sys.version_info >= (3, 11); "
-        "sys.path.insert(0, sys.argv[1]); import websockets, wsproto, psutil; "
+        "sys.path.insert(0, sys.argv[1]); import websockets, wsproto, psutil, yaml; "
         "assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()) "
-        "for m in (websockets, wsproto, psutil))",
+        "for m in (websockets, wsproto, psutil, yaml))",
         str(target),
     ], capture_output=True, text=True)
     if checked.returncode:
@@ -171,16 +170,7 @@ def link_skill(home, name, target):
     link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = link.with_name(".new-" + name + "-" + uuid.uuid4().hex)
     try:
-        try:
-            temporary.symlink_to(os.path.relpath(target, link.parent), target_is_directory=True)
-        except OSError:
-            if os.name != "nt":
-                raise
-            # Junctions need no symlink privilege and retain one self-contained tree.
-            result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(temporary), str(target)],
-                                    capture_output=True, text=True)
-            if result.returncode:
-                raise InstallError(f"Cannot create a skill symlink or junction: {link}")
+        create_skill_link(temporary, target)
         if temporary.resolve() != target.resolve() or not (temporary / "SKILL.md").is_file():
             raise InstallError(f"Skill link verification failed: {link}")
         check_skill_link(home, name, target)
@@ -223,6 +213,8 @@ def install(
     external_homes=None,
     state_dir=None,
     config_file=None,
+    pi_home=None,
+    dsh_home=None,
 ):
     source = Path(source).expanduser().resolve()
     resolved_state_dir = None
@@ -233,12 +225,16 @@ def install(
         except (ConfigError, ConfigUsageError) as error:
             raise InstallError(str(error)) from error
     selected = []
-    for kind, home in (("codex", codex_home), ("claude", claude_home)):
-        if target not in (kind, "both"):
+    homes = {"codex": codex_home, "claude": claude_home, "pi": pi_home, "dsh": dsh_home}
+    targets = {"both": ("codex", "claude"), "all": ("codex", "claude", "gemini", "pi", "dsh")}
+    for kind in targets.get(target, () if target == "external" else (target,)):
+        if kind == "gemini" and any(
+            Path(path).expanduser().resolve() == ADAPTERS[kind].home().resolve() for path in external_homes or []
+        ):
             continue
-        home = Path(home).expanduser().resolve()
+        home = Path(homes.get(kind) or ADAPTERS[kind].home()).expanduser().resolve()
         selected.append({"kind": kind, "home": home, "destination": home / "tool-sources" / NAME,
-                         "skills": CODEX_SKILLS if kind == "codex" else EXTERNAL_SKILLS})
+                         "skills": ADAPTERS[kind].skills})
     for idx, extra in enumerate(external_homes or [], start=1):
         home = Path(extra).expanduser().resolve()
         selected.append({"kind": f"external:{home.name or idx}", "home": home, "destination": home / "tool-sources" / NAME,
@@ -333,9 +329,11 @@ def main(argv=None):
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))))
     parser.add_argument("--claude-home", type=Path, default=Path.home() / ".claude")
+    parser.add_argument("--pi-home", type=Path, default=ADAPTERS["pi"].home())
+    parser.add_argument("--dsh-home", type=Path, default=ADAPTERS["dsh"].home())
     parser.add_argument("--external-home", action="append", default=[], type=Path,
                         help="Additional external agent home (e.g. ~/.gemini/config) to receive the runtime and external skill")
-    parser.add_argument("--target", choices=("codex", "claude", "both", "external"), default="both")
+    parser.add_argument("--target", choices=("codex", "claude", "pi", "dsh", "both", "external", "all"), default="both")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--skip-deps", action="store_true", help="Skip vendoring; tests or externally supplied dependency environments only")
     parser.add_argument("--state-dir", help="Persist a custom shared state directory into user Harness Mux config (outside agent homes)")
@@ -352,6 +350,8 @@ def main(argv=None):
             args.external_home,
             state_dir=args.state_dir,
             config_file=args.config_file,
+            pi_home=args.pi_home,
+            dsh_home=args.dsh_home,
         )
         print(json.dumps(result, indent=2))
         return 0

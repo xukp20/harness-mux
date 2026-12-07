@@ -2,6 +2,13 @@
 
 All notable changes to `harness-mux` (formerly `codex-provider-runtime`) are documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+- Run Layer 2 messaging with only `busDir` writable. Inbox mutation receipts and inbox-only peek tokens live on the bus, with `gc --bus-only` for maintenance.
+- Declare receiver doorbells in presence records. Local Unix datagrams support legacy senders, and file polling recovers missed notifications and sandbox bind failures.
+- Recognize Pi and DSH session identities and preserve listener presence across PID namespaces.
+- Add read-only `harness list` and `harness doctor`, a preview-first `harness setup` with backups and revert, and portable installer targets for Pi and DSH.
+
 ## [0.5.0] - 2026-12-07
 
 - Renamed the package, install tree, and main CLI to `harness-mux`, `tool-sources/harness-mux`, and `hmux`.

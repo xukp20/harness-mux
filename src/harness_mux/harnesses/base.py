@@ -1,0 +1,142 @@
+"""Common adapter metadata, static binary discovery and skill links."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sysconfig
+from typing import Callable
+
+from ..compat import LEGACY_INSTALL_NAME
+
+
+INSTALL_NAME = "harness-mux"
+ALL_SKILLS = ("agent-mailbox", "codex-provider-external", "codex-provider-tasks")
+CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks")
+EXTERNAL_SKILLS = ("agent-mailbox", "codex-provider-external")
+
+
+def home_path(variable: str | None, *parts: str) -> Path:
+    configured = os.environ.get(variable) if variable else None
+    return (Path(configured).expanduser() if configured else Path.home().joinpath(*parts)).absolute()
+
+
+def read_metadata(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def executable_paths(name: str) -> list[Path]:
+    paths = []
+    for directory in os.get_exec_path():
+        binary = shutil.which(name, path=directory or os.curdir)
+        if binary:
+            path = Path(binary).absolute()
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def package_version(binary: Path, names: tuple[str, ...]) -> str | None:
+    for parent in binary.resolve().parents:
+        metadata = read_metadata(parent / "package.json")
+        if metadata.get("name") in names and isinstance(metadata.get("version"), str):
+            return metadata["version"]
+    return None
+
+
+@dataclass(frozen=True)
+class Adapter:
+    name: str
+    binary: str
+    home: Callable[[], Path]
+    skills: tuple[str, ...] = EXTERNAL_SKILLS
+    packages: tuple[str, ...] = ()
+    native_version: Callable[[Path], str | None] | None = None
+    diagnostics: Callable[[Path, Path], dict] | None = None
+    alternate_binary: str | None = None
+    setup_plan: Callable[[Path, Path, bool], dict] | None = None
+    supports_async_install: bool = False
+
+    def probe_binary(self) -> dict:
+        # Read metadata instead of executing even --version, which can trigger host startup.
+        paths = executable_paths(self.binary)
+        if not paths and self.alternate_binary:
+            paths = executable_paths(self.alternate_binary)
+        version = None
+        for path in paths:
+            version = self.native_version(path) if self.native_version else None
+            if version is None and self.packages:
+                version = package_version(path, self.packages)
+            if version is not None:
+                break
+        return {"path": str(paths[0]) if paths else None, "version": version,
+                "versionSource": str(path.resolve()) if version else None}
+
+
+def is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    return os.name == "nt" and os.path.lexists(path) and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+
+
+def create_skill_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Junctions also work without Windows symlink privileges.
+        result = subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            raise OSError(f"Cannot create skill symlink or junction: {link}")
+
+
+def skill_source(home: Path) -> Path:
+    roots = (
+        home / "tool-sources" / INSTALL_NAME,
+        Path(__file__).resolve().parents[3],
+        Path(sysconfig.get_path("data")) / "share" / INSTALL_NAME,
+    )
+    for root in roots:
+        if all((root / "skills" / name / "SKILL.md").is_file() for name in ALL_SKILLS):
+            return root / "skills"
+    return roots[-1] / "skills"
+
+
+def owned_skill_targets(home: Path, name: str, source: Path) -> set[Path]:
+    return {
+        (source / name).resolve(),
+        (home / "tool-sources" / INSTALL_NAME / "skills" / name).resolve(),
+        (home / "tool-sources" / LEGACY_INSTALL_NAME / "skills" / name).resolve(),
+    }
+
+
+def skill_status(adapter: Adapter, home: Path, source: Path) -> list[dict]:
+    rows = []
+    for name in ALL_SKILLS:
+        path = home / "skills" / name
+        expected = name in adapter.skills
+        if is_link(path):
+            try:
+                target = path.resolve()
+                owned = target in owned_skill_targets(home, name, source)
+                old = target == (home / "tool-sources" / LEGACY_INSTALL_NAME / "skills" / name).resolve()
+                status = ("wrong-harness" if not expected else "legacy" if old else
+                          "installed" if (path / "SKILL.md").is_file() else "broken") if owned else "unrelated"
+            except (OSError, RuntimeError):
+                target, status = None, "unrelated"
+        else:
+            target, status = None, "unrelated" if os.path.lexists(path) else "missing"
+        rows.append({"name": name, "path": str(path), "expected": expected, "status": status,
+                     "target": str(target) if target is not None else None})
+    return rows

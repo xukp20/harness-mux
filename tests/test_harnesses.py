@@ -1,0 +1,223 @@
+"""Harness adapters inspect and configure disposable homes only."""
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+from yaml import compose
+
+from harness_mux import cli, presence
+from harness_mux.harnesses import dsh
+from harness_mux.harnesses.setup import BACKUP_DIR
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HMUX_CONFIG_FILE", str(tmp_path / "hmux.json"))
+    monkeypatch.setenv("HMUX_BUS_DIR", str(tmp_path / "bus"))
+    directory = {}
+    for name, variable in (("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR"),
+                           ("gemini", "GEMINI_CONFIG_DIR"), ("pi", "PI_CODING_AGENT_DIR"), ("dsh", "DSH_HOME")):
+        directory[name] = tmp_path / name
+        monkeypatch.setenv(variable, str(directory[name]))
+    return directory
+
+
+def call(capsys, *args, code=0):
+    actual = cli.main(list(args))
+    capture = capsys.readouterr()
+    assert actual == code, capture.err
+    return json.loads(capture.out if code == 0 else capture.err)
+
+
+@pytest.mark.parametrize(("env", "harness", "session"), [
+    ({"CODEX_THREAD_ID": "codex-session"}, "codex", "codex-session"),
+    ({"CODEX_SANDBOX": "landlock"}, "codex", None),
+    ({"CLAUDECODE": "1", "CLAUDE_SESSION_ID": "claude-session"}, "claude", "claude-session"),
+    ({"CLAUDE_CODE_ENTRYPOINT": "cli"}, "claude", None),
+    ({"ANTIGRAVITY_AGENT": "1", "AGY_CONVERSATION_ID": "agy-session"}, "gemini", "agy-session"),
+    ({"GEMINI_CLI": "1"}, "gemini", None),
+    ({"AI_AGENT": "pi", "PI_SESSION_ID": "pi-session"}, "pi", "pi-session"),
+    ({"PI_CODING_AGENT": "true", "PI_CODING_AGENT_DIR": "fixture"}, "pi", None),
+    ({"DSH_SHELL": "1", "DSH_SESSION_ID": "session-dsh"}, "dsh", "session-dsh"),
+    ({"DSH_SHELL": "1", "DSH_HOME": "fixture"}, "dsh", None),
+    ({"DSH_HOME": "fixture", "DSH_SHELL": "0", "DSH_SESSION_ID": "ignored"}, "script", None),
+])
+def test_presence_uses_only_the_selected_harness_session(monkeypatch, env, harness, session):
+    values = {"CODEX_THREAD_ID": "parent-codex"} if harness not in ("script", "codex") else {}
+    monkeypatch.setattr(presence, "os", SimpleNamespace(environ={**values, **env}, getpid=lambda: 42))
+    monkeypatch.setattr(presence, "env_get", lambda _name: None)
+    assert presence.infer_harness() == harness
+    assert presence.infer_instance_id(harness, "node") == f"{harness}:node:{session or 'pid-42'}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture uses executable Unix symlinks")
+def test_list_is_read_only_and_reports_static_versions(homes, tmp_path, monkeypatch, capsys):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    for name, package in (("codex", "@openai/codex"), ("claude", "@anthropic-ai/claude-code"),
+                          ("gemini", "@google/gemini-cli"), ("pi", "@earendil-works/pi-coding-agent"),
+                          ("dsh", "@deepseek-ai/dsh")):
+        root = tmp_path / f"{name}-package"
+        root.mkdir()
+        (root / "package.json").write_text(json.dumps({"name": package, "version": "1.2.3"}))
+        binary = root / "cli"
+        binary.touch(mode=0o700)
+        (bin_dir / name).symlink_to(binary)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("read-only binary probe executed a process"))
+    rows = call(capsys, "harness", "list")["harnesses"]
+    assert {row["name"] for row in rows} == set(homes)
+    assert all(row["binary"]["version"] == "1.2.3" for row in rows)
+    assert all(not row["homeExists"] for row in rows)
+    assert cli.main(["harness", "list", "--format", "text"]) == 0
+    output = capsys.readouterr().out
+    assert "1.2.3" in output and str(homes["dsh"]) in output
+    assert all(not home.exists() for home in homes.values())
+
+
+def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, monkeypatch, capsys):
+    home = homes["dsh"]
+    bus = tmp_path / "bus"
+    bus.mkdir()
+    profiles = home / "profiles"
+    for name in ("headless", "tui"):
+        (profiles / name).mkdir(parents=True)
+    raw = b"- id: user-plugin\n  config:\n    command: !!js process.env.SOME_USER_SETTING\n"
+    patch = home / "cordis.patch.yml"
+    patch.write_bytes(raw)
+    (profiles / "headless/cordis.patch.yml").write_text(
+        f'- id: sandbox-policy\n  config: {{additionalWritableRoots: ["{bus}"]}}\n'
+        '- id: tool-jobs\n  config: {maxConsecutiveWakes: 4}\n'
+    )
+    (profiles / "tui/cordis.patch.yml").write_text(
+        "- id: tool-jobs\n  config: {completionDelivery: quiet, maxConsecutiveWakes: 2}\n"
+    )
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in home.rglob("*.yml")}
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("DSH doctor executed a subprocess"))
+    result = call(capsys, "harness", "doctor", "dsh")
+    assert result["bus"] == {"path": str(bus), "effectivePath": str(bus), "exists": True, "physical": True, "writable": True}
+    info = result["harnesses"][0]
+    assert info["profiles"]["headless"]["additionalWritableRoots"]["status"] == "includes-bus"
+    assert info["profiles"]["headless"]["maxConsecutiveWakes"] == {"status": "limited", "limit": 4}
+    assert info["profiles"]["tui"]["maxConsecutiveWakes"]["status"] == "quiet"
+    assert info["headlessCommand"][-2:] == ["--add-dir", str(bus)]
+    assert before == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in home.rglob("*.yml")}
+    assert not (home / BACKUP_DIR).exists()
+    preview = call(capsys, "harness", "setup", "dsh")
+    assert preview["patchConflicts"] == [str(profiles / "headless/cordis.patch.yml")]
+    assert "patchCommand" not in preview and not (home / "skills").exists()
+
+
+def test_pi_doctor_detects_installed_version_and_physical_bus(homes, tmp_path, capsys):
+    manifest = homes["pi"] / "npm/node_modules/pi-async/package.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"name":"pi-async","version":"0.5.4"}')
+    (homes["pi"] / "settings.json").write_text('{"packages":[{"source":"npm:pi-async@0.5.4"}]}')
+    alias = tmp_path / "bus-alias"
+    bus = tmp_path / "bus"
+    bus.mkdir()
+    alias.symlink_to(bus, target_is_directory=True)
+    result = call(capsys, "--bus-dir", str(alias), "harness", "doctor", "pi")
+    assert not result["bus"]["physical"] and not result["bus"]["writable"]
+    extension = result["harnesses"][0]["asyncExtensions"][0]
+    assert extension["installed"] and extension["configured"] and extension["version"] == "0.5.4"
+
+
+@pytest.mark.parametrize("name", ["codex", "claude", "gemini", "pi", "dsh"])
+def test_setup_dry_run_apply_and_revert_exact_skill_set(homes, name, tmp_path, capsys, monkeypatch):
+    home = homes[name]
+    expected = {"agent-mailbox", "codex-provider-tasks" if name == "codex" else "codex-provider-external"}
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    preview = call(capsys, "harness", "setup", name)
+    assert preview["dryRun"] and not home.exists()
+    assert {Path(change["path"]).name for change in preview["changes"] if change["action"] == "link"} == expected
+    assert "requires --apply --yes" in call(capsys, "harness", "setup", name, "--apply", code=2)["error"]
+    assert not home.exists()
+    result = call(capsys, "harness", "setup", name, "--apply", "--yes")
+    assert result["applied"] and (Path(result["backup"]) / "manifest.json").is_file()
+    assert {entry.name for entry in (home / "skills").iterdir()} == expected
+    assert all((home / "skills" / skill / "SKILL.md").is_file() for skill in expected)
+    if name == "dsh":
+        patch = (home / dsh.PATCH_FILENAME).read_text()
+        assert "headlessStartup.additionalWritableRoots ?? []" in patch and "!!js" in patch
+        assert compose(patch).value
+        assert result["patchCommand"][3:5] == ["--patch", str(home / dsh.PATCH_FILENAME)]
+        assert call(capsys, "harness", "doctor", "dsh")["harnesses"][0]["maxConsecutiveWakes"]["status"] == "unlimited"
+    assert call(capsys, "harness", "setup", name, "--revert")["dryRun"]
+    assert set((home / "skills").iterdir())
+    restored = call(capsys, "harness", "setup", name, "--revert", "--apply", "--yes")
+    assert restored["restoreFrom"] == result["backup"] and not list((home / "skills").iterdir())
+    assert not (home / dsh.PATCH_FILENAME).exists()
+    # Dry-run and apply --home override the adapter home without altering it.
+    other = tmp_path / "custom"
+    assert call(capsys, "harness", "setup", name, "--home", str(other))["home"] == str(other)
+    assert not other.exists()
+
+
+def test_setup_detects_and_restores_old_codex_links(homes, capsys):
+    home = homes["codex"]
+    skills = home / "skills"
+    skills.mkdir(parents=True)
+    wrong = skills / "codex-provider-external"
+    legacy = "../tool-sources/codex-provider-runtime/skills/codex-provider-external"
+    wrong.symlink_to(legacy, target_is_directory=True)
+    row = call(capsys, "harness", "doctor", "codex")["harnesses"][0]
+    assert any(skill["status"] == "wrong-harness" for skill in row["skills"])
+    call(capsys, "harness", "setup", "codex", "--apply", "--yes")
+    assert not wrong.is_symlink()
+    call(capsys, "harness", "setup", "codex", "--revert", "--apply", "--yes")
+    assert os.readlink(wrong) == legacy
+
+
+def test_pi_async_install_runs_only_on_apply_and_restores_backup(homes, capsys, monkeypatch):
+    home = homes["pi"]
+    home.mkdir()
+    settings = home / "settings.json"
+    original = '{"packages":["npm:prior@1.0.0"],"theme":"editor"}\n'
+    settings.write_text(original)
+    calls = []
+
+    def fake_install(command, *, cwd, env, **_):
+        calls.append(command)
+        assert env["PI_CODING_AGENT_DIR"] == str(home)
+        assert env["npm_config_ignore_scripts"] == "true"
+        assert cwd.is_relative_to(home / BACKUP_DIR)
+        settings.write_text('{"packages":["npm:pi-async@0.5.4"]}')
+        (home / "npm").mkdir()
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_install)
+    preview = call(capsys, "harness", "setup", "pi", "--with-async-ext")
+    assert preview["command"]["argv"] == ["pi", "install", "npm:pi-async@0.5.4"]
+    assert not calls and not (home / BACKUP_DIR).exists()
+    call(capsys, "harness", "setup", "pi", "--apply", "--yes")
+    assert not calls
+    call(capsys, "harness", "setup", "pi", "--with-async-ext", "--apply", "--yes")
+    assert calls == [preview["command"]["argv"]]
+    assert settings.read_text() != original and (home / "npm").is_dir()
+    call(capsys, "harness", "setup", "pi", "--revert", "--apply", "--yes")
+    assert settings.read_text() == original and not (home / "npm").exists()
+    assert (home / "skills/agent-mailbox").is_dir()
+    call(capsys, "harness", "setup", "dsh", "--with-async-ext", code=2)
+
+
+def test_pi_failed_install_rolls_back_links_and_settings(homes, capsys, monkeypatch):
+    home = homes["pi"]
+    home.mkdir()
+    settings = home / "settings.json"
+    settings.write_text('{"preserve": true}')
+
+    def fake_install(command, **_):
+        settings.write_text('{"preserve": false}')
+        (home / "npm").mkdir()
+        return subprocess.CompletedProcess(command, 42)
+
+    monkeypatch.setattr(subprocess, "run", fake_install)
+    assert "exit 42" in call(capsys, "harness", "setup", "pi", "--apply", "--yes", "--with-async-ext", code=1)["error"]
+    assert not (home / "skills/agent-mailbox").exists() and not (home / "npm").exists()
+    assert json.loads(settings.read_text()) == {"preserve": True}

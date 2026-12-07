@@ -87,6 +87,7 @@ class NodeRegistry:
         state_dir: str | Path | None = None,
         bus_dir: str | Path | None = None,
         config_path: str | Path | None = None,
+        bus_only: bool = False,
     ) -> "NodeRegistry":
         resolved = resolve_state_dir(
             home=home,
@@ -94,6 +95,7 @@ class NodeRegistry:
             bus_dir=bus_dir,
             config_path=config_path,
             inspect_config=True,
+            bus_only=bus_only,
         )
         specs = {
             name: NodeSpec.from_dict(name, raw)

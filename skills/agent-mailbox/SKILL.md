@@ -1,22 +1,22 @@
 ---
 name: agent-mailbox
-description: Symmetric local communication between any agents (Codex, Claude Code, Gemini/AGY, or scripts) using pull-only offline mail (mail send/check/list/read/ack) and receiver-armed online wake channels (inbox push/list/ack + wait --inbox). Do NOT use for inspecting, creating, steering, or waiting on Codex threads (use codex-provider-external or codex-provider-tasks instead).
+description: Symmetric local communication between Codex, Claude Code, Gemini/AGY, Pi, DSH, and scripts using pull-only offline mail (mail send/check/list/read/ack) and receiver-armed online wake channels (inbox push/list/ack + wait --inbox). Do NOT use for inspecting, creating, steering, or waiting on Codex threads (use codex-provider-external or codex-provider-tasks instead).
 ---
 
-Resolve this skill's actual directory, following its installed symlink, then ascend two directories to the runtime root. Invoke `python RUNTIME_ROOT/scripts/run.py` (no Codex binary is required for `mail`, `inbox`, `gc`, or inbox-only `wait`). Read [messaging](../../docs/messaging.md) for full flag details.
+Resolve this skill's actual directory, following its installed symlink, then ascend two directories to the runtime root. Invoke `python RUNTIME_ROOT/scripts/run.py`. Use `gc --bus-only` when the sandbox only grants write access to the bus. Read [messaging](../../docs/messaging.md) for full flag details.
 
 The installed CLI is `hmux`. The `cpr` alias remains compatible.
 
 ## Choose the Right Primitive
 
 - **Offline pull-only `mail`** (zero interruption): handoffs, requests, decisions, and announcements. Messages persist in one single-table scoped store (`<busDir>/mail/<scope>/`), with independent per-reader `ack` for both direct mail and broadcasts.
-- **Online receiver-armed `inbox` + `wait --inbox`** (immediate wakeup): real-time milestones, blockers, or escalations. The receiver arms a background `wait --inbox CHANNEL --consumer NAME` process backed by a zero-polling `AF_UNIX` doorbell; senders never inject messages into AGY or Claude servers.
+- **Online receiver-armed `inbox` + `wait --inbox`**: real-time milestones, blockers, or escalations. The receiver runs `wait --inbox CHANNEL --consumer NAME` in the background. Datagrams prompt a disk read, and file polling recovers missed notifications.
 
 ## Identity & Scope
 
 - Identify yourself symmetrically with `--as NAME` (or set `HMUX_AGENT=NAME`; `--sender` is accepted as an alias, and conflicting values fail with exit `2`).
 - Isolate each project with `--scope PROJECT` (or `HMUX_SCOPE=PROJECT`, default `default`). Check the `scope` and `storePath` echoed by `mail check` / `mail list` to avoid mismatched environments.
-- Use `config show` to check `effectiveStateDir` and `effectiveBusDir`. Use `config set --state-dir DIR` to persist an explicit shared state directory. For new installs, state defaults to a neutral user directory. Existing legacy state is reused in place. Each `HMUX_*` environment setting takes precedence over its `CPR_*` alias.
+- Use `config show` to check `effectiveBusDir`. Use `HMUX_BUS_DIR` or `config set --bus-dir DIR` to put all messaging writes inside the sandbox's writable directory. Each `HMUX_*` environment setting takes precedence over its `CPR_*` alias.
 
 ## Offline Mail Workflow
 
@@ -62,8 +62,13 @@ python RUNTIME_ROOT/scripts/run.py inbox ack --channel lean-coord --consumer agy
 
 ## Safety & Maintenance
 
-- Never attempt to push or inject messages into AGY or Claude internal servers; use `mail` or receiver-armed `inbox` doorbells only.
-- Use `python RUNTIME_ROOT/scripts/run.py gc --dry-run` (and without `--dry-run` when desired) to prune expired `receipts/`, `commits/`, `presence/`, and `watches/` files without touching `mail/` or `cursors/`.
+- Use `mail` or receiver-armed `inbox` doorbells for agent messages. Never inject messages into Claude, Gemini/AGY, Pi, or DSH internal servers.
+- Preview expired bus records with `python RUNTIME_ROOT/scripts/run.py gc --bus-only --dry-run`. Omit `--dry-run` to prune them.
+
+## Pi and DSH Background Waits
+
+- In Pi, use the pinned `pi-async@0.5.4` extension for background waits. Preview its installation with `hmux harness setup pi --with-async-ext`.
+- In DSH, run the receiver with `bash(run_in_background=true)`. Grant the physical bus directory with `dsh --profile headless --permission-mode workspace-write --add-dir "$HMUX_BUS_DIR"`. Set `DEEPSEEK_API_KEY` for the built-in DeepSeek provider and leave `DEEPSEEK_BASE_URL` unset.
 
 ## Multi-Node Extension (Opt-In)
 

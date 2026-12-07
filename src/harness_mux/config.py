@@ -57,12 +57,15 @@ def default_config_path(explicit: str | Path | None = None) -> Path:
     return (_config_base() / "hmux" / "config.json").expanduser().resolve()
 
 
-def _default_state_dir(codex_home: Path) -> Path:
+def _default_state_dir(codex_home: Path, *, inspect_legacy: bool = True) -> Path:
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     else:
         base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "share"))
-    primary = (base / "harness-mux").expanduser().resolve()
+    primary_path = (base / "harness-mux").expanduser().absolute()
+    if not inspect_legacy:
+        return primary_path
+    primary = primary_path.resolve()
     legacy = codex_home / HOME_STATE_NAME
 
     def has_data(path: Path) -> bool:
@@ -90,6 +93,22 @@ def validate_state_dir(raw: str | Path, *, source_name: str = "--state-dir") -> 
     if resolved.exists() and not resolved.is_dir():
         raise ConfigUsageError(f"{source_name} exists and is not a directory: {resolved}")
     return resolved
+
+
+DOORBELL_MODES = ("auto", "dgram", "poll")
+
+
+def validate_doorbell_mode(mode: str) -> str:
+    if mode not in DOORBELL_MODES:
+        raise ConfigUsageError("doorbellMode must be auto, dgram, or poll")
+    return mode
+
+
+def socket_directory(raw: str | Path) -> Path:
+    if not str(raw).strip():
+        raise ConfigUsageError("socketDir must not be empty or whitespace")
+    # Keep the original path so the listener can reject symlinks.
+    return Path(str(raw).strip()).expanduser().absolute()
 
 
 def validate_identifier(raw: str, *, label: str, reserved: frozenset[str] = frozenset()) -> str:
@@ -239,10 +258,12 @@ def _load_config_file(path: Path, *, normalize_nodes: bool) -> tuple[dict, bool]
         raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
     if not isinstance(data, dict):
         raise ConfigError(f"Invalid Harness Mux config file {path}: expected a JSON object")
-    for dir_key in ("stateDir", "busDir"):
+    for dir_key in ("stateDir", "busDir", "socketDir"):
         if dir_key in data and data[dir_key] is not None:
             if not isinstance(data[dir_key], str) or not data[dir_key].strip():
                 raise ConfigError(f"Invalid Harness Mux config file {path}: {dir_key} must be a non-empty string")
+    if data.get("doorbellMode") is not None and data["doorbellMode"] not in DOORBELL_MODES:
+        raise ConfigError(f"Invalid Harness Mux config file {path}: doorbellMode must be auto, dgram, or poll")
     if "nodeId" in data and data["nodeId"] is not None:
         if not isinstance(data["nodeId"], str) or not data["nodeId"].strip():
             raise ConfigError(f"Invalid Harness Mux config file {path}: nodeId must be a non-empty string")
@@ -298,11 +319,13 @@ def save_config_fields(
     bus_dir: str | Path | None = None,
     bus: str | None = None,
     node_id: str | None = None,
+    socket_dir: str | Path | None = None,
+    doorbell_mode: str | None = None,
     config_path: str | Path | None = None,
 ) -> dict:
     """Atomically persist one or more top-level user config fields."""
-    if state_dir is None and bus_dir is None and bus is None and node_id is None:
-        raise ConfigUsageError("Specify at least one of --state-dir, --bus-dir, --bus, or --node-id")
+    if all(value is None for value in (state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode)):
+        raise ConfigUsageError("Specify at least one config field to set")
     with _edit_user_config(config_path) as (path, data):
         out: dict = {"configFile": str(path), "updated": True}
         if state_dir is not None:
@@ -321,6 +344,10 @@ def save_config_fields(
             cleaned_node = validate_node_id(node_id)
             data["nodeId"] = cleaned_node
             out["nodeId"] = cleaned_node
+        if socket_dir is not None:
+            out["socketDir"] = data["socketDir"] = str(socket_directory(socket_dir))
+        if doorbell_mode is not None:
+            out["doorbellMode"] = data["doorbellMode"] = validate_doorbell_mode(doorbell_mode)
     return out
 
 
@@ -330,11 +357,13 @@ def clear_config_fields(
     bus_dir: bool = False,
     bus: bool = False,
     node_id: bool = False,
+    socket_dir: bool = False,
+    doorbell_mode: bool = False,
     config_path: str | Path | None = None,
 ) -> dict:
     """Remove one or more top-level fields from user config."""
-    if not (state_dir or bus_dir or bus or node_id):
-        raise ConfigUsageError("Specify at least one of --state-dir, --bus-dir, --bus, or --node-id")
+    if not any((state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode)):
+        raise ConfigUsageError("Specify at least one config field to unset")
     with _edit_user_config(config_path) as (path, data):
         cleared_any = False
         out: dict = {"configFile": str(path)}
@@ -343,6 +372,8 @@ def clear_config_fields(
             (bus_dir, "busDir"),
             (bus, "bus"),
             (node_id, "nodeId"),
+            (socket_dir, "socketDir"),
+            (doorbell_mode, "doorbellMode"),
         ):
             if flag:
                 if key_name in data and data[key_name] is not None:
@@ -410,6 +441,7 @@ def resolve_state_dir(
     bus_dir: str | Path | None = None,
     config_path: str | Path | None = None,
     inspect_config: bool = False,
+    bus_only: bool = False,
 ) -> dict:
     """Resolve directories without writing, honoring CLI, environment, home and config."""
     codex_home = Path(home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
@@ -420,23 +452,35 @@ def resolve_state_dir(
     env_bus = env_get("HMUX_BUS_DIR")
     configured_state: str | None = None
     configured_bus_dir: str | None = None
+    configured_bus_path: Path | None = None
+    configured_socket_dir: Path | None = None
+    configured_doorbell_mode: str | None = None
     configured_bus: str | None = None
     configured_node_id: str | None = None
     configured_nodes: dict[str, dict] = {}
     cfg_loaded = False
 
     def _read_config_once() -> None:
-        nonlocal cfg_source, configured_state, configured_bus_dir, configured_bus, configured_node_id, configured_nodes, cfg_loaded
+        nonlocal cfg_source, configured_state, configured_bus_dir, configured_bus_path
+        nonlocal configured_socket_dir, configured_doorbell_mode, configured_bus, configured_node_id, configured_nodes, cfg_loaded
         if cfg_loaded:
             return
         cfg_loaded = True
         data, cfg_source = _read_user_config(cfg_path, allow_fallback=config_path is None, normalize_nodes=True)
         raw_cfg = data.get("stateDir")
         if raw_cfg is not None:
-            configured_state = str(validate_state_dir(raw_cfg, source_name=f"config stateDir ({cfg_source})"))
+            if bus_only and (bus_dir is not None or env_bus is not None or
+                             (home is None and state_dir is None and data.get("busDir"))):
+                configured_state = str(Path(raw_cfg.strip()).expanduser().absolute())
+            else:
+                configured_state = str(validate_state_dir(raw_cfg, source_name=f"config stateDir ({cfg_source})"))
         raw_bus_dir = data.get("busDir")
         if raw_bus_dir is not None:
+            configured_bus_path = Path(raw_bus_dir.strip()).expanduser().absolute()
             configured_bus_dir = str(validate_state_dir(raw_bus_dir, source_name=f"config busDir ({cfg_source})"))
+        if data.get("socketDir") is not None:
+            configured_socket_dir = socket_directory(data["socketDir"])
+        configured_doorbell_mode = data.get("doorbellMode")
         raw_bus = data.get("bus")
         if raw_bus is not None:
             configured_bus = validate_bus_name(raw_bus)
@@ -449,8 +493,25 @@ def resolve_state_dir(
     if inspect_config:
         _read_config_once()
 
+    if bus_only:
+        try:
+            _read_config_once()
+        except ConfigError:
+            if all(value is None for value in (bus_dir, env_bus, state_dir, env_state, home)):
+                raise
+    use_config_bus = home is None and state_dir is None
+    independent_bus = bus_dir is not None or env_bus is not None or (use_config_bus and configured_bus_dir is not None)
+
+    def state_path(raw, source_name):
+        if bus_only and independent_bus:
+            text = str(raw).strip()
+            if not text:
+                raise ConfigUsageError(f"{source_name} must not be empty or whitespace")
+            return Path(text).expanduser().absolute()
+        return validate_state_dir(raw, source_name=source_name)
+
     if state_dir is not None:
-        effective = validate_state_dir(state_dir, source_name="--state-dir")
+        effective = state_path(state_dir, "--state-dir")
         source = "cli"
         using_custom = True
         try:
@@ -458,7 +519,7 @@ def resolve_state_dir(
         except ConfigError:
             pass
     elif env_state is not None:
-        effective = validate_state_dir(env_state, source_name="HMUX_STATE_DIR")
+        effective = state_path(env_state, "HMUX_STATE_DIR")
         source = "env"
         using_custom = True
         try:
@@ -476,22 +537,26 @@ def resolve_state_dir(
             source = "config"
             using_custom = True
         else:
-            effective = _default_state_dir(codex_home)
+            effective = _default_state_dir(codex_home, inspect_legacy=not (bus_only and independent_bus))
             source = "default"
             using_custom = False
 
     # Resolve busDir (falls back cleanly to effective stateDir on single-machine).
     if bus_dir is not None:
         effective_bus = validate_state_dir(bus_dir, source_name="--bus-dir")
+        bus_path = Path(str(bus_dir).strip()).expanduser().absolute()
         bus_source = "cli"
     elif env_bus is not None:
         effective_bus = validate_state_dir(env_bus, source_name="HMUX_BUS_DIR")
+        bus_path = Path(env_bus.strip()).expanduser().absolute()
         bus_source = "env"
-    elif home is None and state_dir is None and configured_bus_dir is not None:
+    elif use_config_bus and configured_bus_dir is not None:
         effective_bus = Path(configured_bus_dir)
+        bus_path = configured_bus_path
         bus_source = "config"
     else:
         effective_bus = effective
+        bus_path = effective
         bus_source = "state"
 
     env_bus_name = env_get("HMUX_BUS")
@@ -503,6 +568,7 @@ def resolve_state_dir(
     # Explicit shared bus declaration implies hybrid wake + cross-host POSIX locking.
     shared_bus = bool(effective_bus_name and bus_source in {"cli", "env", "config"})
     effective_node_id = default_local_node_id(configured_node_id)
+    env_socket = env_get("HMUX_SOCKET_DIR")
 
     return {
         "codexHome": codex_home,
@@ -516,6 +582,7 @@ def resolve_state_dir(
         "usingCustomState": using_custom,
         "configuredBusDir": configured_bus_dir,
         "effectiveBusDir": effective_bus,
+        "busPath": bus_path,
         "busSource": bus_source,
         "configuredBus": configured_bus,
         "effectiveBus": effective_bus_name,
@@ -523,6 +590,9 @@ def resolve_state_dir(
         "configuredNodeId": configured_node_id,
         "effectiveNodeId": effective_node_id,
         "nodes": configured_nodes,
+        "configuredSocketDir": configured_socket_dir,
+        "effectiveSocketDir": socket_directory(env_socket) if env_socket is not None else configured_socket_dir,
+        "doorbellMode": configured_doorbell_mode or "auto",
     }
 
 
@@ -545,4 +615,6 @@ def format_config_text(result: dict) -> str:
         lines.append(f"nodeId: {result['configuredNodeId']}")
     if result.get("nodeCount"):
         lines.append(f"configuredNodes: {result['nodeCount']}")
+    lines.append(f"socketDir: {result.get('effectiveSocketDir') or '(auto)'}")
+    lines.append(f"doorbellMode: {result['doorbellMode']}")
     return "\n".join(lines)

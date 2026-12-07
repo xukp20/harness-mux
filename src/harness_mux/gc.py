@@ -22,8 +22,8 @@ def _safe_read_json(path: Path):
 
 
 @contextmanager
-def _cleanup_lock(path: Path, *, dry_run: bool):
-    lock = FileLock(path, timeout=0, create=not dry_run)
+def _cleanup_lock(path: Path, *, dry_run: bool, shared_fs: bool = False):
+    lock = FileLock(path, timeout=0, create=not dry_run, shared_fs=shared_fs)
     try:
         lock.acquire()
     except FileNotFoundError:
@@ -63,6 +63,7 @@ def run_gc(
     run_dir: Path,
     *,
     bus_dir: Path | None = None,
+    bus_only: bool = False,
     shared_fs: bool = False,
     node_id: str | None = None,
     max_age_days: float = 14.0,
@@ -92,24 +93,40 @@ def run_gc(
         bytes_freed += size
         return 1
 
-    for path in sorted((state_dir / "receipts").glob("*.json")):
-        if not _old_file(path, cutoff):
-            continue
-        with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
-            if not free:
-                skipped_active += 1
-                continue
+    effective_bus_dir = bus_dir or state_dir
+    roots = [effective_bus_dir]
+    if not bus_only and state_dir != effective_bus_dir:
+        roots.append(state_dir)
+    for root in roots:
+        for path in sorted((root / "receipts").glob("*.json")):
             if not _old_file(path, cutoff):
                 continue
             data, ok = _safe_read_json(path)
-            if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
+            if not ok:
                 skipped_active += 1
                 continue
-            receipts_removed += remove(path)
+            bus_record = root == effective_bus_dir and (
+                root != state_dir or (isinstance(data, dict) and data.get("storage") == "bus")
+            )
+            if bus_only and not bus_record:
+                continue
+            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run, shared_fs=bus_record and shared_fs) as free:
+                if not free:
+                    skipped_active += 1
+                    continue
+                if not _old_file(path, cutoff):
+                    continue
+                data, ok = _safe_read_json(path)
+                if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
+                    skipped_active += 1
+                    continue
+                receipts_removed += remove(path)
 
     watches_dir = state_dir / "watches"
-    watch_paths = set(watches_dir.glob("*.json"))
-    watch_paths.update(path.with_suffix(".json") for path in watches_dir.glob("*.log"))
+    watch_paths = set()
+    if not bus_only:
+        watch_paths.update(watches_dir.glob("*.json"))
+        watch_paths.update(path.with_suffix(".json") for path in watches_dir.glob("*.log"))
     for path in sorted(watch_paths):
         log = path.with_suffix(".log")
         candidate = path if path.exists() else log
@@ -139,21 +156,23 @@ def run_gc(
                 if remove(path):
                     watches_removed += 1 + remove(log)
 
-    effective_bus_dir = bus_dir or state_dir
-    for path in sorted((state_dir / "commits").glob("*.json")):
-        if not _old_file(path, cutoff):
-            continue
-        with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
-            if not free:
-                skipped_active += 1
+    for root in roots:
+        for path in sorted((root / "commits").glob("*.json")):
+            bus_token = path.name.startswith("cmt-bus-")
+            if (bus_only and root == state_dir and not bus_token) or not _old_file(path, cutoff):
                 continue
-            if not _old_file(path, cutoff):
-                continue
-            _, ok = _safe_read_json(path)
-            if ok:
-                commits_removed += remove(path)
-            else:
-                skipped_active += 1
+            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run,
+                               shared_fs=bus_token and shared_fs) as free:
+                if not free:
+                    skipped_active += 1
+                    continue
+                if not _old_file(path, cutoff):
+                    continue
+                _, ok = _safe_read_json(path)
+                if ok:
+                    commits_removed += remove(path)
+                else:
+                    skipped_active += 1
 
     presence_removed, presence_bytes = PresenceStore(effective_bus_dir, node_id or default_local_node_id(), shared_fs=shared_fs).prune_stale(
         max_age_seconds=max_age_days * 86400.0,
@@ -176,6 +195,7 @@ def run_gc(
     return {
         "stateDir": str(state_dir),
         "busDir": str(effective_bus_dir),
+        "busOnly": bus_only,
         "dryRun": dry_run,
         "maxAgeDays": max_age_days,
         "trimInboxDays": trim_inbox_days,
@@ -195,9 +215,10 @@ def format_gc_text(data: dict) -> str:
     mode = "DRY RUN" if data["dryRun"] else "APPLIED"
     kb = data["bytesFreed"] / 1024.0
     lines = [
-        f"GC [{mode}] | state={data['stateDir']} | maxAgeDays={data['maxAgeDays']}",
+        f"GC [{mode}] | bus={data['busDir']} | maxAgeDays={data['maxAgeDays']}",
         f"- Receipts files removed: {data['receiptsFilesRemoved']}",
         f"- Watches files removed: {data['watchesFilesRemoved']}",
+        f"- Commit tokens removed: {data['commitsFilesRemoved']}",
         f"- Inbox events trimmed: {data['inboxEventsTrimmed']} (across {data['inboxChannelsTrimmed']} channels)",
         f"- Space freed: {kb:.1f} KiB ({data['bytesFreed']} bytes) | skippedActive={data['skippedActive']}",
         f"- Preserved untouched: {', '.join(data['preserved'])}",

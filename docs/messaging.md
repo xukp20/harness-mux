@@ -1,31 +1,31 @@
 # Local Multi-Agent Messaging (`mail`, `inbox`, `wait`, `gc`)
 
-Layer 2 of `harness-mux` is a symmetric, file-backed collaboration bus that requires **no Codex binary** and works identically for Codex, Claude Code, Gemini/AGY, or plain shell scripts. `cpr` remains a compatible command alias.
+Layer 2 of `harness-mux` is a symmetric, file-backed collaboration bus for Codex, Claude Code, Gemini/AGY, Pi, DSH, and shell scripts. It requires no Codex binary or App server. `cpr` remains a compatible command alias.
 
 It provides two orthogonal primitives:
 
 | Primitive | Delivery Model | Interrupts Receiver? | Best For |
 | --- | --- | --- | --- |
 | **`hmux mail`** | Pull-only persistent scoped mailbox | Never (0 interruption) | Handoffs, requests, decisions, broadcast announcements, per-reader ack receipts |
-| **`hmux inbox` + `wait --inbox`** | Receiver-armed `AF_UNIX` doorbell stream | Only when receiver arms `wait` | Real-time blockers, escalations, milestones, urgent pointers to mail |
+| **`hmux inbox` + `wait --inbox`** | Receiver-armed wakeup from durable inbox files | Only when receiver arms `wait` | Real-time blockers, escalations, milestones, urgent pointers to mail |
 
-> **Safety boundary**: Neither primitive ever pushes or injects messages into AGY/Gemini or Claude internal servers. Online wakeups occur solely when the receiver itself runs a background `wait --inbox` process.
+> Online wakeups come from the receiver's own background `wait --inbox` process. Harness Mux does not inject messages into Claude, Gemini/AGY, Pi, or DSH servers.
 
 ## Symmetric Identity & Scope
 
 - **Identity**: pass `--as NAME` (globally or after `mail`/`inbox push`), or set `HMUX_AGENT=NAME`. `--sender NAME` remains a backward-compatible alias. Precedence is `--as` > `--sender` > `HMUX_AGENT` > `CPR_AGENT`; conflicting explicit flags exit `2`.
 - **Scope**: isolate each project's mailbox with `--scope PROJECT` (or `HMUX_SCOPE=PROJECT`, default `default`).
-- **State directory**: use `--state-dir`, `HMUX_STATE_DIR`, or user config to share a directory across local agents. The effective bus directory is where mail, inboxes, and presence are stored. See [config discovery and default paths](usage.md#persistent-configuration).
+- **Bus directory**: set `HMUX_BUS_DIR`, pass the global `--bus-dir` flag, or persist the path with `hmux config set --bus-dir DIR`. With a separate bus, sandboxed agents need write access only to that directory for messaging. The bus defaults to the effective state directory. See [config discovery and default paths](usage.md#persistent-configuration).
 
   ```bash
   hmux config show --format text
-  hmux config set --state-dir ~/.local/share/agent-bus
-  hmux config unset --state-dir
+  hmux config set --bus-dir ~/.local/share/agent-bus
+  hmux config unset --bus-dir
   ```
 
 ## Offline Pull-Only Mail (`hmux mail`)
 
-Every scope uses a **single-table** directory (`<state_dir>/mail/<scope>/`) containing at most **4 fixed files** regardless of message count or participant count:
+Every scope uses a **single-table** directory (`<busDir>/mail/<scope>/`) containing at most **4 fixed files** regardless of message count or participant count:
 
 - `messages.jsonl`: append-only canonical letters (`id: "m-<seq>"`, global monotonic `seq`, `to: [...]` or `["*"]` for broadcast)
 - `acks.jsonl`: append-only per-reader acknowledgements (`id`, `seq`, `reader`, `ts`, optional `note`)
@@ -96,10 +96,14 @@ hmux mail ack --as perf-data --scope lean --through 14 --broadcast-only
 
 ## Online Wake Channels (`hmux inbox` + `wait --inbox`)
 
-Each channel is stored under `<bus_dir>/inboxes/` as 3 fixed files (`.jsonl`, `.meta.json`, `.lock`), paired with transient `AF_UNIX` `SOCK_DGRAM` doorbells in `/tmp/cpr-b<hash>/` (with automatic stat-polling fallback on Windows).
+Each channel is stored under `<busDir>/inboxes/` as three files (`.jsonl`, `.meta.json`, `.lock`). The receiver declares its wakeup mode in `<busDir>/presence/`. Datagrams signal that the inbox may have changed. The waiter reads the on-disk event and polls the files to recover missed notifications.
+
+- `--doorbell auto` prefers local Unix sockets in `<busDir>/.sock/` when the encoded path fits. It polls on Windows, on network buses, or when the sandbox denies a socket bind.
+- Use `--doorbell poll` to run entirely on file updates. Use `--doorbell dgram` to require a working socket on POSIX and get a diagnostic on failure.
+- Set `HMUX_SOCKET_DIR` or `hmux config set --socket-dir DIR` to choose a private physical socket directory. `hmux config set --doorbell-mode poll` sets the default for future waits. The CLI flag takes precedence over the configured mode.
 
 ```bash
-# Arm a zero-polling background listener (single-owner consumer lease; duplicate waiter exits 2)
+# Arm a background listener with a single-owner consumer lease
 hmux wait --inbox lean-coord --inbox-kind milestone --inbox-kind blocked --inbox-kind mail \
   --consumer agy-main --timeout 3600
 
@@ -117,13 +121,24 @@ hmux inbox ack --channel lean-coord --consumer agy-main --latest
 - Creating a new channel whose name closely resembles an existing channel emits a non-fatal `warning` naming the similar channel(s) without blocking cold start.
 - Bridged blocking mail (`kind="mail"`, `priority="blocking"`) surfaces with `severity: "warning"` in `wait`.
 
+## Pi and DSH
+
+- **Pi 1.8.0** can use the pinned `pi-async@0.5.4` extension to run `hmux wait --inbox` in the background and wake an idle session. Preview the skill and extension changes with `hmux harness setup pi --with-async-ext --format text`. Add `--apply` to confirm interactively or `--apply --yes` in scripts. Setup honors `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Background Pi children without `PI_SESSION_ID` use a process-scoped presence ID.
+- **DSH 0.2.2-rc.5** supports background `bash(run_in_background=true)`. Create the bus as a physical directory and launch headless DSH with `dsh --profile headless --permission-mode workspace-write --add-dir "$HMUX_BUS_DIR"`. DSH supplies its own endpoint for the DeepSeek provider. Set `DEEPSEEK_API_KEY` and leave `DEEPSEEK_BASE_URL` unset for that provider. A session with the default unlimited wake budget can continue waking while background completions arrive. Use `hmux harness doctor dsh` to inspect profile limits and any quiet delivery setting.
+- `hmux harness list` reports the five integrations. `hmux harness doctor [NAME]` reads host metadata and reports bus access and skill link status. `hmux harness setup dsh` previews skill links and an optional standalone overlay for the stock headless profile. It skips the overlay when an existing home or headless patch defines its own sandbox policy. After setup, preview a restore with `hmux harness setup NAME --revert` and confirm with `--apply`.
+
 ## State Hygiene (`hmux gc`)
 
-Long-running usage accumulates completed Layer 1 mutation receipts (`receipts/`) and finished `--reply-to` watcher logs (`watches/`). `hmux gc` prunes expired files safely without touching `mail/`, `cursors/`, `initial/`, `contexts/`, pending receipts, held locks, or live watcher PIDs:
+Inbox push receipts and inbox-only `wait --peek` tokens live under `<busDir>/receipts/` and `<busDir>/commits/`. Commit a peeked cursor with `hmux commit --token TOKEN`. Task receipts, task wait tokens and watcher logs use the node-local state directory. Full GC prunes expired files across both directories and preserves mail, cursors, pending receipts, active locks, and live watches.
+
+After upgrading a split bus from 0.5, an explicit inbox retry can recover a matching retained event on its original channel. Check the old node-local receipt before retrying a request with no matching event on disk.
 
 ```bash
 # Preview reclaimable files and bytes
 hmux gc --dry-run --format text
+
+# Prune expired bus records from a messaging sandbox
+hmux gc --bus-only
 
 # Remove completed receipts & finished watches older than 14 days
 hmux gc --max-age-days 14 --format text

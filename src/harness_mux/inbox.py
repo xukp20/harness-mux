@@ -1,4 +1,4 @@
-"""Append-only file-backed inboxes, zero-polling AF_UNIX doorbells, and consumer cursors."""
+"""Append-only file-backed inboxes, best-effort AF_UNIX doorbells, and consumer cursors."""
 from __future__ import annotations
 
 import asyncio
@@ -9,15 +9,19 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
+import sys
 import tempfile
 import time
 import uuid
 
+from .config import default_local_node_id, validate_doorbell_mode
 from .mail import closest_matches
-from .state import FileLock, append_jsonl, atomic_json, decode_jsonl, key, locked, private_dir, read_json
+from .presence import PresenceStore, pid_namespace
+from .state import FileLock, append_jsonl, atomic_json, decode_jsonl, detect_network_fs, key, locked, private_dir, read_json
 
 
-UNIX_DGRAM_SUPPORTED = os.name != "nt" and hasattr(socket, "AF_UNIX")
+UNIX_DGRAM_SUPPORTED = os.name == "posix" and hasattr(socket, "AF_UNIX")
 _MARKER_BOUNDARY_CHARS = frozenset(" \t:|]-),.;!?")
 MAX_INBOX_EVENT_BYTES = 16 * 1024
 
@@ -87,32 +91,65 @@ def doorbell_prefix(channel: str) -> str:
     return f"ibx-{key(channel)[:8]}-"
 
 
-def poke_doorbells(run_dir: Path, channel: str) -> int:
-    """Best-effort wake all active AF_UNIX DGRAM doorbells for ``channel``."""
-    if not UNIX_DGRAM_SUPPORTED or not run_dir.is_dir():
+def poke_doorbells(run_dir: Path, channel: str, *, bus_dir: Path | None = None, node_id: str | None = None) -> int:
+    """Ring receiver declarations first, then scan the legacy local directory."""
+    if not UNIX_DGRAM_SUPPORTED:
         return 0
-    prefix = doorbell_prefix(channel)
+    node_id = node_id or default_local_node_id()
+    paths = []
+    if bus_dir is not None:
+        with suppress(OSError):
+            paths.extend(PresenceStore(bus_dir, node_id).doorbell_paths(channel))
+    with suppress(OSError):
+        paths.extend(run_dir.glob(f"{doorbell_prefix(channel)}*.sock"))
     notified = 0
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    sock.setblocking(False)
+    seen = set()
     try:
-        for path in run_dir.glob(f"{prefix}*.sock"):
-            try:
-                sock.sendto(b"1", str(path))
-                notified += 1
-            except ConnectionRefusedError:
-                # Only remove provably dead listener sockets.
-                with suppress(OSError):
-                    path.unlink(missing_ok=True)
-            except (FileNotFoundError, BlockingIOError, OSError):
-                continue
-    finally:
-        sock.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            for path in paths:
+                try:
+                    target = path.resolve(strict=True)
+                    if target in seen or not target.is_socket():
+                        continue
+                    seen.add(target)
+                    identity = path.lstat()
+                    try:
+                        sock.sendto(b"1", str(path))
+                    except ConnectionRefusedError:
+                        # Never infer liveness from a PID in another namespace.
+                        if path.name.startswith("ibx-"):
+                            current = path.lstat()
+                            if (current.st_dev, current.st_ino, current.st_uid) == (
+                                identity.st_dev, identity.st_ino, os.getuid()
+                            ):
+                                path.unlink()
+                    else:
+                        notified += 1
+                except (OSError, ValueError, RuntimeError):
+                    continue
+    except OSError:
+        pass  # The event is already durable.
     return notified
 
 
+def _socket_path_fits(path: Path) -> bool:
+    limit = 103 if sys.platform == "darwin" else 107
+    return len(os.fsencode(path)) <= limit
+
+
+def _private_bell_directory(path: Path) -> None:
+    if path.resolve() != path.absolute():
+        raise OSError(f"Doorbell directory must be a physical path without symlinks: {path}")
+    private_dir(path)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or not os.access(path, os.W_OK | os.X_OK)):
+        raise OSError(f"Doorbell directory must be writable and private to the current user: {path}")
+
+
 class InboxDoorbell:
-    """Zero-polling AF_UNIX DGRAM listener on POSIX; hybrid stat-wake for shared bus; stat-polling fallback on Windows."""
+    """File polling guarantees delivery across filesystems and sandbox namespaces."""
 
     def __init__(
         self,
@@ -122,133 +159,147 @@ class InboxDoorbell:
         *,
         poll_interval: float = 0.25,
         hybrid_poll: bool = False,
+        mode: str = "auto",
+        socket_dir: Path | None = None,
     ):
         self.run_dir = run_dir
         self.state_dir = state_dir
         self.channels = list(dict.fromkeys(validate_name(ch, "channel") for ch in channels))
         self.poll_interval = poll_interval
-        self.hybrid_poll = bool(hybrid_poll)
+        self.shared_bus = hybrid_poll
+        self.mode = validate_doorbell_mode(mode)
+        self.socket_dir = socket_dir
         self.event = asyncio.Event()
-        self._sockets: list[tuple[socket.socket, Path]] = []
+        self._socket: socket.socket | None = None
+        self._socket_path: Path | None = None
+        self._aliases: list[Path] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._snapshots: dict[str, tuple[int, int, int, int]] = {}
 
     @property
     def socket_paths(self) -> list[str]:
-        return [str(p) for _, p in self._sockets]
+        return [str(self._socket_path)] if self._socket_path is not None else []
 
-    def _jsonl_path(self, channel: str) -> Path:
-        return self.state_dir / "inboxes" / f"{key(channel)}.jsonl"
-
-    def _meta_path(self, channel: str) -> Path:
-        return self.state_dir / "inboxes" / f"{key(channel)}.meta.json"
+    def declaration(self, node_id: str) -> dict:
+        if self._socket_path is not None:
+            return {"kind": "unix", "host": node_id, "path": str(self._socket_path)}
+        return {"kind": "poll", "host": node_id}
 
     def _stat_snapshot(self, channel: str) -> tuple[int, int, int, int]:
-        try:
-            st1 = self._jsonl_path(channel).stat()
-            s1, m1 = st1.st_size, st1.st_mtime_ns
-        except FileNotFoundError:
-            s1, m1 = 0, 0
-        try:
-            st2 = self._meta_path(channel).stat()
-            s2, m2 = st2.st_size, st2.st_mtime_ns
-        except FileNotFoundError:
-            s2, m2 = 0, 0
-        return (s1, m1, s2, m2)
+        root = self.state_dir / "inboxes"
+        stem = key(channel)
+        stamps = []
+        for name in (f"{stem}.jsonl", f"{stem}.meta.json"):
+            try:
+                info = (root / name).stat()
+                stamps.extend((info.st_size, info.st_mtime_ns))
+            except FileNotFoundError:
+                stamps.extend((0, 0))
+        return tuple(stamps)
+
+    def _choose_directory(self, name: str) -> Path:
+        network = detect_network_fs(self.state_dir, distinguish_local=True)
+        if self.mode == "auto" and (network or (network is None and self.shared_bus)):
+            raise OSError(f"Automatic datagram doorbells require a local bus: {self.state_dir}")
+        if self.socket_dir is not None:
+            return self.socket_dir
+        in_bus = self.state_dir / ".sock"
+        if not network and _socket_path_fits(in_bus / name):
+            return in_bus
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg:
+            return Path(xdg).expanduser().absolute() / "hmux" / key(str(self.state_dir))[:12]
+        return self.run_dir.absolute()
+
+    def _bind(self) -> None:
+        suffix = f"{os.getpid()}-{uuid.uuid4().hex[:6]}.sock"
+        name = doorbell_prefix(self.channels[0]) + suffix
+        directory = self._choose_directory(name)
+        path = directory / name
+        if not _socket_path_fits(path):
+            raise OSError(f"Doorbell socket path is too long: {path}")
+        if detect_network_fs(directory, distinguish_local=True):
+            raise OSError(f"Doorbell socket directory is on a network filesystem: {directory}")
+        _private_bell_directory(directory)
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._socket.setblocking(False)
+        self._socket.bind(str(path))
+        self._socket_path = path
+        os.chmod(path, 0o600)
+        self._loop.add_reader(self._socket.fileno(), self._on_readable, self._socket)
+
+        # Old senders scan for a per-channel socket in their local runtime dir.
+        # A symlink rings the same listener without creating duplicate readers.
+        legacy_dir = self.run_dir.absolute()
+        for channel in self.channels:
+            alias = legacy_dir / (doorbell_prefix(channel) + suffix)
+            if alias != path and _socket_path_fits(alias):
+                with suppress(OSError):
+                    _private_bell_directory(legacy_dir)
+                    alias.symlink_to(path)
+                    self._aliases.append(alias)
 
     async def __aenter__(self):
         self._loop = asyncio.get_running_loop()
-        if UNIX_DGRAM_SUPPORTED:
-            private_dir(self.run_dir)
-            for channel in self.channels:
-                sock_path = self.run_dir / f"{doorbell_prefix(channel)}{os.getpid()}-{uuid.uuid4().hex[:6]}.sock"
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-                sock.setblocking(False)
-                try:
-                    sock.bind(str(sock_path))
-                    os.chmod(sock_path, 0o600)
-                except BaseException:
-                    sock.close()
-                    with suppress(OSError):
-                        sock_path.unlink(missing_ok=True)
-                    raise
-                self._sockets.append((sock, sock_path))
-                self._loop.add_reader(sock.fileno(), self._on_readable, sock)
-        if not UNIX_DGRAM_SUPPORTED or self.hybrid_poll:
-            for channel in self.channels:
-                self._snapshots[channel] = self._stat_snapshot(channel)
+        self._snapshots = {channel: self._stat_snapshot(channel) for channel in self.channels}
+        if UNIX_DGRAM_SUPPORTED and self.mode != "poll" and self.channels:
+            try:
+                self._bind()
+            except (OSError, ValueError, RuntimeError) as error:
+                await self.__aexit__()
+                if self.mode == "dgram":
+                    raise OSError(f"Cannot arm datagram doorbell: {error}") from error
         return self
 
     def _on_readable(self, sock: socket.socket):
         while True:
             try:
                 sock.recv(1024)
-            except (BlockingIOError, InterruptedError):
-                break
             except OSError:
                 break
         self.event.set()
 
     def _check_stat_changes(self) -> bool:
-        changed = False
-        for channel in self.channels:
-            current = self._stat_snapshot(channel)
-            if current != self._snapshots.get(channel):
-                self._snapshots[channel] = current
-                changed = True
+        snapshots = {channel: self._stat_snapshot(channel) for channel in self.channels}
+        changed = snapshots != self._snapshots
+        self._snapshots = snapshots
         return changed
 
     async def wait(self, timeout: float | None = None) -> bool:
-        if UNIX_DGRAM_SUPPORTED and not self.hybrid_poll:
-            try:
-                if timeout is None:
-                    await self.event.wait()
-                else:
-                    await asyncio.wait_for(self.event.wait(), timeout)
-                self.event.clear()
-                return True
-            except asyncio.TimeoutError:
-                return False
-
         deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
             if self._check_stat_changes() or self.event.is_set():
                 self.event.clear()
                 return True
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                sleep_for = min(self.poll_interval, remaining)
+            remaining = deadline - time.monotonic() if deadline is not None else self.poll_interval
+            if remaining <= 0:
+                return False
+            step = min(self.poll_interval, remaining)
+            if self._socket is None:
+                await asyncio.sleep(step)
             else:
-                sleep_for = self.poll_interval
-            if UNIX_DGRAM_SUPPORTED:
-                try:
-                    await asyncio.wait_for(self.event.wait(), sleep_for)
-                    self.event.clear()
-                    return True
-                except asyncio.TimeoutError:
-                    continue
-            else:
-                await asyncio.sleep(sleep_for)
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.event.wait(), step)
 
     async def __aexit__(self, *_):
-        for sock, sock_path in self._sockets:
-            if self._loop is not None:
-                with suppress(Exception):
-                    self._loop.remove_reader(sock.fileno())
+        if self._socket is not None:
+            with suppress(Exception):
+                self._loop.remove_reader(self._socket.fileno())
+            self._socket.close()
+            self._socket = None
+        for path in self._aliases + ([self._socket_path] if self._socket_path is not None else []):
             with suppress(OSError):
-                sock.close()
-            with suppress(OSError):
-                sock_path.unlink(missing_ok=True)
-        self._sockets.clear()
+                path.unlink(missing_ok=True)
+        self._aliases.clear()
+        self._socket_path = None
 
 
 class InboxStore:
     """Append-only JSONL inbox channels with monotonic high-watermark sequence numbers."""
 
-    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False):
+    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False, node_id: str | None = None):
         self.state_dir = state_dir
+        self.node_id = node_id
         self.run_dir = run_dir
         self.shared_fs = bool(shared_fs)
         self.root = state_dir / "inboxes"
@@ -327,6 +378,7 @@ class InboxStore:
         details_path: str | None = None,
         payload=None,
         request_id: str | None = None,
+        recover_legacy_request: bool = False,
     ) -> dict:
         channel = validate_name(channel, "channel")
         kind = validate_name(kind, "kind")
@@ -366,6 +418,17 @@ class InboxStore:
                 record["payload"] = payload
             if request_id is not None:
                 record["requestId"] = request_id
+                if recover_legacy_request:
+                    # With separate roots, pre-0.6 receipts are outside the bus.
+                    # A retained event can establish a successful retry on this channel.
+                    event_fields = record.keys() - {"id", "seq", "ts"}
+                    for previous in self._read_lines(channel):
+                        if previous.get("requestId") != request_id:
+                            continue
+                        payload_fields = event_fields | (previous.keys() - {"id", "seq", "ts"})
+                        if any(previous.get(field) != record.get(field) for field in payload_fields):
+                            raise InboxUsageError("Request ID already belongs to a different inbox event")
+                        return {**previous, "notifiedListeners": 0, "reusedReceipt": True}
             serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
             if len(serialized.encode("utf-8")) > MAX_INBOX_EVENT_BYTES:
                 raise InboxUsageError(
@@ -373,7 +436,7 @@ class InboxStore:
                 )
             append_jsonl(self.events_path(channel), [serialized])
             atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": seq, "updatedAt": now})
-        notified = poke_doorbells(self.run_dir, channel)
+        notified = poke_doorbells(self.run_dir, channel, bus_dir=self.state_dir, node_id=self.node_id)
         result = {**record, "notifiedListeners": notified}
         if new_channel_warning is not None:
             result["warning"] = new_channel_warning
@@ -575,9 +638,11 @@ class CursorStore:
 
     def stage_commit(
         self, local_state_dir: Path, consumer: str, lease_id: str, baseline: dict, working_cursor: dict,
+        *, bus_only: bool = False,
     ) -> str:
         """Stage cursor changes and their baselines for a two-phase wait commit."""
-        token = f"cmt-{uuid.uuid4().hex}"
+        prefix = "cmt-bus-" if bus_only else "cmt-"
+        token = prefix + uuid.uuid4().hex
         commit_path = local_state_dir / "commits" / f"{token}.json"
         changes = self._changes(baseline, working_cursor)
         with FileLock(self.lock_path(consumer), shared_fs=self.shared_fs):
@@ -598,7 +663,8 @@ class CursorStore:
         if not cleaned or not cleaned.startswith("cmt-") or any(ch in cleaned for ch in "/\\.."):
             raise InboxUsageError("Invalid commit token")
         commit_path = local_state_dir / "commits" / f"{cleaned}.json"
-        async with locked(commit_path.with_suffix(".lock"), timeout=30):
+        async with locked(commit_path.with_suffix(".lock"), timeout=30,
+                          shared_fs=self.shared_fs and cleaned.startswith("cmt-bus-")):
             record = read_json(commit_path)
             if not isinstance(record, dict) or not record.get("consumer"):
                 raise InboxUsageError(f"Unknown or expired commit token: {cleaned}")
@@ -647,6 +713,7 @@ class CursorStore:
         lease_id = uuid.uuid4().hex
         now = time.time()
         my_epoch = int(epoch) if epoch is not None else int(now * 1000)
+        namespace = pid_namespace()
         try:
             my_boot = float(psutil.boot_time())
         except Exception:
@@ -662,7 +729,8 @@ class CursorStore:
                 ex_updated = float(existing.get("updatedAt") or 0.0)
                 same_node = ex_node == self.node_id
                 alive = True
-                if same_node:
+                same_namespace = namespace and existing.get("pidNamespace") == namespace
+                if same_node and (same_namespace or sys.platform != "linux"):
                     same_boot = my_boot == 0.0 or ex_boot == 0.0 or abs(my_boot - ex_boot) < 5.0
                     alive = same_boot and isinstance(ex_pid, int) and ex_pid > 0 and psutil.pid_exists(ex_pid)
                 else:
@@ -683,6 +751,7 @@ class CursorStore:
                 "node": self.node_id,
                 "pid": os.getpid(),
                 "bootTime": my_boot,
+                "pidNamespace": namespace,
                 "updatedAt": now,
                 "active": True,
             })

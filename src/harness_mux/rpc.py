@@ -427,6 +427,8 @@ async def dispatch_rpc_request(
         state_dir=args.get("stateDir"),
         bus_dir=args.get("busDir"),
         require_binary=needs_binary,
+        bus_only=not needs_binary and (op.startswith(("inbox.", "mail.")) or op in {"wait", "commit", "bus.probe"}),
+        resolve_legacy_state=op == "commit" and not str(args.get("token") or "").strip().startswith("cmt-bus-"),
     )
     tasks = Tasks(runtime)
 
@@ -612,7 +614,7 @@ async def dispatch_rpc_request(
 
     if op == "commit":
         token = str(args.get("token") or "")
-        return await tasks.cursors.apply_commit(runtime.state, token)
+        return await tasks.commit_wait(token)
 
     if op == "wait":
         thread_ids = list(args.get("thread") or [])
@@ -639,6 +641,7 @@ async def dispatch_rpc_request(
             idle_timeout=float(args.get("idleTimeout", 0)),
             commit_callbacks=commit_callbacks,
             delivery_checks=delivery_checks,
+            doorbell_mode=args.get("doorbell"),
         )
         res["node"] = runtime.node_id
         return res
@@ -671,7 +674,9 @@ async def dispatch_rpc_request(
                 details_path=args.get("detailsPath"),
                 payload=args.get("payload"),
                 request_id=request_id,
+                recover_legacy_request=bool(envelope.get("requestId")) and runtime.bus_dir != runtime.state,
             ),
+            bus_only=True,
         )
         res["node"] = runtime.node_id
         return res
@@ -848,6 +853,7 @@ async def wait_across_nodes(
     peek: bool = False,
     provider: str | None = None,
     delivery_checks: list | None = None,
+    doorbell_mode: str | None = None,
 ) -> dict[str, Any]:
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
@@ -875,6 +881,7 @@ async def wait_across_nodes(
             idle_timeout=idle_timeout,
             commit_callbacks=local_commits,
             delivery_checks=local_checks,
+            doorbell_mode=doorbell_mode,
         )
         return registry.local_node_id, res, local_commits, local_checks
 
@@ -895,6 +902,7 @@ async def wait_across_nodes(
                 "leaseEpoch": lease_epoch if remote_consumer else None,
                 "timeout": timeout,
                 "idleTimeout": idle_timeout,
+                **({"doorbell": doorbell_mode} if doorbell_mode is not None else {}),
             },
             sender=qualified_sender,
             origin_node=registry.local_node_id,

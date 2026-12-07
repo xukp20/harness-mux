@@ -89,7 +89,7 @@ def append_jsonl(path: Path, lines) -> None:
         os.fsync(stream.fileno())
 
 
-def detect_network_fs(path: Path) -> str | None:
+def detect_network_fs(path: Path, *, distinguish_local: bool = False) -> str | bool | None:
     """Best-effort diagnostic check for network filesystems on Linux (/proc/mounts).
 
     Used strictly for doctor diagnostics and guardrails — never to silently switch
@@ -124,6 +124,8 @@ def detect_network_fs(path: Path) -> str | None:
                 best_fstype = fstype
     if best_fstype in _NETWORK_FS_TYPES:
         return best_fstype
+    if distinguish_local and best_fstype is not None:
+        return False
     return None
 
 

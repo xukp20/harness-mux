@@ -236,6 +236,32 @@ class InstallTests(unittest.TestCase):
         meta = json.loads((dest / 'BUILD_META.json').read_text(encoding='utf-8'))
         self.assertIn('version', meta) and self.assertIn('installedAtUtc', meta)
 
+    def test_pi_and_dsh_targets_have_self_contained_relative_skill_links(self):
+        for kind in ('pi', 'dsh'):
+            with self.subTest(target=kind):
+                home = self.root / kind
+                command = [sys.executable, str(ROOT / 'scripts/install.py'), '--source', str(self.source),
+                           '--target', kind, f'--{kind}-home', str(home), '--skip-deps']
+                result = subprocess.run(command, capture_output=True, text=True, check=True)
+                row, = json.loads(result.stdout)['installed']
+                self.assertEqual(row['target'], kind)
+                self.assertEqual(Path(row['path']), self.destination(home))
+                for skill in installer.EXTERNAL_SKILLS:
+                    link = home / 'skills' / skill
+                    self.assertEqual(link.resolve(), self.destination(home) / 'skills' / skill)
+                    if link.is_symlink():
+                        self.assertFalse(Path(os.readlink(link)).is_absolute())
+                self.assertFalse((home / 'skills/codex-provider-tasks').exists())
+                self.assertFalse((home / 'settings.json').exists())
+                self.assertFalse((home / 'cordis.patch.yml').exists())
+
+    def test_all_targets_include_the_five_harnesses(self):
+        gemini = self.root / 'gemini'
+        with patch.dict(os.environ, {'GEMINI_CONFIG_DIR': str(gemini)}):
+            result = self.install(target='all', pi_home=self.root / 'pi', dsh_home=self.root / 'dsh')
+        self.assertEqual({row['target'] for row in result['installed']}, {'codex', 'claude', 'gemini', 'pi', 'dsh'})
+        self.assertTrue((gemini / 'skills/codex-provider-external/SKILL.md').is_file())
+
     def test_dependency_command_vendors_and_redacts_pip_failure(self):
         stage = self.root / 'stage'
         stage.mkdir()

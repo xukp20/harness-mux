@@ -14,6 +14,7 @@ from .compat import REMOTE_COMMAND_FLAGS, env_get, external_message, main_cpr_co
 from .config import (
     ConfigError,
     ConfigUsageError,
+    DOORBELL_MODES,
     clear_config_fields,
     clear_state_dir,
     format_config_text,
@@ -24,6 +25,7 @@ from .config import (
     save_state_dir,
 )
 from .gc import format_gc_text, run_gc, validate_gc_days
+from .harnesses import commands as harness_commands
 from .inbox import ConsumerBusyError, InboxUsageError, format_inbox_list_text
 from .mail import (
     DEFAULT_SCOPE,
@@ -43,7 +45,7 @@ from .rpc import (
     wait_across_nodes,
 )
 from .runtime import Runtime, RuntimeFailure
-from .state import detect_network_fs
+from .state import detect_network_fs, private_dir
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
 
@@ -140,6 +142,7 @@ def parser():
     q.add_argument("--provider")
     q.add_argument("--turn")
     q.add_argument("--inbox", action="append", default=[])
+    q.add_argument("--doorbell", choices=DOORBELL_MODES, help="Inbox wake mode (default: auto or configured doorbellMode)")
     q.add_argument("--inbox-kind", action="append", default=[])
     q.add_argument("--wake-on-marker", action="append", default=[])
     q.add_argument("--marker-match", choices=["line", "substring"], default="line")
@@ -258,6 +261,7 @@ def parser():
     ninv.add_argument("--format", choices=["json", "text"], default="json")
 
     gc_p = commands.add_parser("gc")
+    gc_p.add_argument("--bus-only", action="store_true")
     gc_p.add_argument("--max-age-days", type=float, default=14.0)
     gc_p.add_argument("--trim-inbox-days", type=float, default=None)
     gc_p.add_argument("--dry-run", action="store_true")
@@ -271,11 +275,16 @@ def parser():
     cfg_set.add_argument("--bus-dir", dest="config_bus_dir", help="Persistent Layer 2 bus directory (shareable on CephFS/NFSv4)")
     cfg_set.add_argument("--bus", dest="config_bus", help="Logical shared bus name")
     cfg_set.add_argument("--node-id", dest="config_node_id", help="Explicit logical node ID for this host")
+    cfg_set.add_argument("--socket-dir")
+    cfg_set.add_argument("--doorbell-mode", choices=DOORBELL_MODES)
     cfg_unset = cfg.add_parser("unset")
     cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", help="Remove configured stateDir")
     cfg_unset.add_argument("--bus-dir", dest="unset_bus_dir", action="store_true", help="Remove configured busDir")
     cfg_unset.add_argument("--bus", dest="unset_bus", action="store_true", help="Remove configured bus name")
     cfg_unset.add_argument("--node-id", dest="unset_node_id", action="store_true", help="Remove configured nodeId")
+    cfg_unset.add_argument("--socket-dir", action="store_true")
+    cfg_unset.add_argument("--doorbell-mode", action="store_true")
+    harness_commands.add_parsers(commands)
 
     q = commands.add_parser("reply")
     target(q)
@@ -360,6 +369,8 @@ def _render_output(args, result) -> str:
         return format_inbox_list_text(result)
     if args.command == "gc":
         return format_gc_text(result)
+    if args.command == "harness":
+        return harness_commands.format_text(result)
     if args.command == "config" and args.config_command == "show":
         return format_config_text(result)
     if args.command == "node" and args.node_command == "list":
@@ -679,6 +690,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and args.config_bus_dir is None
                 and args.config_bus is None
                 and args.config_node_id is None
+                and args.socket_dir is None
+                and args.doorbell_mode is None
             ):
                 return save_state_dir(args.config_state_dir, config_path=args.config_file)
             return save_config_fields(
@@ -686,6 +699,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 bus_dir=args.config_bus_dir,
                 bus=args.config_bus,
                 node_id=args.config_node_id,
+                socket_dir=args.socket_dir,
+                doorbell_mode=args.doorbell_mode,
                 config_path=args.config_file,
             )
         if args.config_command == "unset":
@@ -694,6 +709,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and not args.unset_bus_dir
                 and not args.unset_bus
                 and not args.unset_node_id
+                and not args.socket_dir
+                and not args.doorbell_mode
             ):
                 return clear_state_dir(config_path=args.config_file)
             return clear_config_fields(
@@ -701,6 +718,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 bus_dir=args.unset_bus_dir,
                 bus=args.unset_bus,
                 node_id=args.unset_node_id,
+                socket_dir=args.socket_dir,
+                doorbell_mode=args.doorbell_mode,
                 config_path=args.config_file,
             )
         resolved = resolve_state_dir(
@@ -709,6 +728,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             bus_dir=getattr(args, "bus_dir", None),
             config_path=args.config_file,
             inspect_config=True,
+            bus_only=True,
         )
         out = {
             "configFile": str(resolved["configFile"]),
@@ -727,11 +747,16 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             "configuredNodeId": resolved["configuredNodeId"],
             "effectiveNodeId": resolved["effectiveNodeId"],
             "nodeCount": len(resolved["nodes"]),
+            "configuredSocketDir": str(resolved["configuredSocketDir"]) if resolved["configuredSocketDir"] else None,
+            "effectiveSocketDir": str(resolved["effectiveSocketDir"]) if resolved["effectiveSocketDir"] else None,
+            "doorbellMode": resolved["doorbellMode"],
         }
         return out
 
     if command == "node":
         return await _run_node_command(args)
+    if command == "harness":
+        return harness_commands.run(args)
 
     actor, explicit_actor = _resolve_actor(args)
     mutating = (
@@ -776,6 +801,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             state_dir=getattr(args, "state_dir", None),
             bus_dir=getattr(args, "bus_dir", None),
             config_path=args.config_file,
+            bus_only=command in {"inbox", "mail", "commit"} or (command == "gc" and args.bus_only)
+            or (command == "wait" and not args.thread and not args.name),
         )
 
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
@@ -824,6 +851,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             raise UsageFailure("Specify at least one --thread, --name, or --inbox")
         if args.inbox_kind and not args.inbox:
             raise UsageFailure("--inbox-kind requires --inbox")
+        if args.doorbell and not args.inbox:
+            raise UsageFailure("--doorbell requires --inbox")
         if args.no_advance and not args.consumer:
             raise UsageFailure("--no-advance requires --consumer")
         if args.peek and not args.consumer:
@@ -846,7 +875,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     state_dir=getattr(args, "state_dir", None),
                     bus_dir=getattr(args, "bus_dir", None),
                     config_path=args.config_file,
-                    require_binary=bool(local_threads or local_names),
+                    bus_only=not (local_threads or local_names),
                 )
                 local_tasks_obj = Tasks(rt_local)
                 for tid in local_threads:
@@ -872,6 +901,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 delivery_checks=delivery_checks,
                 peek=args.peek,
                 provider=args.provider,
+                doorbell_mode=args.doorbell,
             )
 
         is_multi_wait = (
@@ -906,7 +936,9 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         state_dir=getattr(args, "state_dir", None),
         bus_dir=getattr(args, "bus_dir", None),
         config_path=args.config_file,
-        require_binary=needs_binary,
+        bus_only=not needs_binary,
+        resolve_legacy_state=(command == "gc" and not args.bus_only)
+        or (command == "commit" and not args.token.strip().startswith("cmt-bus-")),
     )
     tasks = Tasks(runtime)
     description = {
@@ -920,13 +952,17 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         description["message"] = body
 
     if command == "commit":
-        return await tasks.cursors.apply_commit(runtime.state, args.token)
+        return await tasks.commit_wait(args.token)
 
     if command == "gc":
+        if not args.bus_only:
+            private_dir(runtime.state)
+            private_dir(runtime.bus_dir)
         return run_gc(
             runtime.state,
             runtime.doorbell_dir,
             bus_dir=runtime.bus_dir,
+            bus_only=args.bus_only,
             shared_fs=runtime.shared_bus,
             node_id=runtime.node_id,
             max_age_days=args.max_age_days,
@@ -1021,7 +1057,9 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     details_path=args.details_path,
                     payload=payload,
                     request_id=request_id,
+                    recover_legacy_request=bool(args.request_id) and runtime.bus_dir != runtime.state,
                 ),
+                bus_only=True,
             )
         if args.inbox_command == "list":
             cursor_seq = None
@@ -1121,6 +1159,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             idle_timeout=args.idle_timeout,
             commit_callbacks=commit_callbacks,
             delivery_checks=delivery_checks,
+            doorbell_mode=args.doorbell,
         )
     source = None
     if command == "fork":
