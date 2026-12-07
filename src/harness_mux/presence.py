@@ -90,7 +90,17 @@ class PresenceStore:
     def _listeners(record: dict) -> dict[str, dict]:
         listeners = record.get("listeners")
         if isinstance(listeners, dict):
-            return {identity: entry for identity, entry in listeners.items() if isinstance(entry, dict)}
+            result = {identity: dict(entry) for identity, entry in listeners.items() if isinstance(entry, dict)}
+            top_seen = float(record.get("lastSeen") or 0)
+            activity_seen = float(record.get("activitySeen") or 0)
+            if record.get("armed") and top_seen > activity_seen:
+                top_id = record.get("listenerId") or "legacy"
+                entry = result.get(top_id)
+                if (isinstance(entry, dict)
+                        and entry.get("pid") == record.get("pid")
+                        and entry.get("armedAt") == record.get("armedAt")):
+                    entry["listenerSeen"] = max(float(entry.get("listenerSeen") or 0), top_seen)
+            return result
         if not record.get("armed"):
             return {}
         # Pre-0.6 records exposed a single listener at the top level.
@@ -110,6 +120,8 @@ class PresenceStore:
         if listeners:
             identity = max(listeners, key=lambda key: listeners[key].get("armedAt") or 0)
             record.update(listeners[identity], listenerId=identity)
+        else:
+            record.pop("activitySeen", None)
 
     def touch(
         self,
@@ -156,6 +168,7 @@ class PresenceStore:
                     "harness": resolved_harness,
                     "channels": list(dict.fromkeys([*(prev.get("channels") or []), *(channels or [])])),
                     "lastSeen": now,
+                    "activitySeen": now,
                 }
                 listener_id = None
                 if armed:
@@ -239,7 +252,9 @@ class PresenceStore:
                 if identity not in listeners or not self._owns_listener(listeners[identity]):
                     return
                 del listeners[identity]
-                record["lastSeen"] = time.time()
+                now = time.time()
+                record["lastSeen"] = now
+                record["activitySeen"] = now
                 self._publish_listeners(record, listeners)
                 atomic_json(record_path, record)
         except (ValueError, OSError):

@@ -500,3 +500,42 @@ def test_legacy_presence_heartbeats_survive_ordinary_activity(tmp_path, monkeypa
     assert touched["lastSeen"] == 1_760 and touched["activitySeen"] == now
     assert store.list_instances()[0]["status"] == "recent"
     assert store.prune_stale(100)[0] == 0
+
+
+def test_converted_legacy_presence_preserves_owner_heartbeats_without_activity_extension(tmp_path, monkeypatch):
+    now = 1_000.0
+    monkeypatch.setattr(presence.time, "time", lambda: now)
+    monkeypatch.setattr(presence, "pid_namespace", lambda: "outside")
+    monkeypatch.setattr(presence.psutil, "pid_exists", lambda _pid: pytest.fail("cross-namespace PID lookup"))
+    store = presence.PresenceStore(tmp_path, "host")
+    instance = "pi:host:converted-legacy"
+    path = store.path(instance)
+    # Record converted into nested listeners format while an older waiter still owns it.
+    atomic_json(path, {
+        "instanceId": instance, "node": "host", "armed": True, "pid": 42, "pidNamespace": "old-sandbox",
+        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": ["/tmp/old.sock"],
+        "armedAt": 550, "lastSeen": 960, "ttl": 300,
+        "listeners": {
+            "old-listener": {
+                "node": "host", "pid": 42, "pidNamespace": "old-sandbox", "ttl": 300,
+                "armedAt": 550, "listenerSeen": 950, "listenerChannels": ["coord"],
+                "socketPaths": ["/tmp/old.sock"],
+            },
+        },
+    })
+    # Legacy waiter refreshes top-level lastSeen without touching nested listenerSeen or activitySeen.
+    now = 1_200.0
+    atomic_json(path, {**json.loads(path.read_bytes()), "lastSeen": 1_200.0})
+    now = 1_260.0
+    assert store.list_instances()[0]["status"] == "armed"
+    touched = store.touch("pi", instance_id=instance)
+    assert touched["listeners"]["old-listener"]["listenerSeen"] == 1_200.0
+    assert touched["activitySeen"] == 1_260.0
+    assert store.list_instances()[0]["status"] == "armed"
+    assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
+    # Subsequent ordinary activity without any legacy heartbeat must NOT extend TTL past 1200 + 300.
+    now = 1_450.0
+    store.touch("pi", instance_id=instance)
+    now = 1_501.0
+    assert store.list_instances()[0]["status"] == "recent"
+    assert not store.touch("pi", instance_id=instance)["listeners"]
