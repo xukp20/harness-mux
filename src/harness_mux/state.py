@@ -101,14 +101,18 @@ def _windows_posix_rename(src: str | Path, dst: str | Path) -> bool:
                 ("Flags", wintypes.DWORD),
                 ("RootDirectory", wintypes.HANDLE),
                 ("FileNameLength", wintypes.DWORD),
-                ("FileName", ctypes.c_char * (len(target_utf16) + 2)),
+                ("FileName", ctypes.c_ubyte * (len(target_utf16) + 2)),
             ]
 
         info = _FILE_RENAME_INFO_EX(
             Flags=_WIN_FILE_RENAME_POSIX_REPLACE,
             RootDirectory=None,
             FileNameLength=len(target_utf16),
-            FileName=target_utf16 + b"\x00\x00",
+        )
+        ctypes.memmove(
+            ctypes.addressof(info) + _FILE_RENAME_INFO_EX.FileName.offset,
+            target_utf16,
+            len(target_utf16),
         )
         return bool(
             kernel32.SetFileInformationByHandle(

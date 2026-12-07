@@ -266,7 +266,8 @@ def test_doorbell_config_and_environment_precedence(isolated_bus, tmp_path, caps
 
 @pytest.fixture
 def short_dir():
-    with tempfile.TemporaryDirectory(prefix="hmux-") as path:
+    base = "/tmp" if os.name != "nt" and Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="hmux-", dir=base) as path:
         yield Path(path).resolve()
 
 
