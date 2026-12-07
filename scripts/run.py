@@ -6,7 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "runtime-deps")]
 
-from codex_provider_runtime.cli import main
+from harness_mux.cli import main
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import tomllib
 
 import psutil
 
+from .compat import HOME_STATE_NAME, RUNTIME_PREFIX, env_get
 from .config import resolve_state_dir
 from .state import atomic_json, key, locked, private_dir, read_json
 from .transport import Rpc, RpcError, TransportError
@@ -26,7 +27,7 @@ class RuntimeFailure(RuntimeError):
 
 
 def discover_binary(explicit: str | None = None) -> str:
-    candidate = explicit or os.environ.get("CPR_CODEX_BINARY")
+    candidate = explicit or env_get("HMUX_CODEX_BINARY")
     if candidate:
         found = shutil.which(candidate) or candidate
         if not Path(found).is_file():
@@ -45,7 +46,7 @@ def discover_binary(explicit: str | None = None) -> str:
             return str(found[0])
     found = shutil.which("codex")
     if not found:
-        raise RuntimeFailure("Codex binary unavailable; use --binary or CPR_CODEX_BINARY")
+        raise RuntimeFailure("Codex binary unavailable; use --binary or HMUX_CODEX_BINARY")
     return found
 
 
@@ -75,8 +76,8 @@ class Endpoint:
 
 
 class Runtime:
-    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None, require_binary: bool = True):
-        resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir)
+    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None, config_path=None, require_binary: bool = True):
+        resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir, config_path=config_path)
         self.home = resolved["codexHome"]
         if require_binary:
             self.binary = discover_binary(binary)
@@ -89,7 +90,8 @@ class Runtime:
         self.state_source = resolved["stateSource"]
         self.config_file = resolved["configFile"]
         self.state = private_dir(resolved["effectiveStateDir"])
-        self.custom_state = str(self.state) if resolved["usingCustomState"] else None
+        home_state = self.home / HOME_STATE_NAME
+        self.custom_state = str(self.state) if resolved["usingCustomState"] or self.state != home_state else None
         self.bus_dir = private_dir(resolved["effectiveBusDir"])
         self.bus_source = resolved["busSource"]
         self.bus_name = resolved["effectiveBus"]
@@ -97,14 +99,14 @@ class Runtime:
         self.node_id = resolved["effectiveNodeId"]
         self.nodes_config = resolved["nodes"]
         # Keep AF_UNIX paths short. This is transient machine-local state.
-        base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
+        base = Path(env_get("HMUX_RUNTIME_DIR") or tempfile.gettempdir())
         user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
         run_seed = str(self.home) + user
-        if self.state != self.home / "provider-runtime":
+        if self.state != home_state:
             run_seed = f"{self.home}\0{self.state}\0{user}"
-        self.run = base / ("cpr-" + key(run_seed)[:12])
+        self.run = base / (RUNTIME_PREFIX + key(run_seed)[:12])
         private_socket_directory(self.run)
-        self.doorbell_dir = base / ("cpr-b" + key(f"{self.bus_dir}\0{user}")[:12])
+        self.doorbell_dir = base / (RUNTIME_PREFIX + "b" + key(f"{self.bus_dir}\0{user}")[:12])
         if os.name != "nt":
             private_socket_directory(self.doorbell_dir)
         self.config = self._read_config()

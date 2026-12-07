@@ -5,6 +5,8 @@ description: Let Claude, Gemini/AGY, or another external agent inspect, send to,
 
 Resolve this skill's actual directory, following its installed symlink, then ascend two directories to the runtime root. Invoke the shared `python RUNTIME_ROOT/scripts/run.py` with global `--external`. Use the installed runtime's Python environment when needed; do not reimplement RPC or invoke an old task-channel wrapper. Read only the relevant operation in [usage](../../docs/usage.md). For pure offline `mail` or standalone `inbox` channels between agents, use the `agent-mailbox` skill.
 
+The installed CLI is `hmux`. The `cpr` alias remains compatible.
+
 Read-only example, from the runtime root:
 
 ```bash

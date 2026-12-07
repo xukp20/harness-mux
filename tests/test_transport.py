@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 from websockets.legacy.server import unix_serve
 
+from harness_mux.compat import env_get
 from codex_provider_runtime import __version__
 from codex_provider_runtime.transport import Rpc, RpcError, TransportError
 
 
-BINARY = Path(os.environ.get('CPR_TEST_BINARY') or
+BINARY = Path(env_get("HMUX_TEST_BINARY") or
               (Path.home() / '.cache/codex-provider-runtime/toolchains/0.167.0/codex'))
 try:
     HAS_BINARY = BINARY.is_file()

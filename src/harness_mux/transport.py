@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from .compat import env_get
 from . import __version__
 
 
@@ -136,7 +137,7 @@ class Rpc:
         if self._connection is not None or self._closed:
             raise TransportError("RPC connection cannot be reopened")
         try:
-            if sys.platform == "win32" or os.environ.get("CPR_FORCE_PROXY") == "1":
+            if sys.platform == "win32" or env_get("HMUX_FORCE_PROXY") == "1":
                 # The proxy translates no protocol: stdout/stdin are raw socket bytes.
                 self._connection = _ProxyWebSocket()
                 self._connection.process = await asyncio.wait_for(asyncio.create_subprocess_exec(
@@ -154,7 +155,7 @@ class Rpc:
                 )
             self._reader = asyncio.create_task(self._read(), name="native-rpc-reader")
             await self.request("initialize", {
-                "clientInfo": {"name": "codex_provider_runtime", "title": "Codex Provider Runtime", "version": __version__},
+                "clientInfo": {"name": "harness_mux", "title": "Harness Mux", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             })
             await self._send({"method": "initialized", "params": {}})

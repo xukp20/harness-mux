@@ -1,15 +1,15 @@
 # Architecture & Storage Design
 
-`codex-provider-runtime` (`cpr`) is organized into two orthogonal layers sharing a single local state directory, symmetric identity model, and zero-polling doorbell primitive:
+`harness-mux` (`hmux`) is organized into two orthogonal layers sharing a single local state directory, symmetric identity model, and zero-polling doorbell primitive:
 
 ```text
 +-----------------------------------------------------------------------+
 |  Layer 2: Universal Local Agent Collaboration Bus (Zero Codex Dep)    |
 |  Works symmetrically across Codex, Claude Code, Gemini/AGY, scripts   |
-|  - Identity: --as / --sender / CPR_AGENT                              |
-|  - Offline Mail: cpr mail (scoped single-table JSONL + per-reader ack)|
-|  - Online Wake:  cpr inbox + cpr wait --inbox (AF_UNIX DGRAM doorbell)|
-|  - Maintenance:  cpr gc (prune stale receipts/watches, optional trim) |
+|  - Identity: --as / --sender / HMUX_AGENT                              |
+|  - Offline Mail: hmux mail (scoped single-table JSONL + per-reader ack)|
+|  - Online Wake:  hmux inbox + hmux wait --inbox (AF_UNIX DGRAM doorbell)|
+|  - Maintenance:  hmux gc (prune stale receipts/watches, optional trim) |
 +-----------------------------------+-----------------------------------+
                                     | shares doorbell, cursor, & identity
 +-----------------------------------v-----------------------------------+
@@ -33,18 +33,14 @@
 
 ## Storage & Backup Layout
 
-By default, all persistent state across Codex, Claude, and Gemini converges into a single shared state directory (`$CODEX_HOME/provider-runtime`). Users who want to keep agent homes completely clean (or who do not use Codex) can persist a neutral directory once via `cpr config set --state-dir <DIR>` or `install.py --state-dir <DIR>`:
-
-- **State directory precedence**: `--state-dir` > `CPR_STATE_DIR` > explicit `--home` > neutral user config (`~/.config/cpr/config.json`, `%APPDATA%\cpr\config.json` on Windows, or `CPR_CONFIG_FILE`) > default `$CODEX_HOME/provider-runtime`.
-- **Doorbell alignment**: local agents using the same `busDir` share a doorbell directory. Managed Codex services have a separate local directory keyed by `CODEX_HOME` and `stateDir`.
-
+A fresh installation uses a [neutral state directory](usage.md#persistent-configuration). Existing state stays in place when only the legacy directory contains data. Select a directory explicitly when both defaults contain data. `hmux config set --state-dir <DIR>` and `install.py --state-dir <DIR>` persist an explicit choice. `cpr` remains a compatible CLI alias.
 ```text
-<state_dir>/                       # Node-local default: $CODEX_HOME/provider-runtime (or custom stateDir)
+<state_dir>/                       # Node-local effective stateDir
 ├── contexts/                      # Saved custom context-window limits (Layer 1, node-local)
 ├── initial/                       # Unstarted thread settings before turn 1 (Layer 1, node-local)
-├── receipts/                      # Idempotency receipts (prune with `cpr gc`)
-├── commits/                       # Two-phase remote wait commit tokens (prune with `cpr gc`)
-└── watches/                       # --reply-to watcher logs (prune with `cpr gc`)
+├── receipts/                      # Idempotency receipts (prune with `hmux gc`)
+├── commits/                       # Two-phase remote wait commit tokens (prune with `hmux gc`)
+└── watches/                       # --reply-to watcher logs (prune with `hmux gc`)
 
 <bus_dir>/                         # Equals <state_dir> on single-machine; optionally shared on CephFS/NFSv4
 ├── mail/<scope>/                  # Constant 4 files per project scope
@@ -73,10 +69,10 @@ By default, all persistent state across Codex, Claude, and Gemini converges into
 
 ## Safety Boundaries
 
-1. **No external server injection**: `cpr` never pushes or injects messages into AGY/Gemini or Claude internal servers. Online wakeups happen strictly via receiver-armed `wait --inbox` doorbells; offline `mail` is 100% pull-only.
-2. **Default Codex App preservation**: `cpr` connects to the user's running default Codex App Server and never stops, restarts, or replaces it.
+1. **No external server injection**: `hmux` never pushes or injects messages into AGY/Gemini or Claude internal servers. Online wakeups happen strictly via receiver-armed `wait --inbox` doorbells; offline `mail` is 100% pull-only.
+2. **Default Codex App preservation**: `hmux` connects to the user's running default Codex App Server and never stops, restarts, or replaces it.
 3. **No silent provider switching**: existing Codex threads always route to the provider recorded in their metadata; conflicting `--provider` flags fail before delivery.
 4. **No auto-approval of unknown reverse requests**: unknown Codex server-to-client requests remain unanswered and surface as `waitingForInput`.
 5. **Explicit external attribution**: `--external` mutations require explicit `--as` or `--sender` attribution and prefix outbound Codex messages with origin metadata.
 6. **Flush-before-commit cursors**: multi-target `wait` flushes stdout before committing consumer cursor advancement, preventing event loss if stdout is broken.
-7. **Zero-daemon multi-node boundaries**: optional multi-machine transport runs exclusively over existing OpenSSH configuration via UTF-8 `stdin`/`stdout` JSON-RPC envelopes (`cpr rpc`) with two-phase `peek` + `commit` remote waits, epoch-aware leases, `delivery_unknown` (exit `7`) on uncertain SSH transport loss, and strict isolation of `$CODEX_HOME` per host. See [docs/multi-node.md](multi-node.md).
+7. **Zero-daemon multi-node boundaries**: optional multi-machine transport runs exclusively over existing OpenSSH configuration via UTF-8 `stdin`/`stdout` JSON-RPC envelopes (`hmux rpc`) with two-phase `peek` + `commit` remote waits, epoch-aware leases, `delivery_unknown` (exit `7`) on uncertain SSH transport loss, and strict isolation of `$CODEX_HOME` per host. See [docs/multi-node.md](multi-node.md).

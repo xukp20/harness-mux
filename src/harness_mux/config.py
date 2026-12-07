@@ -1,4 +1,4 @@
-"""Persistent user-level configuration for CPR state/bus resolution and multi-node registry."""
+"""Persistent user-level configuration for Harness Mux state/bus resolution and multi-node registry."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import socket
 
+from .compat import HOME_STATE_NAME, env_get, get_remote_command, legacy_config_path
 from .state import FileLock, atomic_json
 
 
@@ -39,23 +40,45 @@ class ConfigUsageError(ValueError):
     """Invalid user-supplied configuration or state-dir value (maps to exit 2)."""
 
 
-def default_config_path(explicit: str | Path | None = None) -> Path:
-    """Return the neutral user-level config file path (outside any agent home)."""
-    if explicit is not None:
-        raw = str(explicit).strip()
-        if not raw:
-            raise ConfigUsageError("--config-file must not be empty or whitespace")
-        return Path(raw).expanduser().resolve()
-    env_path = os.environ.get("CPR_CONFIG_FILE")
-    if env_path is not None:
-        if not env_path.strip():
-            raise ConfigUsageError("CPR_CONFIG_FILE must not be empty or whitespace")
-        return Path(env_path).expanduser().resolve()
+def _config_base() -> Path:
     if os.name == "nt":
-        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def default_config_path(explicit: str | Path | None = None) -> Path:
+    """Return the user-level config destination, outside any agent home."""
+    raw = explicit if explicit is not None else env_get("HMUX_CONFIG_FILE")
+    if raw is not None:
+        if not str(raw).strip():
+            source = "--config-file" if explicit is not None else "HMUX_CONFIG_FILE"
+            raise ConfigUsageError(f"{source} must not be empty or whitespace")
+        return Path(str(raw).strip()).expanduser().resolve()
+    return (_config_base() / "hmux" / "config.json").expanduser().resolve()
+
+
+def _default_state_dir(codex_home: Path) -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    return (base / "cpr" / "config.json").expanduser().resolve()
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "share"))
+    primary = (base / "harness-mux").expanduser().resolve()
+    legacy = codex_home / HOME_STATE_NAME
+
+    def has_data(path: Path) -> bool:
+        try:
+            return next(path.iterdir(), None) is not None
+        except FileNotFoundError:
+            return False
+
+    if has_data(legacy):
+        if primary != legacy.resolve() and has_data(primary):
+            raise ConfigError(
+                f"Both default state directories contain data: {legacy} and {primary}. "
+                "Choose one with --state-dir or hmux config set --state-dir."
+            )
+        return legacy
+    return primary
 
 
 def validate_state_dir(raw: str | Path, *, source_name: str = "--state-dir") -> Path:
@@ -144,17 +167,17 @@ def validate_node_spec(name: str, spec: dict, *, source_name: str = "node config
         "target": target,
         "remoteOs": remote_os,
     }
-    remote_cpr = spec.get("remoteCpr")
-    if remote_cpr is not None:
-        if isinstance(remote_cpr, str):
-            rc = remote_cpr.strip()
+    remote_command = get_remote_command(spec)
+    if remote_command is not None:
+        if isinstance(remote_command, str):
+            rc = remote_command.strip()
             if not rc or any(ord(ch) < 32 for ch in rc):
-                raise ConfigUsageError("remoteCpr must be a non-empty printable command string")
-            out["remoteCpr"] = rc
-        elif isinstance(remote_cpr, list) and remote_cpr and all(isinstance(x, str) and x.strip() for x in remote_cpr):
-            out["remoteCpr"] = [x.strip() for x in remote_cpr]
+                raise ConfigUsageError("remoteCommand must be a non-empty printable command string")
+            out["remoteCommand"] = rc
+        elif isinstance(remote_command, list) and remote_command and all(isinstance(x, str) and x.strip() for x in remote_command):
+            out["remoteCommand"] = [x.strip() for x in remote_command]
         else:
-            raise ConfigUsageError("remoteCpr must be a non-empty string or list of strings")
+            raise ConfigUsageError("remoteCommand must be a non-empty string or list of strings")
     if spec.get("bus") is not None:
         out["bus"] = validate_bus_name(str(spec["bus"]))
     for opt_path_key in ("codexHome", "stateDir", "busDir"):
@@ -190,8 +213,21 @@ def _write_config_file(path: Path, data: dict) -> None:
 def load_user_config(config_path: str | Path | None = None) -> tuple[Path, dict, bool]:
     """Load user config JSON. Returns (path, data, exists)."""
     path = default_config_path(config_path)
-    data, exists = _load_config_file(path, normalize_nodes=True)
-    return path, data, exists
+    data, source = _read_user_config(path, allow_fallback=config_path is None, normalize_nodes=True)
+    return path, data, source is not None
+
+
+def _read_user_config(path: Path, *, allow_fallback: bool, normalize_nodes: bool) -> tuple[dict, Path | None]:
+    data, exists = _load_config_file(path, normalize_nodes=normalize_nodes)
+    if exists:
+        return data, path
+    if allow_fallback:
+        legacy = legacy_config_path(_config_base()).expanduser().resolve()
+        if legacy != path:
+            data, exists = _load_config_file(legacy, normalize_nodes=normalize_nodes)
+            if exists:
+                return data, legacy
+    return {}, None
 
 
 def _load_config_file(path: Path, *, normalize_nodes: bool) -> tuple[dict, bool]:
@@ -200,29 +236,29 @@ def _load_config_file(path: Path, *, normalize_nodes: bool) -> tuple[dict, bool]
     except FileNotFoundError:
         return {}, False
     except (ValueError, OSError) as error:
-        raise ConfigError(f"Invalid CPR config file {path}: {error}") from error
+        raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
     if not isinstance(data, dict):
-        raise ConfigError(f"Invalid CPR config file {path}: expected a JSON object")
+        raise ConfigError(f"Invalid Harness Mux config file {path}: expected a JSON object")
     for dir_key in ("stateDir", "busDir"):
         if dir_key in data and data[dir_key] is not None:
             if not isinstance(data[dir_key], str) or not data[dir_key].strip():
-                raise ConfigError(f"Invalid CPR config file {path}: {dir_key} must be a non-empty string")
+                raise ConfigError(f"Invalid Harness Mux config file {path}: {dir_key} must be a non-empty string")
     if "nodeId" in data and data["nodeId"] is not None:
         if not isinstance(data["nodeId"], str) or not data["nodeId"].strip():
-            raise ConfigError(f"Invalid CPR config file {path}: nodeId must be a non-empty string")
+            raise ConfigError(f"Invalid Harness Mux config file {path}: nodeId must be a non-empty string")
     if "bus" in data and data["bus"] is not None:
         if not isinstance(data["bus"], str) or not data["bus"].strip():
-            raise ConfigError(f"Invalid CPR config file {path}: bus must be a non-empty string")
+            raise ConfigError(f"Invalid Harness Mux config file {path}: bus must be a non-empty string")
     if "nodes" in data and data["nodes"] is not None:
         if not isinstance(data["nodes"], dict):
-            raise ConfigError(f"Invalid CPR config file {path}: nodes must be a JSON object")
+            raise ConfigError(f"Invalid Harness Mux config file {path}: nodes must be a JSON object")
         try:
             nodes = {
                 name: validate_node_spec(name, spec, source_name=f"config file {path}")
                 for name, spec in data["nodes"].items()
             }
         except ConfigUsageError as error:
-            raise ConfigError(f"Invalid CPR config file {path}: {error}") from error
+            raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
         if normalize_nodes:
             data["nodes"] = nodes
     return data, True
@@ -233,9 +269,9 @@ def _edit_user_config(config_path: str | Path | None):
     path = default_config_path(config_path)
     with FileLock(path.with_name(path.name + ".lock")):
         # Preserve the original representation and unknown fields on unrelated edits.
-        data, exists = _load_config_file(path, normalize_nodes=False)
+        data, source = _read_user_config(path, allow_fallback=config_path is None, normalize_nodes=False)
         yield path, data
-        if exists or data:
+        if source == path or data:
             _write_config_file(path, data)
 
 
@@ -253,13 +289,7 @@ def save_state_dir(raw: str | Path, config_path: str | Path | None = None) -> di
 
 def clear_state_dir(config_path: str | Path | None = None) -> dict:
     """Remove stateDir from user config (deleting the file if it becomes empty)."""
-    with _edit_user_config(config_path) as (path, data):
-        had_key = data.pop("stateDir", None) is not None
-    return {
-        "configFile": str(path),
-        "stateDir": None,
-        "cleared": had_key,
-    }
+    return clear_config_fields(state_dir=True, config_path=config_path)
 
 
 def save_config_fields(
@@ -319,6 +349,10 @@ def clear_config_fields(
                     cleared_any = True
                 data.pop(key_name, None)
                 out[key_name] = None
+        legacy = legacy_config_path(_config_base()).expanduser().resolve()
+        if not data and path != legacy and legacy.is_file():
+            out["legacyConfigPresent"] = True
+            out["warning"] = f"Without a primary config, default lookups can read the legacy config at {legacy}."
     out["cleared"] = cleared_any
     return out
 
@@ -353,10 +387,12 @@ def remove_node_config(name: str, config_path: str | Path | None = None) -> dict
     }
 
 
-def default_local_node_id() -> str:
-    env_id = (os.environ.get("CPR_NODE_ID") or "").strip()
+def default_local_node_id(configured: str | None = None) -> str:
+    env_id = (env_get("HMUX_NODE_ID") or "").strip()
     if env_id:
         return validate_node_id(env_id)
+    if configured:
+        return configured
     try:
         raw_host = socket.gethostname().split(".")[0]
         cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", raw_host).strip(".-_")[:64]
@@ -375,24 +411,13 @@ def resolve_state_dir(
     config_path: str | Path | None = None,
     inspect_config: bool = False,
 ) -> dict:
-    """Resolve effective state and bus directories without creating directories.
-
-    State directory precedence:
-      1. CLI --state-dir
-      2. Env CPR_STATE_DIR
-      3. Explicit --home (<home>/provider-runtime)
-      4. Persistent user config (stateDir in config.json)
-      5. Default ($CODEX_HOME/provider-runtime or ~/.codex/provider-runtime)
-
-    Bus directory precedence (Layer 2 mail/inbox/presence/cursors):
-      1. CLI --bus-dir
-      2. Env CPR_BUS_DIR
-      3. Persistent user config (busDir in config.json) — unless explicit --home or --state-dir isolates a local test
-      4. Effective stateDir (single-machine default: busDir == stateDir)
-    """
+    """Resolve directories without writing, honoring CLI, environment, home and config."""
     codex_home = Path(home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
     cfg_path = default_config_path(config_path)
     cfg_exists = cfg_path.exists()
+    cfg_source: Path | None = None
+    env_state = env_get("HMUX_STATE_DIR")
+    env_bus = env_get("HMUX_BUS_DIR")
     configured_state: str | None = None
     configured_bus_dir: str | None = None
     configured_bus: str | None = None
@@ -401,17 +426,17 @@ def resolve_state_dir(
     cfg_loaded = False
 
     def _read_config_once() -> None:
-        nonlocal cfg_exists, configured_state, configured_bus_dir, configured_bus, configured_node_id, configured_nodes, cfg_loaded
+        nonlocal cfg_source, configured_state, configured_bus_dir, configured_bus, configured_node_id, configured_nodes, cfg_loaded
         if cfg_loaded:
             return
         cfg_loaded = True
-        _, data, cfg_exists = load_user_config(cfg_path)
+        data, cfg_source = _read_user_config(cfg_path, allow_fallback=config_path is None, normalize_nodes=True)
         raw_cfg = data.get("stateDir")
         if raw_cfg is not None:
-            configured_state = str(validate_state_dir(raw_cfg, source_name=f"config stateDir ({cfg_path})"))
+            configured_state = str(validate_state_dir(raw_cfg, source_name=f"config stateDir ({cfg_source})"))
         raw_bus_dir = data.get("busDir")
         if raw_bus_dir is not None:
-            configured_bus_dir = str(validate_state_dir(raw_bus_dir, source_name=f"config busDir ({cfg_path})"))
+            configured_bus_dir = str(validate_state_dir(raw_bus_dir, source_name=f"config busDir ({cfg_source})"))
         raw_bus = data.get("bus")
         if raw_bus is not None:
             configured_bus = validate_bus_name(raw_bus)
@@ -432,8 +457,8 @@ def resolve_state_dir(
             _read_config_once()
         except ConfigError:
             pass
-    elif os.environ.get("CPR_STATE_DIR") is not None:
-        effective = validate_state_dir(os.environ["CPR_STATE_DIR"], source_name="CPR_STATE_DIR")
+    elif env_state is not None:
+        effective = validate_state_dir(env_state, source_name="HMUX_STATE_DIR")
         source = "env"
         using_custom = True
         try:
@@ -441,7 +466,7 @@ def resolve_state_dir(
         except ConfigError:
             pass
     elif home is not None:
-        effective = codex_home / "provider-runtime"
+        effective = codex_home / HOME_STATE_NAME
         source = "home"
         using_custom = False
     else:
@@ -451,7 +476,7 @@ def resolve_state_dir(
             source = "config"
             using_custom = True
         else:
-            effective = codex_home / "provider-runtime"
+            effective = _default_state_dir(codex_home)
             source = "default"
             using_custom = False
 
@@ -459,8 +484,8 @@ def resolve_state_dir(
     if bus_dir is not None:
         effective_bus = validate_state_dir(bus_dir, source_name="--bus-dir")
         bus_source = "cli"
-    elif os.environ.get("CPR_BUS_DIR") is not None:
-        effective_bus = validate_state_dir(os.environ["CPR_BUS_DIR"], source_name="CPR_BUS_DIR")
+    elif env_bus is not None:
+        effective_bus = validate_state_dir(env_bus, source_name="HMUX_BUS_DIR")
         bus_source = "env"
     elif home is None and state_dir is None and configured_bus_dir is not None:
         effective_bus = Path(configured_bus_dir)
@@ -469,7 +494,7 @@ def resolve_state_dir(
         effective_bus = effective
         bus_source = "state"
 
-    env_bus_name = os.environ.get("CPR_BUS")
+    env_bus_name = env_get("HMUX_BUS")
     if env_bus_name is not None:
         effective_bus_name: str | None = validate_bus_name(env_bus_name)
     else:
@@ -477,12 +502,14 @@ def resolve_state_dir(
 
     # Explicit shared bus declaration implies hybrid wake + cross-host POSIX locking.
     shared_bus = bool(effective_bus_name and bus_source in {"cli", "env", "config"})
-    effective_node_id = configured_node_id or default_local_node_id()
+    effective_node_id = default_local_node_id(configured_node_id)
 
     return {
         "codexHome": codex_home,
         "configFile": cfg_path,
         "configExists": cfg_exists,
+        "configSource": cfg_source,
+        "legacyFallback": cfg_source is not None and cfg_source != cfg_path,
         "configuredStateDir": configured_state,
         "effectiveStateDir": effective,
         "stateSource": source,
@@ -500,9 +527,10 @@ def resolve_state_dir(
 
 
 def format_config_text(result: dict) -> str:
-    """Format `cpr config show` output for human reading."""
+    """Format `hmux config show` output for human reading."""
     lines = [
         f"configFile: {result['configFile']} ({'exists' if result.get('configExists') else 'not created'})",
+        f"configSource: {result.get('configSource') or '(none)'} (legacyFallback: {str(result.get('legacyFallback', False)).lower()})",
         f"configuredStateDir: {result.get('configuredStateDir') or '(unset)'}",
         f"effectiveStateDir: {result['effectiveStateDir']} (source: {result['stateSource']})",
     ]

@@ -689,3 +689,67 @@ async def test_rpc_flushes_one_response_before_deferred_cursor_commit(monkeypatc
         assert await rpc_mod.run_rpc_stdio() == 2
     assert json.loads(output.getvalue())["result"]["status"] == "events"
     assert json.loads(capsys.readouterr().err)["errorType"] == "ConsumerBusyError"
+
+
+def test_remote_command_precedence_and_legacy_flag(tmp_path, capsys):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"nodes": {
+        "old": {"target": "old-host", "remoteCpr": ["python3", "/old/run.py"]},
+        "both": {"target": "new-host", "remoteCpr": "ignored", "remoteCommand": ["python3", "/new/run.py"]},
+    }}), encoding="utf-8")
+    registry = NodeRegistry.load(config_path=cfg, state_dir=tmp_path / "local")
+    assert build_ssh_argv(registry.get("old"), multiplex=False)[-1] == "python3 /old/run.py rpc"
+    assert build_ssh_argv(registry.get("both"), multiplex=False)[-1] == "python3 /new/run.py rpc"
+    assert registry.get("both").to_public_dict()["remoteCommand"] == ["python3", "/new/run.py"]
+
+    for flag in ("--remote-command", "--remote-cpr"):
+        code, out, err = _run_cli([
+            "--config-file", str(cfg), "node", "add", "custom", "--ssh", "host", flag, "cpr",
+        ], capsys)
+        assert code == 0, err
+        assert json.loads(out)["spec"]["remoteCommand"] == "cpr"
+    assert json.loads(cfg.read_bytes())["nodes"]["old"]["remoteCpr"] == ["python3", "/old/run.py"]
+
+
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("hmux_available", [False, True])
+@pytest.mark.asyncio
+async def test_default_ssh_bootstrap_uses_legacy_only_when_hmux_is_missing(monkeypatch, wait, hmux_available):
+    attempts = []
+    build = rpc_mod.build_ssh_argv
+    missing = 'import sys; print("sh: 1: hmux: not found", file=sys.stderr); sys.exit(127)'
+    success = (
+        'import json, sys; request = json.loads(sys.stdin.readline()); '
+        'print(json.dumps({"ok": True, "result": {"request": request}}))'
+    )
+
+    def fake_ssh(spec):
+        command = build(spec, multiplex=False)[-1]
+        attempts.append(command)
+        response = missing if command == "hmux rpc" and not hmux_available else success
+        return [sys.executable, "-c", response]
+
+    monkeypatch.setattr(rpc_mod, "build_ssh_argv", fake_ssh)
+    transport = SshTransport(NodeSpec(name="peer", target="host"))
+    if wait:
+        result = await transport.call_wait({"inbox": ["demo"]}, timeout=1)
+        assert result["request"]["exitOnStdinEof"] is True
+    else:
+        result = await transport.call("mail.send", {}, mutating=True, request_id="fixture-id", timeout=1)
+        assert result["request"]["requestId"] == "fixture-id"
+    assert attempts == (["hmux rpc"] if hmux_available else ["hmux rpc", "cpr rpc"])
+
+
+@pytest.mark.parametrize(("code", "diagnostic"), [
+    (127, b"bash: line 1: hmux: command not found"),
+    (127, b"zsh:1: command not found: hmux"),
+    (9009, b"'hmux' is not recognized as an internal or external command,\r\noperable program or batch file."),
+    (1, b"hmux : The term 'hmux' is not recognized\r\nFullyQualifiedErrorId : CommandNotFoundException"),
+])
+def test_ssh_missing_command_is_only_recognized_before_rpc_output(code, diagnostic):
+    from harness_mux.compat import hmux_command_missing
+
+    assert hmux_command_missing(b"", diagnostic, code)
+    assert not hmux_command_missing(b'{"ok":false}', diagnostic, code)
+    assert not hmux_command_missing(b"", diagnostic, 255)
+    assert not hmux_command_missing(b"", b"sh: python: command not found", code)

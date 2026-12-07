@@ -76,17 +76,17 @@ jobs:
           python3 -m build --outdir dist
 
           # Build clean portable bundle (tar.gz for Linux/macOS + zip for Windows)
-          STAGE="build_bundle/codex-provider-runtime-${TAG}"
+          STAGE="build_bundle/harness-mux-${TAG}"
           mkdir -p "$STAGE"
           python3 - "$STAGE" <<'PY'
           import importlib.util, pathlib, sys
-          spec = importlib.util.spec_from_file_location("cpr_install", "scripts/install.py")
+          spec = importlib.util.spec_from_file_location("hmux_install", "scripts/install.py")
           mod = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(mod)
           mod.copy_source(pathlib.Path(".").resolve(), pathlib.Path(sys.argv[1]).resolve())
           PY
-          tar -C build_bundle -czf "dist/codex-provider-runtime-${TAG}-bundle.tar.gz" "codex-provider-runtime-${TAG}"
-          (cd build_bundle && zip -qr "../dist/codex-provider-runtime-${TAG}-bundle.zip" "codex-provider-runtime-${TAG}")
+          tar -C build_bundle -czf "dist/harness-mux-${TAG}-bundle.tar.gz" "harness-mux-${TAG}"
+          (cd build_bundle && zip -qr "../dist/harness-mux-${TAG}-bundle.zip" "harness-mux-${TAG}")
 
           (cd dist && sha256sum *.whl *.tar.gz *.zip > SHA256SUMS.txt)
           ls -lh dist/

@@ -3,7 +3,9 @@ name: codex-provider-tasks
 description: Let Codex manage local Codex tasks when provider routing, per-task model or context settings, or operations missing from built-in App tools require the provider runtime. Do NOT use for pure agent-to-agent offline mail or standalone inbox messaging (use agent-mailbox instead).
 ---
 
-Use built-in App task tools for ordinary tasks on the default provider. Use this runtime for an explicit provider, per-task configuration, or a missing built-in operation. Native subagents belong to `codex-delegation`. For cross-agent offline `mail` or standalone `inbox` channels, use the `agent-mailbox` skill.
+Use built-in App task tools for ordinary tasks on the default provider. Use this runtime for an explicit provider, per-task configuration, or a missing built-in operation. Use the independently installed `codex-delegation` skill for native subagents. For cross-agent offline `mail` or standalone `inbox` channels, use the `agent-mailbox` skill.
+
+The installed CLI is `hmux`. The `cpr` alias remains compatible.
 
 Resolve this skill's actual directory, following its installed symlink, then ascend two directories to find the runtime root. Invoke `python RUNTIME_ROOT/scripts/run.py`; use the installed runtime's Python environment if required. Read [usage](../../docs/usage.md) only for the operation being performed. There are no legacy wrappers or separate provider profiles.
 

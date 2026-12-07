@@ -25,10 +25,8 @@ def test_config_and_installer_serialize_updates_with_node_add(tmp_path, monkeypa
     cfg = tmp_path / "config.json"
     writing = Event()
     release = Event()
-    installers_read = Event()
     node_loaded = Event()
     write_config = config._write_config_file
-    load_existing = installer.load_existing_config
     load_config = config._load_config_file
 
     def blocked_write(path, data):
@@ -37,26 +35,20 @@ def test_config_and_installer_serialize_updates_with_node_add(tmp_path, monkeypa
             assert release.wait(5)
         write_config(path, data)
 
-    def installer_read(path):
-        installers_read.set()
-        return load_existing(path)
-
     def node_read(path, **kwargs):
         if writing.is_set():
             node_loaded.set()
         return load_config(path, **kwargs)
 
     monkeypatch.setattr(config, "_write_config_file", blocked_write)
-    monkeypatch.setattr(installer, "load_existing_config", installer_read)
     monkeypatch.setattr(config, "_load_config_file", node_read)
     with ThreadPoolExecutor(3) as pool:
         setting = pool.submit(config.save_config_fields, bus="lab", config_path=cfg)
         try:
             assert writing.wait(5)
-            installing = pool.submit(installer.write_state_dir_config, tmp_path / "state", cfg)
+            installing = pool.submit(config.save_state_dir, tmp_path / "state", cfg)
             adding = pool.submit(config.save_node_config, "peer", {"target": "host"}, cfg)
-            assert not installers_read.wait(0.1)
-            assert not node_loaded.is_set()
+            assert not node_loaded.wait(0.1)
         finally:
             release.set()
         for change in (setting, installing, adding):
@@ -85,15 +77,18 @@ class InstallTests(unittest.TestCase):
             else:
                 path.write_text('fixture\n', encoding='utf-8')
         (self.source / 'pyproject.toml').write_text('[project]\nname="fixture"\ndependencies=["websockets>=14,<17", "wsproto>=1.2,<2", "psutil>=6,<8"]\n')
-        package = self.source / 'src/codex_provider_runtime'
+        package = self.source / 'src/harness_mux'
         package.mkdir(parents=True)
         (package / '__init__.py').write_text('')
         (package / 'cli.py').write_text('import json\ndef main():\n print(json.dumps({"fixture": True}))\n return 0\n')
-        for name in installer.CODEX_SKILLS:
+        compat = self.source / 'src/codex_provider_runtime'
+        compat.mkdir()
+        (compat / '__init__.py').write_text('')
+        for name in (*installer.ALL_SKILLS, 'codex-delegation'):
             path = self.source / 'skills' / name
             path.mkdir(parents=True)
             (path / 'SKILL.md').write_text('fixture skill')
-        for relative in ['.git/private', '.venv/private', 'experiments/private', 'tests/private', 'docs/private.md', 'src/codex_provider_runtime/__pycache__/cached.pyc']:
+        for relative in ['.git/private', '.venv/private', 'experiments/private', 'tests/private', 'docs/private.md', 'src/harness_mux/__pycache__/cached.pyc']:
             path = self.source / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('must not ship')
@@ -114,8 +109,11 @@ class InstallTests(unittest.TestCase):
             destination = self.destination(home)
             self.assertTrue(destination.is_dir())
             self.assertFalse(destination.is_symlink())
+            self.assertEqual(destination.name, 'harness-mux')
+            self.assertEqual(sorted(p.name for p in (destination / 'skills').iterdir()), sorted(installer.ALL_SKILLS))
+            self.assertTrue((destination / 'src/codex_provider_runtime/__init__.py').is_file())
             self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'messaging.md', 'multi-node.md', 'usage.md'])
-            for excluded in ['.git', '.venv', 'experiments', 'tests', 'src/codex_provider_runtime/__pycache__']:
+            for excluded in ['.git', '.venv', 'experiments', 'tests', 'src/harness_mux/__pycache__']:
                 self.assertFalse((destination / excluded).exists())
             self.assertEqual((home / 'config.toml').read_text(), 'fixture = "preserve"\n')
         self.assertEqual(sorted(p.name for p in (self.codex / 'skills').iterdir()), sorted(installer.CODEX_SKILLS))
@@ -128,7 +126,7 @@ class InstallTests(unittest.TestCase):
                     self.assertFalse(os.path.isabs(os.readlink(link)))
 
     def test_installed_launcher_survives_source_removal_and_vendors_path(self):
-        (self.source / 'src/codex_provider_runtime/cli.py').write_text('import json\nimport fixture_dependency\ndef main():\n print(json.dumps({"dependency": fixture_dependency.VALUE}))\n return 0\n')
+        (self.source / 'src/harness_mux/cli.py').write_text('import json\nimport fixture_dependency\ndef main():\n print(json.dumps({"dependency": fixture_dependency.VALUE}))\n return 0\n')
         def dependencies(stage, python):
             deps = stage / 'runtime-deps'
             deps.mkdir()
@@ -162,7 +160,7 @@ class InstallTests(unittest.TestCase):
                 installer.install(self.source, self.codex, self.claude)
         for home in [self.codex, self.claude]:
             self.assertEqual((self.destination(home) / 'README.md').read_text(), 'fixture\n')
-            self.assertFalse(list((home / 'tool-sources').glob('.cpr-stage-*')))
+            self.assertFalse(list((home / 'tool-sources').glob('.hmux-stage-*')))
             self.assertFalse(list((home / 'tool-sources').glob('*.lock')))
 
     def test_failed_link_activation_rolls_back_both_trees(self):
@@ -173,7 +171,7 @@ class InstallTests(unittest.TestCase):
                 self.install()
         for home in [self.codex, self.claude]:
             self.assertEqual((self.destination(home) / 'README.md').read_text(), 'fixture\n')
-            self.assertTrue((home / 'skills/codex-provider-external/SKILL.md').is_file())
+            self.assertTrue((home / 'skills/agent-mailbox/SKILL.md').is_file())
 
     def test_failed_directory_switch_restores_old_tree(self):
         self.install(target='codex')
@@ -181,7 +179,7 @@ class InstallTests(unittest.TestCase):
         fired = False
         def fail_switch(source, target):
             nonlocal fired
-            if not fired and Path(source).name.startswith('.cpr-stage-') and Path(target) == self.destination(self.codex):
+            if not fired and Path(source).name.startswith('.hmux-stage-') and Path(target) == self.destination(self.codex):
                 fired = True
                 raise OSError('fixture switch failure')
             return replace(source, target)
@@ -195,7 +193,7 @@ class InstallTests(unittest.TestCase):
         private = self.root / 'private'
         private.mkdir()
         (private / 'secret.py').write_text('private fixture')
-        package = self.source / 'src/codex_provider_runtime'
+        package = self.source / 'src/harness_mux'
         package.rename(self.source / 'old-package')
         package.symlink_to(private, target_is_directory=True)
         with self.assertRaisesRegex(installer.InstallError, 'symlinks'):
@@ -217,10 +215,9 @@ class InstallTests(unittest.TestCase):
         skill = self.codex / 'skills/codex-provider-external'
         skill.mkdir(parents=True)
         (skill / 'SKILL.md').write_text('user-owned')
-        with self.assertRaisesRegex(installer.InstallError, 'unrelated skill'):
-            self.install()
+        self.install()
         self.assertEqual((skill / 'SKILL.md').read_text(), 'user-owned')
-        self.assertFalse(self.destination(self.codex).exists())
+        self.assertTrue(self.destination(self.codex).exists())
 
     def test_single_target_does_not_touch_other_home(self):
         self.install(target='claude')
@@ -266,6 +263,81 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result_custom['stateDir'], str(custom_state.resolve()))
         self.assertEqual(result_custom['configFile'], str(cfg_file.resolve()))
         self.assertEqual(json.loads(cfg_file.read_text(encoding='utf-8')), {'stateDir': str(custom_state.resolve())})
+
+    def install_legacy_skill_links(self, home, names):
+        links = home / 'skills'
+        links.mkdir(exist_ok=True)
+        for name in names:
+            target = home / 'tool-sources' / 'codex-provider-runtime' / 'skills' / name
+            target.mkdir(parents=True)
+            (target / 'SKILL.md').write_text('old installation')
+            (links / name).symlink_to(os.path.relpath(target, links), target_is_directory=True)
+
+    @unittest.skipIf(os.name == 'nt', 'Legacy symlink fixture requires symlink privileges')
+    def test_migrates_owned_skill_links_and_removes_old_codex_external_link(self):
+        self.install_legacy_skill_links(self.codex, installer.ALL_SKILLS)
+        self.install_legacy_skill_links(self.claude, installer.EXTERNAL_SKILLS)
+        independent = self.codex / 'skills/codex-delegation'
+        independent.mkdir()
+        (independent / 'SKILL.md').write_text('independent installation')
+        self.install()
+        for home, names in [(self.codex, installer.CODEX_SKILLS), (self.claude, installer.EXTERNAL_SKILLS)]:
+            for name in names:
+                self.assertEqual((home / 'skills' / name).resolve(), self.destination(home) / 'skills' / name)
+        removed = self.codex / 'skills/codex-provider-external'
+        self.assertFalse(os.path.lexists(removed))
+        self.assertEqual((installer.legacy_skill(self.codex, removed.name) / 'SKILL.md').read_text(),
+                         'old installation')
+        self.assertEqual((independent / 'SKILL.md').read_text(), 'independent installation')
+        self.assertFalse((ROOT / 'skills/codex-delegation').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'Legacy symlink fixture requires symlink privileges')
+    def test_unrelated_skill_link_is_never_replaced_or_removed(self):
+        other = self.root / 'other-install'
+        other.mkdir()
+        (other / 'SKILL.md').write_text('user owned')
+        links = self.codex / 'skills'
+        links.mkdir()
+        required = links / 'codex-provider-tasks'
+        external = links / 'codex-provider-external'
+        for link in (required, external):
+            link.symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(installer.InstallError, 'unrelated skill'):
+            self.install(target='codex')
+        self.assertEqual(required.resolve(), other)
+        required.unlink()
+        self.install(target='codex')
+        self.assertEqual(external.resolve(), other)
+
+    @unittest.skipIf(os.name == 'nt', 'Legacy symlink fixture requires symlink privileges')
+    def test_failed_config_write_restores_migrated_and_removed_links(self):
+        self.install_legacy_skill_links(self.codex, installer.ALL_SKILLS)
+        with patch.object(installer, 'save_state_dir', side_effect=config.ConfigError('fixture write failure')):
+            with self.assertRaisesRegex(config.ConfigError, 'write failure'):
+                self.install(target='codex', state_dir=self.root / 'state', config_file=self.root / 'new.json')
+        self.assertFalse(self.destination(self.codex).exists())
+        for name in installer.ALL_SKILLS:
+            self.assertEqual((self.codex / 'skills' / name).resolve(), installer.legacy_skill(self.codex, name))
+
+    def test_first_installer_config_write_preserves_legacy_fields(self):
+        cfg_root = self.root / 'config'
+        legacy = cfg_root / 'cpr/config.json'
+        legacy.parent.mkdir(parents=True)
+        fields = {
+            'busDir': str(self.root / 'bus'),
+            'nodes': {'peer': {'target': 'host', 'remoteCpr': 'cpr'}},
+            'unknown': {'preserve': True},
+        }
+        legacy.write_text(json.dumps(fields), encoding='utf-8')
+        env = 'APPDATA' if os.name == 'nt' else 'XDG_CONFIG_HOME'
+        with patch.dict(os.environ, {env: str(cfg_root)}):
+            os.environ.pop('CPR_CONFIG_FILE', None)
+            os.environ.pop('HMUX_CONFIG_FILE', None)
+            result = self.install(target='codex', state_dir=self.root / 'state')
+        primary = cfg_root / 'hmux/config.json'
+        self.assertEqual(result['configFile'], str(primary))
+        self.assertEqual(json.loads(primary.read_bytes()), {**fields, 'stateDir': str(self.root / 'state')})
+        self.assertEqual(json.loads(legacy.read_bytes()), fields)
 
     def test_invalid_state_dir_or_failed_install_does_not_mutate_config(self):
         cfg_file = self.root / 'neutral-cfg' / 'config.json'

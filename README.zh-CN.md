@@ -1,6 +1,6 @@
 <div align="center">
 
-# `codex-provider-runtime` (`cpr`)
+# `harness-mux` (`hmux`)
 
 **对称式本地与多机异构 Agent 协作总线（离线 `mail` + 在线 `inbox` 门铃）与多 Provider 隔离的 Codex 原生任务运行时。**
 
@@ -30,7 +30,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/diagrams/zh-CN/overview-architecture.png" alt="codex-provider-runtime 全景架构与 4 Skill 协作图" width="100%" />
+  <img src="assets/diagrams/zh-CN/overview-architecture.png" alt="Harness Mux 架构图" width="100%" />
 </p>
 
 ---
@@ -39,8 +39,8 @@
 
 在本地同时使用多个 AI 编码 Agent（例如 **Gemini 4 Neon / AGY**、**Claude Code / Opus**、**Codex Sol / Astra** 与自动化脚本）时，常见三大现实痛点：
 
-1. **多模型原生协同调度**：Gemini 4 Neon 和 Claude Opus 擅长方案构思、全局规划与开放式创意，但在高自由度下自己写代码容易偏航或过于自信；Codex（Sol / Astra）在指令清晰时的精准执行、硬核细节审查以及科研/数学推演依然最稳。`cpr` 将 Codex App Server 的原生 JSON-RPC 协议封装为开箱即用的 Skill 脚本，让外部 Agent 或其他 Codex 会话绕过 Codex CLI 与桌面 UI 直接、自然地收发消息和等待回复。
-2. **打破 Codex 单会话 / 单应用的单一 Provider 限制**：Codex 更新后每个会话绑定固定 Provider，且 CLI / 桌面 App 连接的 App Server 仅允许交互与当前 `config.toml` 匹配的 Provider 会话，导致无法在同一应用里混用官方订阅与第三方 Provider。借助 `cpr`，你可以在前台保留**官方订阅登录的 Codex CLI / 桌面 App** 享受全部原生功能，同时在后台按需拉起独立的**第三方 Provider 隔离 App Server**，让官方会话与第三方 Provider 会话互不干扰且能自由互通、派单、分叉与回传结果。
+1. **多模型原生协同调度**：Gemini 4 Neon 和 Claude Opus 擅长方案构思、全局规划与开放式创意，但在高自由度下自己写代码容易偏航或过于自信；Codex（Sol / Astra）在指令清晰时的精准执行、硬核细节审查以及科研/数学推演依然最稳。`hmux` 将 Codex App Server 的原生 JSON-RPC 协议封装为开箱即用的 Skill 脚本，让外部 Agent 或其他 Codex 会话绕过 Codex CLI 与桌面 UI 直接、自然地收发消息和等待回复。
+2. **打破 Codex 单会话 / 单应用的单一 Provider 限制**：Codex 更新后每个会话绑定固定 Provider，且 CLI / 桌面 App 连接的 App Server 仅允许交互与当前 `config.toml` 匹配的 Provider 会话，导致无法在同一应用里混用官方订阅与第三方 Provider。借助 `hmux`，你可以在前台保留**官方订阅登录的 Codex CLI / 桌面 App** 享受全部原生功能，同时在后台按需拉起独立的**第三方 Provider 隔离 App Server**，让官方会话与第三方 Provider 会话互不干扰且能自由互通、派单、分叉与回传结果。
 3. **跨 Agent 无侵入对等通信（实时唤醒 + 零打扰邮箱）**：把其他 Agent 纳入对等身份，同时支持**在线门铃**（宿主 Agent 只需挂起一条原生后台 bash 命令监听 `inbox`，收到事件即刻醒来处理，完全不改动 AGY / Claude 内部工作流，也绝不反向注入外部 server）和**离线拉取式邮箱 `mail`**（从不打断对方当前工作，按需读取与独立签收）。
 
 <p align="center">
@@ -51,22 +51,21 @@
 
 ## 4 个 Skill 分工与关系
 
-仓库面向不同宿主端与协作层级提供 **4 个职责边界清晰的 Skill**，前 3 个共享同一套免 venv CLI 入口（`scripts/run.py` / `cpr`）、同一份中立共享状态目录及同一套 `--as` 身份与门铃游标机制：
+仓库提供 **3 个 Skill**，共同使用同一套免 venv CLI 入口（`scripts/run.py` / `hmux`）、同一份中立共享状态目录及同一套 `--as` 身份与门铃游标机制：
 
 | Skill | 安装端 | 定位与核心能力 | 与其他 Skill 的区别与配合 |
 | --- | --- | --- | --- |
 | **`agent-mailbox`** | Codex、Claude、Gemini/AGY | **Layer 2 通用本地协作总线**：离线拉取式 `mail`（定向/多收件人/广播/按读者独立签收/回复链）、在线门铃 `inbox` + `wait --inbox`、`gc` 清理 | **零 Codex 依赖**；用于任意 Agent 之间的对等通信，**不控制 Codex 线程** |
 | **`codex-provider-external`** | Claude、Gemini/AGY、Codex | **Layer 1 外部直驱 Codex**：通过 `--external --as <身份>` 查询、创建、分叉、发送、打断与多路监听本地 Codex 线程 | 专供**非 Codex Agent 调度本地 Codex**；所有写操作强制附带来源归属头 |
 | **`codex-provider-tasks`** | Codex | **Layer 1 Codex 跨 Provider 任务编排**：拉起/连接额外 Provider 隔离服务、单任务自定义模型/推理强度/上下文窗口、`--reply-to` 自动回传 | 仅在需要**显式 Provider 路由、单任务参数或补齐内置工具缺失能力**时使用；默认单 Provider 普通任务仍用 Codex 内置工具 |
-| **`codex-delegation`** | Codex | **Layer 0 Codex 原生子任务参考**：面向原生 `spawn_agent` 的角色分工与模型参考（`sol` / `astra` / `luna`）及可覆写 `division.md` | **纯方法论参考**，不调 `cpr` CLI；原生子任务继承父 Provider，跨 Provider 需求转交 `codex-provider-tasks` |
 
 ### 怎么选投递模式（10 秒对照）
 
 | 模式 | 底层机制 | 是否打断接收方 | 典型场景 |
 | --- | --- | --- | --- |
-| **`cpr mail`** | 分 scope 追加写 JSONL（恒定 4 文件） | **从不打断**（100% 拉取式） | 异步成果交接、方案裁决归档、全员广播公告 |
-| **`cpr inbox` + `wait --inbox`** | 追加写 JSONL + `AF_UNIX` 门铃 | **仅在接收方主动挂起 `wait` 时** | 实时阻塞告警、里程碑唤醒、阻塞信件桥接（`--notify-inbox`） |
-| **`cpr send` / `wait --thread`** | 原生 Codex App Server JSON-RPC | 直接驱动目标 Codex 线程 | Gemini/Claude 调度 Codex 干活、官方与第三方 Provider 跨服务协同 |
+| **`hmux mail`** | 分 scope 追加写 JSONL（恒定 4 文件） | **从不打断**（100% 拉取式） | 异步成果交接、方案裁决归档、全员广播公告 |
+| **`hmux inbox` + `wait --inbox`** | 追加写 JSONL + `AF_UNIX` 门铃 | **仅在接收方主动挂起 `wait` 时** | 实时阻塞告警、里程碑唤醒、阻塞信件桥接（`--notify-inbox`） |
+| **`hmux send` / `wait --thread`** | 原生 Codex App Server JSON-RPC | 直接驱动目标 Codex 线程 | Gemini/Claude 调度 Codex 干活、官方与第三方 Provider 跨服务协同 |
 
 ### 全对称协作矩阵（绝不向 AGY / Claude 内部 server 注入消息）
 
@@ -87,9 +86,9 @@
 
 这套工具的核心设计原则是**「零宿主侵入、零安全风险、零轮询浪费、文件数恒定 O(1)」**：
 
-- **零侵入后台等待模型**：AGY、Claude 或 Codex 都不需要修改任何宿主插件或内部协议，只需用自己内置的后台 shell 工具挂起一条 `cpr wait ...` 命令。在 Linux / macOS 上由 POSIX `AF_UNIX SOCK_DGRAM` 门铃阻塞唤醒（零 CPU 轮询，Windows 自动降级 stat 轮询）；在 Codex 线程侧则直连 WebSocket JSON-RPC 事件流，并可把 **跨 Provider N 条线程 + 语义 marker（仅扫 `agentMessage` 且跳过代码块）+ 多个 inbox 频道** 合并进同一个后台进程。
+- **零侵入后台等待模型**：AGY、Claude 或 Codex 都不需要修改任何宿主插件或内部协议，只需用自己内置的后台 shell 工具挂起一条 `hmux wait ...` 命令。在 Linux / macOS 上由 POSIX `AF_UNIX SOCK_DGRAM` 门铃阻塞唤醒（零 CPU 轮询，Windows 自动降级 stat 轮询）；在 Codex 线程侧则直连 WebSocket JSON-RPC 事件流，并可把 **跨 Provider N 条线程 + 语义 marker（仅扫 `agentMessage` 且跳过代码块）+ 多个 inbox 频道** 合并进同一个后台进程。
 - **不丢不错的状态提交顺序**：每个监听方持有唯一 `--consumer` 的非阻塞独占租约锁（重复监听立即退出 `2`）。事件触发时，进程**先将全部就绪事件以结构化 JSON 输出并 `flush stdout` 唤醒宿主 Agent，随后才原子推进 `cursors/<consumer>.json` 磁盘位点**，并自动对粘性异常去重，重启也不漏信、不死循环。
-- **单表 4 文件与中立共享目录**：每个项目的 `mail/<scope>/` 永远只包含 `messages.jsonl`、`acks.jsonl`、`readers.json`、`.lock` 4 个文件；`mail` 正文限 64 KiB、`inbox` 事件限 16 KiB（大报告统一通过 `--ref` / `--details-path` 传路径）。通过 `cpr config set --state-dir` 可将状态收敛至任意中立目录，纯 Layer 2 使用**完全不创建或写入 `~/.codex`**。
+- **单表 4 文件与中立共享目录**：每个项目的 `mail/<scope>/` 永远只包含 `messages.jsonl`、`acks.jsonl`、`readers.json`、`.lock` 4 个文件；`mail` 正文限 64 KiB、`inbox` 事件限 16 KiB（大报告统一通过 `--ref` / `--details-path` 传路径）。通过 `hmux config set --state-dir` 可将状态收敛至任意中立目录，纯 Layer 2 使用**完全不创建或写入 `~/.codex`**。
 
 完整设计见 [docs/architecture.md](docs/architecture.md) 与 [docs/messaging.md](docs/messaging.md)。
 
@@ -103,7 +102,7 @@
 
 默认单机体验 100% 不变（省略 `--node` 即为本机）。当需要跨机器或跨 **Linux / macOS / Windows** 异构协作时，按需启用多机能力，依然保持**零常驻转发守护进程、零开放监听端口**：
 
-- **四层正交模型**：清晰区分 **运行机器 (`node`)**、**Codex 服务端 (`provider`)**、**Agent 类型 (`harness`)** 与 **会话实例 vs 逻辑地址**，通过 `cpr node inventory --node all --format text` 一键定位全集群对象与在线状态（无心跳线程的 `presence` 三级状态：`armed` / `recent` / `stale`）。
+- **四层正交模型**：清晰区分 **运行机器 (`node`)**、**Codex 服务端 (`provider`)**、**Agent 类型 (`harness`)** 与 **会话实例 vs 逻辑地址**，通过 `hmux node inventory --node all --format text` 一键定位全集群对象与在线状态（无心跳线程的 `presence` 三级状态：`armed` / `recent` / `stale`）。
 - **对象归属 + 自动路由**：Layer 1（Codex 线程）永远归属具体 `node` 走 SSH；Layer 2（`mail` / `inbox` / `presence`）归属逻辑 `bus`——有可靠共享盘（CephFS / NFSv4）时自动直读写 `busDir`（POSIX `fcntl` 锁 + 混合唤醒），无共享盘或跨 OS 时统一走 SSH JSON-RPC 信封（强制 UTF-8、无远端 shell 拼接、Windows 自动跳过 `ControlMaster`）。
 - **两阶段跨机多路 `wait`**：远端 `wait` 以 `peek` 模式返回 `commitToken`，本地先 `flush stdout` 再发 `commit`（at-least-once + 事件 ID 去重），并通过跨平台 `stdin` EOF 监听在断连时即刻清理远端进程；SSH 断流（退出码 `255`）对写操作明确回报 `delivery_unknown`（退出码 `7`）以便按原 `requestId` 安全重试。
 
@@ -119,10 +118,10 @@
 
 ```bash
 # 低噪音检查未读（回显解析后的 scope 与存储路径，并自动注册身份）
-cpr mail check --as perf-data --scope myproj --format text
+hmux mail check --as perf-data --scope myproj --format text
 
 # 定向或多收件人写信（首次出现的新收件人须带 --new 防拼写丢信）
-cpr mail send --as perf-data --scope myproj \
+hmux mail send --as perf-data --scope myproj \
   --to main --to algo-core --new \
   --subject "阶段 1 方案冻结" \
   --body "已冻结于 commit abc123，详见附带路径。" \
@@ -130,18 +129,18 @@ cpr mail send --as perf-data --scope myproj \
   --request-id freeze-v1
 
 # 全员广播（每位读者独立追踪未读与签收状态，互不干扰）
-cpr mail send --as main --scope myproj --broadcast \
+hmux mail send --as main --scope myproj --broadcast \
   --subject "SDK v2 切换通知" --body "请各协作会话切至新版本。"
 
 # 只读查看全文、全部回执与回复链（绝不产生已读副作用）
-cpr mail read --id m-1 --scope myproj --format md
+hmux mail read --id m-1 --scope myproj --format md
 
 # 回复（默认仅回原发件人并自动补 "Re: ..."；群回显式加 --reply-all）
-cpr mail send --as algo-core --scope myproj --in-reply-to m-1 --body "已核收，开始接入。"
+hmux mail send --as algo-core --scope myproj --in-reply-to m-1 --body "已核收，开始接入。"
 
 # 单条签收，或按已审 seq 安全批量签收（不误吞期间新到信件）
-cpr mail ack --as algo-core --scope myproj --id m-1 --note "已接入阶段 2"
-cpr mail ack --as algo-core --scope myproj --through 2 --broadcast-only
+hmux mail ack --as algo-core --scope myproj --id m-1 --note "已接入阶段 2"
+hmux mail ack --as algo-core --scope myproj --through 2 --broadcast-only
 ```
 
 若某封 `blocking` 阻塞信件需要同时叫醒在线监听者，在 `mail send` 上附加 `--notify-inbox CHANNEL`：系统严格先落盘并 `fsync` 信件，再推轻量指针（`mailId / scope / from / to / priority / subject`）敲响门铃。
@@ -150,16 +149,16 @@ cpr mail ack --as algo-core --scope myproj --through 2 --broadcast-only
 
 ```bash
 # 接收方挂起零轮询后台门铃（纯 inbox，零 Codex 依赖）
-cpr wait --inbox coord --inbox-kind blocked --inbox-kind milestone --inbox-kind mail \
+hmux wait --inbox coord --inbox-kind blocked --inbox-kind milestone --inbox-kind mail \
   --consumer agy-main --timeout 3600
 
 # 任意 Agent 或脚本推送轻量结构化事件（<= 16 KiB；大文件走 --details-path）
-cpr inbox push --as perf-data --channel coord \
+hmux inbox push --as perf-data --channel coord \
   --kind milestone --summary "阶段 2 完成" --details-path /abs/path/report.md --request-id ev-1
 
 # 将跨 Provider N 条 Codex 线程 + 语义 marker + inbox 合并进同一个后台 wait
-cpr --external --as Antigravity send --thread THREAD_A --message "开始阶段 1" --consumer agy-main --request-id req-1
-cpr --external wait \
+hmux --external --as Antigravity send --thread THREAD_A --message "开始阶段 1" --consumer agy-main --request-id req-1
+hmux --external wait \
   --thread THREAD_A --thread THREAD_B \
   --inbox coord --inbox-kind blocked --inbox-kind mail \
   --wake-on-marker "::cpr:escalate" --wake-on-marker "::cpr:done" \
@@ -170,31 +169,31 @@ cpr --external wait \
 
 ```bash
 # 检查版本、状态目录、邮箱 scope 与各 Provider 服务存活状态
-cpr doctor
+hmux doctor
 
 # 前台保留官方订阅的 Codex App，同时在后台第三方 Provider 上拉起隔离线程
-cpr create --provider my-provider --title "Stage 2 Audit" --cwd /abs/project \
+hmux create --provider my-provider --title "Stage 2 Audit" --cwd /abs/project \
   --model gpt-6.2-sol --effort high --context-window 100000 --request-id create-1
 
 # 外部 Agent（Gemini / Claude）带来源归属发指令并等待终态回复
-cpr --external --as Antigravity send --thread THREAD_ID \
+hmux --external --as Antigravity send --thread THREAD_ID \
   --message-file /abs/path/brief.txt --mode followup --wait --request-id send-1
 
 # 跨 Provider 派单并在完成后自动把结果回传给官方 App 里的主控线程
-cpr send --thread WORK_THREAD --message "请完成阶段 2 核验" \
+hmux send --thread WORK_THREAD --message "请完成阶段 2 核验" \
   --reply-to OFFICIAL_LEAD_THREAD --request-id dispatch-1
 ```
 
 ### 4. 配置中立共享目录与定期瘦身
 
 ```bash
-# 一次持久化中立共享目录（写入 ~/.config/cpr/config.json，零污染各 Agent home）
-cpr config set --state-dir ~/.local/share/agent-bus
-cpr config show --format text
+# 一次持久化中立共享目录（写入 ~/.config/hmux/config.json，零污染各 Agent home）
+hmux config set --state-dir ~/.local/share/agent-bus
+hmux config show --format text
 
 # 预览并清理过期回执/日志（自动跳过活跃锁与存活 PID，绝不触碰 mail/ 与 cursors/）
-cpr gc --dry-run --format text
-cpr gc --max-age-days 14 --format text
+hmux gc --dry-run --format text
+hmux gc --max-age-days 14 --format text
 ```
 
 ---
@@ -203,28 +202,7 @@ cpr gc --max-age-days 14 --format text
 
 ### 方式一：从 GitHub Release 直接下载便携包安装（推荐，无需 `git clone`）
 
-前往 [GitHub Releases](https://github.com/xukp20/codex-provider-runtime/releases) 获取最新版本，或直接运行：
-
-```bash
-# Linux / macOS（一键安装到 Codex、Claude 与 Gemini/AGY）
-curl -fsSL https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.tar.gz -o /tmp/cpr.tar.gz
-tar -xzf /tmp/cpr.tar.gz -C /tmp
-python3 /tmp/codex-provider-runtime-v0.4.1/scripts/install.py --target both --external-home ~/.gemini/config
-```
-
-```powershell
-# Windows PowerShell（一键安装到 Codex、Claude 与 Windows AGY）
-$zip = "$env:TEMP\cpr.zip"; $dir = "$env:TEMP\cpr-bundle"
-Invoke-WebRequest "https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.zip" -OutFile $zip
-Expand-Archive $zip $dir -Force
-python "$dir\codex-provider-runtime-v0.4.1\scripts\install.py" --target both --external-home "$env:USERPROFILE\.gemini\config"
-```
-
-仅需安装 `cpr` 命令行工具（不含 Skill 软链）也可以直接用 `pip` 安装 Release 中的 `.whl` 包：
-
-```bash
-pip install https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex_provider_runtime-0.4.1-py3-none-any.whl
-```
+从 [GitHub Releases](https://github.com/xukp20/codex-provider-runtime/releases) 下载对应的 tar.gz 或 zip，解压后在解压目录运行 `python scripts/install.py --target both`。Gemini/AGY 可以追加 `--external-home ~/.gemini/config`。仅需 CLI 时，下载 wheel 并执行 `python -m pip install <wheel-file>`。
 
 ### 方式二：从源码仓库安装
 
@@ -238,7 +216,7 @@ python scripts/install.py \
   --python /path/to/python3
 
 # 验收已安装版本与状态
-python -I -B ~/.codex/tool-sources/codex-provider-runtime/scripts/run.py doctor
+python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py doctor
 ```
 
 ---
@@ -271,7 +249,7 @@ python -I -B ~/.codex/tool-sources/codex-provider-runtime/scripts/run.py doctor
 pytest -v tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py tests/test_multi_node.py
 
 # 运行完整套件（含原生 Codex 二进制 Mock App Server 端到端测试）
-CPR_TEST_BINARY=/path/to/codex pytest -v
+HMUX_TEST_BINARY=/path/to/codex pytest -v
 ```
 
 | 退出码 | 含义 |
@@ -288,7 +266,7 @@ CPR_TEST_BINARY=/path/to/codex pytest -v
 
 - **Python**：`3.11+`
 - **系统**：Linux / macOS（原生 `AF_UNIX SOCK_DGRAM` 门铃 + 直连 WebSocket RPC）、Windows（stat 轮询降级 + 原生 Codex 字节代理传输 + ACL 私有 socket 目录）
-- **向后兼容**：完整保留 `cpr` 入口、`--sender` 别名、单线 `wait` 返回结构与退出码，以及全部既有技能名，从 v0.1 / v0.2 无缝升级。
+- **向后兼容**：保留 `cpr` 入口、`--sender` 别名、单线 `wait` 返回结构与退出码。原生子代理分工使用独立安装的 `codex-delegation` 技能。
 
 ---
 

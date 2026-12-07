@@ -1,6 +1,6 @@
 # Multi-Node & Heterogeneous Collaboration Guide
 
-`codex-provider-runtime` (`cpr`) preserves its **zero-daemon single-machine architecture** by default. Multi-machine support is strictly opt-in and built around three principles:
+`harness-mux` (`hmux`) preserves its **zero-daemon single-machine architecture** by default. Multi-machine support is strictly opt-in and built around three principles:
 
 1. **Zero persistent broker daemons**: cross-machine traffic runs over your existing secure OpenSSH configuration (`~/.ssh/config`, keys, `ProxyJump`, or Tailscale SSH), with no open listening ports and no custom authentication layer.
 2. **Object ownership + automatic routing**: you never have to guess whether to route via SSH or a shared filesystem.
@@ -10,7 +10,7 @@
 
 ## 1. Four-Layer Entity Model
 
-To keep multi-machine setups unambiguous, `cpr` distinguishes four orthogonal layers:
+To keep multi-machine setups unambiguous, `hmux` distinguishes four orthogonal layers:
 
 | Layer | Identifier | Scope & Ownership |
 | :--- | :--- | :--- |
@@ -41,22 +41,22 @@ To keep multi-machine setups unambiguous, `cpr` distinguishes four orthogonal la
 
 Prerequisites:
 - Passwordless SSH already works (`ssh <target> ...`) using your normal `~/.ssh/config` and `known_hosts`.
-- `cpr` is installed on the remote node (or available via `python3 /abs/path/to/scripts/run.py`).
+- Install `hmux` on the remote node. With the default bootstrap, a shell command lookup failure falls back to `cpr` for nodes still running the previous release. Use `--remote-command` for a custom launcher. Existing `--remote-cpr` flags and `remoteCpr` config keys are still accepted, with `remoteCommand` taking precedence when both keys are present.
 
 ```bash
-# Register a Linux/macOS node (auto-probes remote OS & cpr path if --remote-cpr is omitted)
+# Register a Linux/macOS node with a custom launcher
 python scripts/run.py node add cpu05 --ssh cpu05.internal \
-  --remote-cpr "python3 /abs/path/to/codex-provider-runtime/scripts/run.py"
+  --remote-command "python3 /abs/path/to/harness-mux/scripts/run.py"
 
 # Optional: bind a specific isolated CODEX_HOME on the remote node
 python scripts/run.py node add cpu05 --ssh cpu05.internal \
-  --remote-cpr "python3 /abs/path/to/codex-provider-runtime/scripts/run.py" \
+  --remote-command "python3 /abs/path/to/harness-mux/scripts/run.py" \
   --codex-home /home/user/.codex-node5
 
 # Register a Windows node (via OpenSSH Server or SSH ReverseForward alias)
 python scripts/run.py node add win-pc --ssh my-win \
   --remote-os windows \
-  --remote-cpr "python C:/Users/alice/.codex/tool-sources/codex-provider-runtime/scripts/run.py"
+  --remote-command "python C:/Users/alice/.codex/tool-sources/harness-mux/scripts/run.py"
 
 # Verify connectivity, protocol handshake, clock skew, and Codex status
 python scripts/run.py node doctor cpu05
@@ -75,13 +75,13 @@ python scripts/run.py config set --node-id cpu05 --bus cluster-a --bus-dir /ceph
 
 # Record the peer's matching bus name so Layer 2 commands automatically use local busDir
 python scripts/run.py node add cpu05 --ssh cpu05.internal --bus cluster-a \
-  --remote-cpr "python3 /abs/path/to/scripts/run.py"
+  --remote-command "python3 /abs/path/to/scripts/run.py"
 
 # Verify cross-node POSIX locking and hybrid wake before relying on shared bus
 python scripts/run.py node doctor cpu05 --bus
 ```
 
-> **NEVER share `$CODEX_HOME` across active hosts.** Codex session rollouts, SQLite indices, and auth refreshes are not safe for concurrent multi-host writes. `cpr doctor` flags network-mounted `$CODEX_HOME` paths as an error.
+> **NEVER share `$CODEX_HOME` across active hosts.** Codex session rollouts, SQLite indices, and auth refreshes are not safe for concurrent multi-host writes. `hmux doctor` flags network-mounted `$CODEX_HOME` paths as an error.
 > **Unsupported for shared `busDir`**: SMB/CIFS, generic FUSE mounts, or NFSv3 without cross-host POSIX record locking. Use SSH transport instead.
 
 ---
@@ -115,19 +115,19 @@ python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:c
 
 ## 5. Wire Protocol & Delivery Semantics
 
-- **Envelope (`cpr rpc`)**: Single UTF-8 JSON line on `stdin`:
+- **Envelope (`hmux rpc`)**: Single UTF-8 JSON line on `stdin`:
   `{"protoVersion": 1, "op": "...", "args": {...}, "requestId": "...", "sender": "...", "originNode": "...", "external": false, "exitOnStdinEof": false}`.
   Response is a single ASCII-safe JSON object on `stdout`.
 - **Two-phase remote `wait` (`peek` + `commit`)**:
   - Remote `wait` runs in `peek` mode and returns `{..., "commitToken": "..."}` without advancing the remote consumer cursor prematurely.
-  - Local `cpr wait` prints and flushes `stdout` first, then calls `commit` with `commitToken` on the winning node and cancels sibling waits by closing their SSH `stdin`.
+  - Local `hmux wait` prints and flushes `stdout` first, then calls `commit` with `commitToken` on the winning node and cancels sibling waits by closing their SSH `stdin`.
   - Cross-node delivery semantics are explicitly **at-least-once** with event ID deduplication.
 - **Disconnect cleanup & epoch leases**:
   - Remote `wait` watches `stdin` EOF via a lightweight daemon thread (identical on Linux, macOS, and Windows), immediately releasing doorbells and leases when SSH closes.
   - Consumer leases carry `{consumer, epoch, node, pid}` so a reconnecting caller with a higher epoch can preempt a stale lease left behind by a half-open network partition.
 - **Uncertain transport (`delivery_unknown`)**:
   - Mutating commands always generate `requestId` locally before transport.
-  - If SSH fails with exit `255` (connection lost mid-flight), `cpr` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can inspect or safely retry with the **same** `requestId`.
+  - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can inspect or safely retry with the **same** `requestId`.
 - **Asymmetric networks (e.g., Windows/Mac laptop -> Linux server)**:
   - Remote nodes never SSH back to the caller. Replies are written to a bus reachable by the responder, and the initiating laptop pulls or runs cross-node `wait` over its outbound SSH connection.
 
@@ -135,13 +135,13 @@ python scripts/run.py wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:c
 
 ## 6. Daemon-Free Presence (`presence/`)
 
-Because `cpr wait` exits immediately on delivery, checking local `ibx-*.sock` alone misclassifies busy agents as offline. Each `cpr` command and `wait` arm/disarm opportunistically updates `<busDir>/presence/<instance_hash>.json` (zero heartbeat daemon):
+Because `hmux wait` exits immediately on delivery, checking local `ibx-*.sock` alone misclassifies busy agents as offline. Each `hmux` command and `wait` arm/disarm opportunistically updates `<busDir>/presence/<instance_hash>.json` (zero heartbeat daemon):
 
 - Fields: `agent` (logical address), `instanceId`, `node`, `harness`, `pid`, `bootTime` (cross-platform via `psutil.boot_time()`), `channels`, `armed`, `lastSeen`, `ttl`.
 - Derived states:
   - `armed`: actively listening (`armed=true`, process/boot verified locally or within TTL remotely);
   - `recent`: active within `ttl` (default 300s);
-  - `stale`: older than `ttl` (pruned by `cpr gc`).
+  - `stale`: older than `ttl` (pruned by `hmux gc`).
 
 ---
 
@@ -152,6 +152,6 @@ Because `cpr wait` exits immediately on delivery, checking local `ibx-*.sock` al
 3. **No shell interpolation**: User payloads never enter the remote command line; only the fixed `rpc` bootstrap runs on the remote host.
 4. **Windows/macOS/Linux hardening**:
    - `ControlMaster=auto` is enabled automatically on POSIX clients and skipped cleanly on Windows (`ssh.exe`).
-   - `cpr rpc` forces UTF-8 stdio regardless of Windows codepage.
-   - Non-interactive SSH never depends on `.bashrc`/`.zshrc` `PATH` once `remoteCpr` is recorded.
+   - `hmux rpc` forces UTF-8 stdio regardless of Windows codepage.
+   - Non-interactive SSH never depends on `.bashrc`/`.zshrc` `PATH` when `remoteCommand` uses an absolute launcher path.
 5. **Attribution preserved across hops**: Remote `--external` writes automatically tag sender attribution with `@<originNode>` when not already host-qualified.

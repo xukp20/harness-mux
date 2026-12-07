@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to `codex-provider-runtime` (`cpr`) are documented in this file.
+All notable changes to `harness-mux` (formerly `codex-provider-runtime`) are documented in this file.
+
+## [0.5.0] - 2026-12-07
+
+- Renamed the package, install tree, and main CLI to `harness-mux`, `tool-sources/harness-mux`, and `hmux`.
+- Kept the `cpr` entry point, legacy environment variables and config, and SSH fallback for older nodes.
+- Added neutral default state for new users, in-place legacy state discovery, and an explicit error when both default directories contain data.
+- Moved `codex-delegation` to an independent skill and limited the Codex install to `agent-mailbox` and `codex-provider-tasks`.
 
 ## [0.4.2] - 2026-12-07
 

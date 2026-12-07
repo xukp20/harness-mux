@@ -983,7 +983,7 @@ class Tasks:
             env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(source_root/"src"), str(source_root/"runtime-deps")])}
             try:
                 with path.with_suffix(".log").open("ab") as log:
-                    process = subprocess.Popen([sys.executable, "-m", "codex_provider_runtime.cli", "_watch", str(path)],
+                    process = subprocess.Popen([sys.executable, "-m", "harness_mux.cli", "_watch", str(path)],
                         env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
             except (OSError, ValueError) as error:
                 atomic_json(path, {**job, "state": "failed", "launchFailed": True, "error": str(error)})

@@ -3,12 +3,12 @@
 Run `python scripts/run.py` from the runtime root, or use the absolute path to that script from another working directory. It imports the shared CLI from `src`; choose the installed Python environment containing the project's dependencies. Global options precede the command:
 
 ```text
-cpr [--home PATH] [--state-dir PATH] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
+hmux [--config-file PATH] [--home PATH] [--state-dir PATH] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
 ```
 
-`cpr` is the installed entry point for the same implementation. For detailed documentation of Layer 2 symmetric messaging (`mail`, `inbox`, `gc`), see [messaging](messaging.md). For dual-layer architecture, disk layout, and safety boundaries, see [architecture](architecture.md).
+`hmux` is the installed entry point. The `cpr` command and `python -m codex_provider_runtime.cli` remain compatible. For detailed documentation of Layer 2 symmetric messaging (`mail`, `inbox`, `gc`), see [messaging](messaging.md). For dual-layer architecture, disk layout, and safety boundaries, see [architecture](architecture.md).
 
-On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to `CODEX_HOME` or `~/.codex`. `--state-dir` (or `CPR_STATE_DIR`) overrides the persistent runtime state root (default `$CODEX_HOME/provider-runtime`). `--as` (or `CPR_AGENT`, alias `--sender`) sets symmetric agent identity; conflicting explicit `--as` and `--sender` values exit `2`. Provider IDs and authentication come from native Codex configuration and its environment. Never put credential values in command arguments or messages.
+On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to `CODEX_HOME` or `~/.codex`. `--state-dir` (or `HMUX_STATE_DIR`) overrides the persistent runtime state root. `--as` (or `HMUX_AGENT`, alias `--sender`) sets symmetric agent identity; conflicting explicit `--as` and `--sender` values exit `2`. Provider IDs and authentication come from native Codex configuration and its environment. Never put credential values in command arguments or messages.
 
 Pure Layer 2 commands (`mail`, `inbox`, `gc`, and inbox-only `wait`) require **no Codex binary**.
 
@@ -111,12 +111,12 @@ Key behaviors in multi-target mode:
 
 - **Unified event delivery**: returns exit `0` with `status: "events"`, `worst` (`info` | `warning` | `error`), `events` (all ready events drained together), `threads` (status snapshot), and `cursor`. Non-zero exits are reserved for `wait` itself (`5` timeout, `2` usage/consumer conflict, `1` runtime error, `130` interrupted).
 - **Semantic markers (`--wake-on-marker`)**: scans only `agentMessage` items (never `userMessage`, `reasoning`, or command output) during active turns and at turn completion. Default `--marker-match line` matches markers at line start outside Markdown code fences (recommended prefix `::cpr:...`, e.g. `::cpr:escalate`); pass `--marker-match substring` for plain substring matching. Normal marker-less turn completions do not wake, while `failed`, `interrupted`, `waitingForInput`, and sustained endpoint disconnects always wake immediately.
-- **Persistent consumer cursor (`--consumer NAME`)**: stored under `$CODEX_HOME/provider-runtime/cursors/` with a non-blocking lease lock (concurrent waiters on the same consumer exit `2`). On wake, JSON is flushed to stdout before atomically advancing the cursor; use `--no-advance` for read-only inspection. Sticky error states are deduplicated by state transition so re-arming never loops infinitely.
+- **Persistent consumer cursor (`--consumer NAME`)**: stored under `<stateDir>/cursors/` or `<busDir>/cursors/`, depending on the wait target with a non-blocking lease lock (concurrent waiters on the same consumer exit `2`). On wake, JSON is flushed to stdout before atomically advancing the cursor; use `--no-advance` for read-only inspection. Sticky error states are deduplicated by state transition so re-arming never loops infinitely.
 - **Idle watchdog (`--idle-timeout SECONDS`)**: optionally emits `thread_idle_timeout` if a watched thread stays continuously idle without starting a new turn.
 
 ### Inbox commands
 
-Append-only JSONL channels live under `$CODEX_HOME/provider-runtime/inboxes/` with `FileLock` serialization, monotonic high-watermark sequence numbers, and zero-polling `AF_UNIX` DGRAM doorbells on Linux/POSIX (automatic stat-polling fallback on Windows):
+Append-only JSONL channels live under `<busDir>/inboxes/` with `FileLock` serialization, monotonic high-watermark sequence numbers, and zero-polling `AF_UNIX` DGRAM doorbells on Linux/POSIX (automatic stat-polling fallback on Windows):
 
 ```bash
 # Push a mid-turn structured escalation (external callers must include --as or --sender)
@@ -133,9 +133,15 @@ Ignored kinds (such as `progress` heartbeats when waiting with `--inbox-kind blo
 
 ## Offline pull-only mail, custom state directory, and state GC
 
-To configure a clean shared state directory outside agent homes across all local agents without repeating `--state-dir` or shell env vars, use `cpr config show`, `cpr config set --state-dir <DIR>`, or `cpr config unset --state-dir` (persisted in `~/.config/cpr/config.json` / `%APPDATA%\cpr\config.json`, overridable via `CPR_CONFIG_FILE`, or set during installation with `scripts/install.py --state-dir <DIR>`).
+### Persistent configuration
 
-For full details and examples of `cpr mail send|check|list|read|ack` (scoped single-table JSONL storage, per-reader broadcast acks, typo guards, `--notify-inbox` bridging, `--format text|md`) and `cpr gc` (safe cleanup of expired `receipts/` and `watches/` plus optional inbox trimming), see [messaging](messaging.md).
+Use `hmux config show`, `hmux config set --state-dir <DIR>`, or `hmux config unset --state-dir` to manage the user config at `~/.config/hmux/config.json` (`$XDG_CONFIG_HOME/hmux/config.json` when set, or `%APPDATA%\hmux\config.json` on Windows). Override it with `hmux --config-file <FILE> COMMAND` or `HMUX_CONFIG_FILE`. The installer accepts `--state-dir` and `--config-file` as well.
+
+When the primary config is absent and no `--config-file` was passed, Harness Mux reads the legacy `cpr/config.json` in the same config base. `config show` reports the write destination in `configFile` and the file actually read in `configSource`, with `legacyFallback` set for a legacy read. The first write copies all effective configuration fields to the destination before applying the edit. If `config unset` removes the last field while the old file is present, it reports `legacyConfigPresent: true`.
+
+Each `HMUX_*` setting takes precedence over its `CPR_*` alias. The state directory resolves from `--state-dir`, environment, explicit `--home` (`<home>/provider-runtime`), configured `stateDir`, then default detection. New state goes to `$XDG_STATE_HOME/harness-mux` or `~/.local/share/harness-mux` on POSIX, and `%LOCALAPPDATA%\harness-mux` on Windows. An existing `$CODEX_HOME/provider-runtime` with data is reused when it is the only populated default. If both contain data, select a state directory with `--state-dir` or `hmux config set --state-dir`. The bus directory resolves from `--bus-dir`, environment, configured `busDir` when neither `--home` nor `--state-dir` was passed, then the effective state directory.
+
+For full details and examples of `hmux mail send|check|list|read|ack` (scoped single-table JSONL storage, per-reader broadcast acks, typo guards, `--notify-inbox` bridging, `--format text|md`) and `hmux gc` (safe cleanup of expired `receipts/` and `watches/` plus optional inbox trimming), see [messaging](messaging.md).
 
 ## Reply delivery
 
@@ -163,4 +169,4 @@ Read-only operations do not require identity attribution. Mutating operations re
 
 ## Native delegation
 
-For a native subagent assignment, read `CODEX_HOME/codex-delegation/division.md`, or the bundled [default division](../skills/codex-delegation/references/division.md) if that override is absent. Ordinary task operations do not need this reference. Pass supported model and effort fields directly to `spawn_agent`; there is no profile apply step or global provider routing mode.
+For a native subagent assignment, use the independently installed `codex-delegation` skill. Read `$CODEX_HOME/codex-delegation/division.md` if present, or use the default division shipped with that skill. Ordinary task operations do not need this reference. Pass supported model and effort fields directly to `spawn_agent`; there is no profile apply step or global provider routing mode.

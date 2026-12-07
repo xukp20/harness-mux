@@ -13,6 +13,7 @@ import uuid
 
 import psutil
 
+from .compat import env_get
 from .state import FileLock, atomic_json, key, read_json
 
 
@@ -21,7 +22,7 @@ VALID_HARNESSES = frozenset({"codex", "claude", "gemini", "script"})
 
 
 def infer_harness(explicit: str | None = None) -> str:
-    raw = (explicit or os.environ.get("CPR_HARNESS") or "").strip().lower()
+    raw = (explicit or env_get("HMUX_HARNESS") or "").strip().lower()
     if raw in VALID_HARNESSES:
         return raw
     if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SANDBOX"):
@@ -36,7 +37,7 @@ def infer_harness(explicit: str | None = None) -> str:
 def infer_instance_id(harness: str, node_id: str, explicit: str | None = None) -> str:
     raw = (
         explicit
-        or os.environ.get("CPR_INSTANCE_ID")
+        or env_get("HMUX_INSTANCE_ID")
         or os.environ.get("CODEX_THREAD_ID")
         or os.environ.get("AGY_CONVERSATION_ID")
         or ""

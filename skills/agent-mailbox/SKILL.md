@@ -5,16 +5,18 @@ description: Symmetric local communication between any agents (Codex, Claude Cod
 
 Resolve this skill's actual directory, following its installed symlink, then ascend two directories to the runtime root. Invoke `python RUNTIME_ROOT/scripts/run.py` (no Codex binary is required for `mail`, `inbox`, `gc`, or inbox-only `wait`). Read [messaging](../../docs/messaging.md) for full flag details.
 
+The installed CLI is `hmux`. The `cpr` alias remains compatible.
+
 ## Choose the Right Primitive
 
-- **Offline pull-only `mail`** (zero interruption): handoffs, requests, decisions, and announcements. Messages persist in one single-table scoped store (`$CODEX_HOME/provider-runtime/mail/<scope>/`), with independent per-reader `ack` for both direct mail and broadcasts.
+- **Offline pull-only `mail`** (zero interruption): handoffs, requests, decisions, and announcements. Messages persist in one single-table scoped store (`<busDir>/mail/<scope>/`), with independent per-reader `ack` for both direct mail and broadcasts.
 - **Online receiver-armed `inbox` + `wait --inbox`** (immediate wakeup): real-time milestones, blockers, or escalations. The receiver arms a background `wait --inbox CHANNEL --consumer NAME` process backed by a zero-polling `AF_UNIX` doorbell; senders never inject messages into AGY or Claude servers.
 
 ## Identity & Scope
 
-- Identify yourself symmetrically with `--as NAME` (or set `CPR_AGENT=NAME`; `--sender` is accepted as an alias, and conflicting values fail with exit `2`).
-- Isolate each project with `--scope PROJECT` (or `CPR_SCOPE=PROJECT`, default `default`). Check the `scope` and `storePath` echoed by `mail check` / `mail list` to avoid mismatched environments.
-- State directory defaults to `$CODEX_HOME/provider-runtime`; inspect or persist a custom shared directory outside agent homes with `config show` / `config set --state-dir DIR` / `config unset --state-dir` (precedence: `--state-dir` > `CPR_STATE_DIR` > `--home` > `~/.config/cpr/config.json` > default).
+- Identify yourself symmetrically with `--as NAME` (or set `HMUX_AGENT=NAME`; `--sender` is accepted as an alias, and conflicting values fail with exit `2`).
+- Isolate each project with `--scope PROJECT` (or `HMUX_SCOPE=PROJECT`, default `default`). Check the `scope` and `storePath` echoed by `mail check` / `mail list` to avoid mismatched environments.
+- Use `config show` to check `effectiveStateDir` and `effectiveBusDir`. Use `config set --state-dir DIR` to persist an explicit shared state directory. For new installs, state defaults to a neutral user directory. Existing legacy state is reused in place. Each `HMUX_*` environment setting takes precedence over its `CPR_*` alias.
 
 ## Offline Mail Workflow
 

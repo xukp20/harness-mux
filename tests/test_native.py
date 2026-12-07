@@ -1,6 +1,6 @@
 """Black-box acceptance against the native daemon and a local fake Responses API.
 
-Run explicitly with CPR_TEST_BINARY=/path/to/codex pytest -q tests/test_native.py.
+Run explicitly with HMUX_TEST_BINARY=/path/to/codex pytest -q tests/test_native.py.
 No test uses the caller's CODEX_HOME, App socket, or real provider credentials.
 """
 import json
@@ -16,11 +16,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'experiments'))
 from mock_responses import MockResponses
+from harness_mux.compat import env_get
 from codex_provider_runtime.runtime import private_socket_directory
 
 
-BINARY = os.environ.get('CPR_TEST_BINARY')
-pytestmark = pytest.mark.skipif(not BINARY, reason='Set CPR_TEST_BINARY for isolated native acceptance')
+BINARY = env_get("HMUX_TEST_BINARY")
+pytestmark = pytest.mark.skipif(not BINARY, reason='Set HMUX_TEST_BINARY for isolated native acceptance')
 
 
 class NativeFixture:

@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .compat import get_remote_command
 from .config import ConfigUsageError, resolve_state_dir, validate_node_name
 
 
@@ -13,7 +14,7 @@ class NodeSpec:
     name: str
     transport: str = "ssh"
     target: str = ""
-    remote_cpr: str | list[str] | None = None
+    remote_command: str | list[str] | None = None
     remote_os: str = "auto"
     bus: str | None = None
     codex_home: str | None = None
@@ -28,7 +29,7 @@ class NodeSpec:
             name=name,
             transport=str(raw.get("transport") or "ssh"),
             target=str(raw.get("target") or ""),
-            remote_cpr=raw.get("remoteCpr"),
+            remote_command=get_remote_command(raw),
             remote_os=str(raw.get("remoteOs") or "auto"),
             bus=raw.get("bus"),
             codex_home=raw.get("codexHome"),
@@ -45,8 +46,8 @@ class NodeSpec:
             "target": self.target,
             "remoteOs": self.remote_os,
         }
-        if self.remote_cpr is not None:
-            out["remoteCpr"] = self.remote_cpr
+        if self.remote_command is not None:
+            out["remoteCommand"] = self.remote_command
         if self.bus is not None:
             out["bus"] = self.bus
         if self.codex_home is not None:
@@ -170,7 +171,7 @@ def format_node_list_text(data: dict[str, Any]) -> str:
     ]
     nodes = data.get("nodes") or []
     if not nodes:
-        lines.append("(no remote nodes configured; add one with `cpr node add <name> --ssh <target>`)")
+        lines.append("(no remote nodes configured; add one with `hmux node add <name> --ssh <target>`)")
         return "\n".join(lines)
     for item in nodes:
         bus_part = f" | bus={item['bus']}" if item.get("bus") else ""

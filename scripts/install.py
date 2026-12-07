@@ -25,11 +25,13 @@ import tomllib
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from codex_provider_runtime.state import FileLock, atomic_json
+from harness_mux.compat import LEGACY_INSTALL_NAME as LEGACY_NAME
+from harness_mux.config import ConfigError, ConfigUsageError, load_user_config, save_state_dir, validate_state_dir
 
 
-NAME = "codex-provider-runtime"
-CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks", "codex-provider-external", "codex-delegation")
+NAME = "harness-mux"
+ALL_SKILLS = ("agent-mailbox", "codex-provider-external", "codex-provider-tasks")
+CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks")
 EXTERNAL_SKILLS = ("agent-mailbox", "codex-provider-external")
 FILES = (
     "README.md",
@@ -68,7 +70,7 @@ def remove_link(path):
 
 @contextmanager
 def install_lock(parent):
-    path = parent / ".codex-provider-runtime-install.lock"
+    path = parent / f".{LEGACY_NAME}-install.lock"
     try:
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as error:
@@ -100,8 +102,9 @@ def copy_source(source, destination):
 
     for relative in FILES:
         copy(source / relative, destination / relative)
-    copy(source / "src" / "codex_provider_runtime", destination / "src" / "codex_provider_runtime")
-    for name in CODEX_SKILLS:
+    for package in ("harness_mux", "codex_provider_runtime"):
+        copy(source / "src" / package, destination / "src" / package)
+    for name in ALL_SKILLS:
         copy(source / "skills" / name, destination / "skills" / name)
         if not (destination / "skills" / name / "SKILL.md").is_file():
             raise InstallError(f"Missing skill: {name}")
@@ -135,17 +138,33 @@ def install_dependencies(stage, python):
         raise InstallError("Vendored dependency import verification failed")
 
 
+def legacy_skill(home, name):
+    return home / "tool-sources" / LEGACY_NAME / "skills" / name
+
+
+def linked_to(link, target):
+    if link.is_symlink():
+        direct_target = Path(os.path.abspath(link.parent / os.readlink(link)))
+        return direct_target == target and link.resolve() == target.resolve()
+    return exists(link) and is_link(link) and link.resolve() == target
+
+
 def check_skill_link(home, name, target):
     link = home / "skills" / name
-    if exists(link):
-        if not is_link(link) or link.resolve() != target.resolve():
-            raise InstallError(f"Refusing to replace an unrelated skill: {link}")
+    if exists(link) and not (linked_to(link, target) or linked_to(link, legacy_skill(home, name))):
+        raise InstallError(f"Refusing to replace an unrelated skill: {link}")
     return link
+
+
+def retire_skill_link(link):
+    backup = link.with_name(".old-" + link.name + "-" + uuid.uuid4().hex)
+    os.replace(link, backup)
+    return backup
 
 
 def link_skill(home, name, target):
     link = check_skill_link(home, name, target)
-    if exists(link):
+    if linked_to(link, target):
         if not (link / "SKILL.md").is_file():
             raise InstallError(f"Existing skill link is incomplete: {link}")
         return None
@@ -164,8 +183,15 @@ def link_skill(home, name, target):
                 raise InstallError(f"Cannot create a skill symlink or junction: {link}")
         if temporary.resolve() != target.resolve() or not (temporary / "SKILL.md").is_file():
             raise InstallError(f"Skill link verification failed: {link}")
-        os.replace(temporary, link)
-        return link
+        check_skill_link(home, name, target)
+        backup = retire_skill_link(link) if exists(link) else None
+        try:
+            os.replace(temporary, link)
+        except BaseException:
+            if backup is not None:
+                os.replace(backup, link)
+            raise
+        return link, backup
     finally:
         if exists(temporary):
             remove_link(temporary)
@@ -187,54 +213,6 @@ def write_build_meta(source, stage):
     (stage / "BUILD_META.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
-def default_config_path(explicit=None):
-    if explicit is not None:
-        raw = str(explicit).strip()
-        if not raw:
-            raise InstallError("--config-file must not be empty or whitespace")
-        return Path(raw).expanduser().resolve()
-    env_path = os.environ.get("CPR_CONFIG_FILE")
-    if env_path is not None:
-        if not env_path.strip():
-            raise InstallError("CPR_CONFIG_FILE must not be empty or whitespace")
-        return Path(env_path).expanduser().resolve()
-    if os.name == "nt":
-        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    return (base / "cpr" / "config.json").expanduser().resolve()
-
-
-def validate_state_dir(raw):
-    text = str(raw).strip()
-    if not text:
-        raise InstallError("--state-dir must not be empty or whitespace")
-    resolved = Path(text).expanduser().resolve()
-    if resolved.exists() and not resolved.is_dir():
-        raise InstallError(f"--state-dir exists and is not a directory: {resolved}")
-    return resolved
-
-
-def load_existing_config(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (json.JSONDecodeError, OSError) as error:
-        raise InstallError(f"Invalid CPR config file {path}: {error}") from error
-    if not isinstance(data, dict):
-        raise InstallError(f"Invalid CPR config file {path}: expected a JSON object")
-    return data
-
-
-def write_state_dir_config(resolved_state_dir, path):
-    with FileLock(path.with_name(path.name + ".lock")):
-        data = load_existing_config(path)
-        data["stateDir"] = str(resolved_state_dir)
-        atomic_json(path, data)
-    return path
-
-
 def install(
     source,
     codex_home,
@@ -248,11 +226,12 @@ def install(
 ):
     source = Path(source).expanduser().resolve()
     resolved_state_dir = None
-    target_config_path = None
     if state_dir is not None:
-        resolved_state_dir = validate_state_dir(state_dir)
-        target_config_path = default_config_path(config_file)
-        load_existing_config(target_config_path)
+        try:
+            resolved_state_dir = validate_state_dir(state_dir)
+            load_user_config(config_file)
+        except (ConfigError, ConfigUsageError) as error:
+            raise InstallError(str(error)) from error
     selected = []
     for kind, home in (("codex", codex_home), ("claude", claude_home)):
         if target not in (kind, "both"):
@@ -274,7 +253,7 @@ def install(
             raise InstallError(f"Runtime destination must be a real directory: {destination}")
         for name in item["skills"]:
             check_skill_link(item["home"], name, destination / "skills" / name)
-    stages, activated, created_links = [], [], []
+    stages, activated, changed_links = [], [], []
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     with ExitStack() as locks:
         try:
@@ -283,7 +262,7 @@ def install(
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 locks.enter_context(install_lock(parent))
             for item in selected:
-                stage = Path(tempfile.mkdtemp(prefix=".cpr-stage-", dir=item["destination"].parent))
+                stage = Path(tempfile.mkdtemp(prefix=".hmux-stage-", dir=item["destination"].parent))
                 item["stage"] = stage
                 stages.append(stage)
                 copy_source(source, stage)
@@ -308,9 +287,14 @@ def install(
                 activated.append(item)
             for item in selected:
                 for name in item["skills"]:
-                    link = link_skill(item["home"], name, item["destination"] / "skills" / name)
-                    if link is not None:
-                        created_links.append(link)
+                    change = link_skill(item["home"], name, item["destination"] / "skills" / name)
+                    if change is not None:
+                        changed_links.append(change)
+                if item["kind"] == "codex":
+                    name = "codex-provider-external"
+                    link = item["home"] / "skills" / name
+                    if linked_to(link, legacy_skill(item["home"], name)):
+                        changed_links.append((link, retire_skill_link(link)))
             output = {
                 "installed": [{"target": item["kind"], "path": str(item["destination"]),
                                "backup": str(item["backup"]) if item["backup"] else None,
@@ -318,19 +302,26 @@ def install(
                 "dependencies": "skipped" if skip_deps else "vendored",
                 "python": str(python),
             }
-            if resolved_state_dir is not None and target_config_path is not None:
-                written = write_state_dir_config(resolved_state_dir, target_config_path)
-                output["stateDir"] = str(resolved_state_dir)
-                output["configFile"] = str(written)
-            return output
+            if resolved_state_dir is not None:
+                written = save_state_dir(resolved_state_dir, config_path=config_file)
+                output["stateDir"] = written["stateDir"]
+                output["configFile"] = written["configFile"]
         except BaseException:
-            for link in reversed(created_links):
-                remove_link(link)
+            for link, backup in reversed(changed_links):
+                if exists(link):
+                    remove_link(link)
+                if backup is not None:
+                    os.replace(backup, link)
             for item in reversed(activated):
                 os.replace(item["destination"], item["stage"])
                 if item["backup"] is not None:
                     os.replace(item["backup"], item["destination"])
             raise
+        else:
+            for _, backup in changed_links:
+                if backup is not None:
+                    remove_link(backup)
+            return output
         finally:
             for stage in stages:
                 if stage.exists():
@@ -347,8 +338,8 @@ def main(argv=None):
     parser.add_argument("--target", choices=("codex", "claude", "both", "external"), default="both")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--skip-deps", action="store_true", help="Skip vendoring; tests or externally supplied dependency environments only")
-    parser.add_argument("--state-dir", help="Persist a custom shared state directory into user CPR config (outside agent homes)")
-    parser.add_argument("--config-file", type=Path, help="Override CPR config file path used with --state-dir")
+    parser.add_argument("--state-dir", help="Persist a custom shared state directory into user Harness Mux config (outside agent homes)")
+    parser.add_argument("--config-file", type=Path, help="Override Harness Mux config file path used with --state-dir")
     args = parser.parse_args(argv)
     try:
         result = install(
@@ -364,7 +355,7 @@ def main(argv=None):
         )
         print(json.dumps(result, indent=2))
         return 0
-    except (InstallError, OSError, ValueError) as error:
+    except (InstallError, ConfigError, OSError, ValueError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}), file=sys.stderr)
         return 1
 

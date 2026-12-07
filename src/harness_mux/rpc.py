@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -17,7 +17,8 @@ from typing import Any
 import uuid
 
 from . import __version__
-from .config import ConfigUsageError, default_config_path
+from .compat import LEGACY_REMOTE_COMMAND, RUNTIME_PREFIX, env_get, external_message, hmux_command_missing
+from .config import ConfigUsageError
 from .inbox import ConsumerBusyError, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
@@ -28,8 +29,6 @@ from .transport import RpcError, TransportError
 
 
 PROTO_VERSION = 1
-DEFAULT_REMOTE_CPR_POSIX = "cpr"
-DEFAULT_REMOTE_CPR_WINDOWS = "cpr"
 
 
 class DeliveryUnknownError(RuntimeError):
@@ -67,23 +66,23 @@ class RemoteRpcError(RuntimeFailure):
 
 
 def _format_remote_command(spec: NodeSpec) -> str:
-    """Format the fixed bootstrap command `<remote_cpr> rpc` safely for POSIX or Windows remote shells.
+    """Format the fixed bootstrap command `<remote_command> rpc` safely for POSIX or Windows remote shells.
 
     No user payloads or untrusted arguments ever appear on this command line; all
     parameters travel inside the UTF-8 JSON envelope on stdin.
     """
     is_win = spec.remote_os == "windows"
-    if isinstance(spec.remote_cpr, list):
-        tokens = [*spec.remote_cpr, "rpc"]
-    elif isinstance(spec.remote_cpr, str) and spec.remote_cpr.strip():
-        raw = spec.remote_cpr.strip()
+    if isinstance(spec.remote_command, list):
+        tokens = [*spec.remote_command, "rpc"]
+    elif isinstance(spec.remote_command, str) and spec.remote_command.strip():
+        raw = spec.remote_command.strip()
         if raw.endswith(" rpc") or raw == "rpc":
             return raw
         if is_win:
             return f"{raw} rpc"
         tokens = [*shlex.split(raw), "rpc"]
     else:
-        tokens = [DEFAULT_REMOTE_CPR_WINDOWS if is_win else DEFAULT_REMOTE_CPR_POSIX, "rpc"]
+        tokens = ["hmux", "rpc"]
 
     if is_win:
         return subprocess.list2cmdline(tokens)
@@ -91,8 +90,8 @@ def _format_remote_command(spec: NodeSpec) -> str:
 
 
 def _control_path_for(spec: NodeSpec) -> str:
-    base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
-    ctrl_dir = private_dir(base / f"cpr-ssh-{os.getuid() if hasattr(os, 'getuid') else 'u'}")
+    base = Path(env_get("HMUX_RUNTIME_DIR") or tempfile.gettempdir())
+    ctrl_dir = private_dir(base / f"{RUNTIME_PREFIX}ssh-{os.getuid() if hasattr(os, 'getuid') else 'u'}")
     options = []
     for option in spec.ssh_options:
         name, value = option.split("=", 1) if "=" in option else option.split(None, 1)
@@ -204,6 +203,25 @@ class SshTransport:
             node=self.spec.name,
         )
 
+    async def _invoke(self, exchange, *, mutating: bool = False, request_id: str | None = None):
+        spec = self.spec
+        while True:
+            proc = await asyncio.create_subprocess_exec(
+                *build_ssh_argv(spec),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            result = await exchange(proc)
+            if isinstance(result, dict):
+                return result  # Wait cancelled or timed out locally.
+            stdout, stderr = result
+            returncode = int(proc.returncode or 0)
+            if spec.remote_command is None and hmux_command_missing(stdout, stderr, returncode):
+                spec = replace(spec, remote_command=LEGACY_REMOTE_COMMAND)
+                continue
+            return self._parse_response(stdout, stderr, returncode, mutating=mutating, request_id=request_id)
+
     async def call(
         self,
         op: str,
@@ -225,35 +243,25 @@ class SshTransport:
             external=external,
             exit_on_stdin_eof=False,
         )
-        argv = build_ssh_argv(self.spec)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         wire = (json.dumps(envelope, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(wire), timeout=timeout)
-        except asyncio.TimeoutError as error:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-            with suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            if mutating:
-                raise DeliveryUnknownError(
-                    f"Timed out waiting for mutating call '{op}' on node '{self.spec.name}'",
-                    node=self.spec.name,
-                    request_id=request_id,
-                ) from error
-            raise TransportError(f"RPC '{op}' timed out on node '{self.spec.name}'") from error
-        return self._parse_response(
-            stdout_bytes,
-            stderr_bytes,
-            int(proc.returncode or 0),
-            mutating=mutating,
-            request_id=request_id,
-        )
+
+        async def exchange(proc):
+            try:
+                return await asyncio.wait_for(proc.communicate(wire), timeout=timeout)
+            except asyncio.TimeoutError as error:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                if mutating:
+                    raise DeliveryUnknownError(
+                        f"Timed out waiting for mutating call '{op}' on node '{self.spec.name}'",
+                        node=self.spec.name,
+                        request_id=request_id,
+                    ) from error
+                raise TransportError(f"RPC '{op}' timed out on node '{self.spec.name}'") from error
+
+        return await self._invoke(exchange, mutating=mutating, request_id=request_id)
 
     async def call_wait(
         self,
@@ -274,17 +282,18 @@ class SshTransport:
             external=external,
             exit_on_stdin_eof=True,
         )
-        argv = build_ssh_argv(self.spec)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         wire = (json.dumps(envelope, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+        async def exchange(proc):
+            return await self._wait_exchange(proc, wire, cancel_event, timeout)
+
+        return await self._invoke(exchange)
+
+    async def _wait_exchange(self, proc, wire, cancel_event, timeout):
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        proc.stdin.write(wire)
-        await proc.stdin.drain()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            proc.stdin.write(wire)
+            await proc.stdin.drain()
 
         async def _close_remote():
             with suppress(Exception):
@@ -323,14 +332,7 @@ class SshTransport:
                 with suppress(asyncio.CancelledError):
                     await read_task
                 return {"status": "timeout", "events": []}
-            stdout_bytes, stderr_bytes = read_task.result()
-            return self._parse_response(
-                stdout_bytes,
-                stderr_bytes,
-                int(proc.returncode or 0),
-                mutating=False,
-                request_id=None,
-            )
+            return read_task.result()
         except asyncio.CancelledError:
             await _close_remote()
             read_task.cancel()
@@ -356,7 +358,7 @@ def _start_stdin_eof_watcher(loop: asyncio.AbstractEventLoop, cancel_event: asyn
             pass
         loop.call_soon_threadsafe(cancel_event.set)
 
-    thread = threading.Thread(target=_watch, name="cpr-stdin-eof", daemon=True)
+    thread = threading.Thread(target=_watch, name="hmux-stdin-eof", daemon=True)
     thread.start()
 
 
@@ -547,7 +549,7 @@ async def dispatch_rpc_request(
             raise RuntimeFailure("External writes require --as or --sender attribution")
         body = args.get("message")
         if external and body is not None:
-            body = f"[From {sender}, an external agent, via codex-provider-runtime.]\n\n" + body
+            body = external_message(sender, body)
         context = {}
         if args.get("contextWindow") is not None:
             context["model_context_window"] = int(args["contextWindow"])
@@ -777,7 +779,7 @@ async def _ensure_server(runtime: Runtime, provider: str) -> dict[str, Any]:
 
 
 async def run_rpc_stdio() -> int:
-    """Entrypoint for `cpr rpc`: read one UTF-8 JSON line from stdin, write one JSON response to stdout."""
+    """Entrypoint for `hmux rpc`: read one UTF-8 JSON line from stdin, write one JSON response to stdout."""
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             with suppress(Exception):
@@ -995,7 +997,7 @@ async def wait_across_nodes(
     return out
 
 
-async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool = False) -> dict[str, Any]:
+async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool = False, local_options: dict | None = None) -> dict[str, Any]:
     """Run SSH + RPC handshake, clock skew, CODEX_HOME check, and optional two-node bus lock probe."""
     t0 = time.time()
     transport = SshTransport(spec)
@@ -1036,7 +1038,7 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
         "busDir": ping.get("busDir"),
     }
     if probe_bus:
-        local_rt = Runtime(require_binary=False)
+        local_rt = Runtime(require_binary=False, **(local_options or {}))
         if not registry.is_same_bus(spec):
             out["busProbe"] = {
                 "ok": False,
