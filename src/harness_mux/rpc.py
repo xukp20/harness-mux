@@ -551,7 +551,11 @@ async def dispatch_rpc_request(
 
         result: dict[str, Any] = {}
         if op in {"create", "fork"}:
-            source = await tasks.resolve(args.get("thread"), args.get("name")) if op == "fork" else None
+            source = (
+                await tasks.resolve(args.get("thread"), args.get("name"), ensure_catalog=True)
+                if op == "fork"
+                else None
+            )
             result = await tasks.mutate(
                 request_id,
                 {"op": op, "args": args, "actor": sender},
@@ -567,7 +571,9 @@ async def dispatch_rpc_request(
             )
             row = {"id": result["threadId"], "modelProvider": result["provider"]}
         else:
-            row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
+            row = await tasks.resolve(
+                args.get("thread"), args.get("name"), args.get("provider"), ensure_catalog=True
+            )
             if op == "resume":
                 result = await tasks.mutate(
                     request_id,

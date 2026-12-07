@@ -293,3 +293,101 @@ def test_dual_endpoint_thread_routing_stop_pagination_and_doctor_warning(monkeyp
     rt.record_path("openai").unlink()
     with pytest.raises(runtime.RuntimeFailure, match="never stopped"):
         asyncio.run(rt.stop("openai"))
+
+
+def test_app_server_cmdline_subcommand_and_uids_access_denied(monkeypatch, tmp_path: Path):
+    _iso(monkeypatch, tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    rt = runtime.Runtime(home=home, binary=str(_fake_bin(tmp_path)), default_provider_mode="auto")
+
+    # Actual subcommand parsing: `exec app-server` is NOT an app-server, while global flags before `app-server` are.
+    assert rt._is_app_server_cmdline(["codex", "exec", "app-server"]) is False
+    assert rt._is_app_server_cmdline(["codex", "app-server", "proxy", "--sock", "/tmp/x"]) is False
+    assert rt._is_app_server_cmdline(["codex", "-c", 'model_provider="openai"', "app-server"]) is True
+    assert rt._is_app_server_cmdline(["codex", "--profile", "work", "app-server", "--listen", "unix:///tmp/x"]) is True
+
+    # If uids() raises AccessDenied on a Codex-looking candidate (on POSIX), scan must mark certain=False.
+    if hasattr(os, "getuid"):
+        class DeniedUidProc:
+            pid = 3001
+            info = {
+                "pid": 3001,
+                "name": "codex",
+                "exe": "/usr/bin/codex",
+                "cmdline": ["codex", "app-server"],
+                "create_time": 100.0,
+            }
+
+            def uids(self):
+                raise runtime.psutil.AccessDenied(pid=3001)
+
+            def environ(self):
+                return {}
+
+        monkeypatch.setattr(runtime.psutil, "process_iter", lambda _attrs: [DeniedUidProc()])
+        matches, certain = rt._detect_external_codex_app()
+        assert matches == []
+        assert certain is False
+
+
+def test_resolve_ensure_catalog_cold_starts_managed_default_server(monkeypatch, tmp_path: Path):
+    _iso(monkeypatch, tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    rt = runtime.Runtime(home=home, binary=str(_fake_bin(tmp_path)), default_provider_mode="auto")
+    tk = tasks.Tasks(rt)
+
+    started = []
+    catalog_ready = {"yes": False}
+
+    async def fake_catalogs():
+        if not catalog_ready["yes"]:
+            raise runtime.RuntimeFailure("No reachable Codex App or managed provider server.")
+        return [runtime.Endpoint("openai", str(tmp_path / "m.sock"), rt.binary, owned=True)]
+
+    async def fake_endpoint(provider=None, start=True):
+        started.append((provider, start))
+        catalog_ready["yes"] = True
+        return runtime.Endpoint(provider or "openai", str(tmp_path / "m.sock"), rt.binary, owned=True)
+
+    class FakeCatalogRpc:
+        async def request(self, method, params):
+            assert method == "thread/read"
+            return {"thread": {"id": params["threadId"], "name": "cold-thread", "modelProvider": "openai"}}
+
+    @asynccontextmanager
+    async def fake_rpc(self, timeout=15):
+        yield FakeCatalogRpc()
+
+    monkeypatch.setattr(tk, "catalogs", fake_catalogs)
+    monkeypatch.setattr(rt, "endpoint", fake_endpoint)
+    monkeypatch.setattr(runtime.Endpoint, "rpc", fake_rpc)
+
+    # Read-only resolve (ensure_catalog=False) does NOT auto-start a server.
+    with pytest.raises(runtime.RuntimeFailure, match="No reachable Codex App"):
+        asyncio.run(tk.resolve(thread="thr-cold-1", ensure_catalog=False))
+    assert started == []
+
+    # Mutating resolve (ensure_catalog=True) cold-starts the managed default server in auto mode.
+    row_cold = asyncio.run(tk.resolve(thread="thr-cold-1", ensure_catalog=True))
+    assert row_cold["id"] == "thr-cold-1"
+    assert started == [(None, True)]
+
+    # In app-only mode without explicit provider, ensure_catalog=True must NOT call endpoint(start=True).
+    rt_app = runtime.Runtime(home=home, binary=str(_fake_bin(tmp_path)), default_provider_mode="app-only")
+    tk_app = tasks.Tasks(rt_app)
+    started_app = []
+
+    async def always_no_catalog():
+        raise runtime.RuntimeFailure("No reachable Codex App or managed provider server.")
+
+    async def fake_endpoint_app(provider=None, start=True):
+        started_app.append((provider, start))
+        return runtime.Endpoint(provider or "openai", str(tmp_path / "m.sock"), rt_app.binary, owned=True)
+
+    monkeypatch.setattr(tk_app, "catalogs", always_no_catalog)
+    monkeypatch.setattr(rt_app, "endpoint", fake_endpoint_app)
+    with pytest.raises(runtime.RuntimeFailure, match="No reachable Codex App"):
+        asyncio.run(tk_app.resolve(thread="thr-cold-1", ensure_catalog=True))
+    assert started_app == []

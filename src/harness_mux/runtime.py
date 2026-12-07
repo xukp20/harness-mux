@@ -318,11 +318,21 @@ class Runtime:
 
     @staticmethod
     def _is_app_server_cmdline(cmdline: list[str]) -> bool:
-        """True when argv invokes `app-server` (not `app-server proxy`)."""
-        for idx, token in enumerate(cmdline[1:], start=1):
+        """True when argv's actual subcommand is `app-server` (not `app-server proxy` or `exec app-server`)."""
+        opts_with_value = {"-c", "--config", "-p", "--profile", "-m", "--model", "-C", "--cd"}
+        idx = 1
+        while idx < len(cmdline):
+            token = cmdline[idx]
+            if token in opts_with_value:
+                idx += 2
+                continue
+            if token.startswith("-"):
+                idx += 1
+                continue
             if token == "app-server":
                 nxt = cmdline[idx + 1] if idx + 1 < len(cmdline) else None
                 return nxt != "proxy"
+            return False
         return False
 
     @staticmethod
@@ -366,12 +376,6 @@ class Runtime:
                 created = info.get("create_time")
                 if any(opid == pid and created is not None and abs(created - ocreated) < 0.01 for opid, ocreated in owned):
                     continue
-                if my_uid is not None:
-                    try:
-                        if proc.uids().real != my_uid:
-                            continue
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        continue
                 name = (info.get("name") or "").casefold()
                 exe = info.get("exe") or ""
                 cmdline = info.get("cmdline")
@@ -382,6 +386,15 @@ class Runtime:
                     looks_codex = True
                 if not looks_codex:
                     continue
+                if my_uid is not None:
+                    try:
+                        if proc.uids().real != my_uid:
+                            continue
+                    except psutil.NoSuchProcess:
+                        continue
+                    except psutil.AccessDenied:
+                        certain = False
+                        continue
                 if cmdline is None:
                     certain = False
                     continue

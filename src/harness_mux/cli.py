@@ -1147,9 +1147,14 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         )
     source = None
     if command == "fork":
-        source = await tasks.resolve(args.thread, args.name)
+        source = await tasks.resolve(args.thread, args.name, ensure_catalog=True)
     elif command != "create":
-        row = await tasks.resolve(args.thread, args.name, args.provider)
+        row = await tasks.resolve(
+            args.thread,
+            args.name,
+            args.provider,
+            ensure_catalog=(command in {"resume", "send"}),
+        )
     destination = await tasks.resolve(thread=args.reply_to) if getattr(args, "reply_to", None) else None
     context = {}
     for attr, field in [("context_window", "model_context_window"), ("auto_compact_token_limit", "model_auto_compact_token_limit")]:

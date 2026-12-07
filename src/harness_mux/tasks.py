@@ -155,7 +155,13 @@ class Tasks:
             rows = sorted(by_id.values(), key=lambda x:x.get("updatedAt", 0), reverse=True)
         return rows
 
-    async def resolve(self, thread=None, name=None, provider=None):
+    async def resolve(self, thread=None, name=None, provider=None, *, ensure_catalog: bool = False):
+        if ensure_catalog:
+            try:
+                await self.catalogs()
+            except RuntimeFailure:
+                if provider or getattr(self.runtime, "default_provider_mode", "app-only") != "app-only":
+                    await self.runtime.endpoint(provider or None, start=True)
         if name:
             row = select_name(await self.list(), name)
         elif thread:
@@ -850,7 +856,11 @@ class Tasks:
                             resolved_ep = await self.runtime.endpoint_for_thread(
                                 row["modelProvider"], row["id"], start=False
                             )
-                        except (RuntimeFailure, TransportError, RpcError, OSError):
+                        except RuntimeFailure as err:
+                            if "loaded in both" in str(err):
+                                raise
+                            resolved_ep = None
+                        except (TransportError, RpcError, OSError):
                             resolved_ep = None
                     group_key = (row["modelProvider"], resolved_ep.socket if resolved_ep is not None else None)
                     entry = by_endpoint.get(group_key)
