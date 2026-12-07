@@ -178,9 +178,14 @@ class Tasks:
             raise RuntimeFailure(f"Provider conflict: thread belongs to {actual}, requested {provider}")
         return row
 
+    async def _endpoint_for_row(self, row: dict, *, start: bool = False):
+        if hasattr(self.runtime, "endpoint_for_thread"):
+            return await self.runtime.endpoint_for_thread(row["modelProvider"], row["id"], start=start)
+        return await self.runtime.endpoint(row["modelProvider"], start=start)
+
     @asynccontextmanager
     async def connection(self, row, *, start=False):
-        ep = await self.runtime.endpoint(row["modelProvider"], start=start)
+        ep = await self._endpoint_for_row(row, start=start)
         async with ep.rpc() as c:
             yield ep, c
 
@@ -271,8 +276,9 @@ class Tasks:
                 "context": self.context(row["id"]), "resumed": True}
 
     async def create(self, *, provider=None, source=None, title=None, cwd=None, model=None, effort=None, context=None):
-        provider = provider or (source.get("modelProvider") if source else self.runtime.default_provider)
-        ep = await self.runtime.endpoint(provider)
+        requested = provider or (source.get("modelProvider") if source else None)
+        ep = await self.runtime.endpoint(requested)
+        provider = ep.provider
         config = dict(self.context(source["id"]) if source else {})
         config.update(context or {})
         if effort:
@@ -286,7 +292,7 @@ class Tasks:
             params["cwd"] = str(Path(cwd).absolute())
         if source:
             # Fork at a completed turn boundary; do not fork a moving history.
-            source_ep = await self.runtime.endpoint(source["modelProvider"], start=False)
+            source_ep = await self._endpoint_for_row(source, start=False)
             async with source_ep.rpc() as sc:
                 current = (await sc.request("thread/read", {"threadId": source["id"], "includeTurns": True}))["thread"]
                 if active_turn(current):
@@ -713,14 +719,19 @@ class Tasks:
                         presence.refresh_listener(listener)
                         refresh_at = time.monotonic() + 60
 
-            async def watch_provider_group(provider: str, group_rows: list[dict]):
+            async def watch_provider_group(provider: str, group_rows: list[dict], fixed_ep=None):
                 disconnected_since: float | None = None
                 while not wake_event.is_set():
                     rem = remaining_time()
                     if rem is not None and rem <= 0:
                         return
                     try:
-                        ep = await self.runtime.endpoint(provider, start=False)
+                        if fixed_ep is not None:
+                            ep = fixed_ep
+                        elif len(group_rows) == 1:
+                            ep = await self._endpoint_for_row(group_rows[0], start=False)
+                        else:
+                            ep = await self.runtime.endpoint(provider, start=False)
                         async with ep.rpc() as c:
                             while not wake_event.is_set():
                                 rem = remaining_time()
@@ -831,12 +842,27 @@ class Tasks:
                         await cancel_event.wait()
                         wake_event.set()
                     watcher_tasks.append(asyncio.create_task(watch_cancel(), name="wait-cancel"))
-                by_provider: dict[str, list[dict]] = {}
+                by_endpoint: dict[tuple[str, str | None], tuple[object | None, list[dict]]] = {}
                 for row in unique_rows:
-                    by_provider.setdefault(row["modelProvider"], []).append(row)
-                for provider, group_rows in by_provider.items():
+                    resolved_ep = None
+                    if hasattr(self.runtime, "endpoint_for_thread"):
+                        try:
+                            resolved_ep = await self.runtime.endpoint_for_thread(
+                                row["modelProvider"], row["id"], start=False
+                            )
+                        except (RuntimeFailure, TransportError, RpcError, OSError):
+                            resolved_ep = None
+                    group_key = (row["modelProvider"], resolved_ep.socket if resolved_ep is not None else None)
+                    entry = by_endpoint.get(group_key)
+                    if entry is None:
+                        by_endpoint[group_key] = (resolved_ep, [row])
+                    else:
+                        entry[1].append(row)
+                for (provider, sock_key), (ep_obj, group_rows) in by_endpoint.items():
+                    label = f"{provider}:{key(sock_key)[:6]}" if sock_key else provider
                     watcher_tasks.append(asyncio.create_task(
-                        watch_provider_group(provider, group_rows), name=f"wait-provider-{provider}",
+                        watch_provider_group(provider, group_rows, fixed_ep=ep_obj),
+                        name=f"wait-provider-{label}",
                     ))
 
                 def wake_on_failure(task):

@@ -1,5 +1,7 @@
 # Claude Code Setup Guide
 
+**English** | [简体中文](../zh-CN/harnesses/claude.md)
+
 Claude Code joins `harness-mux` as a first-class peer over **Layer 2** (`agent-mailbox`) and can also drive local or remote Codex threads with explicit attribution over **Layer 1** (`codex-provider-external`).
 
 ## 1. Capabilities

@@ -1,5 +1,7 @@
 # Usage
 
+**English** | [简体中文](zh-CN/usage.md)
+
 Use the installed `hmux` entry point. From a portable bundle or checkout, you can also run `python scripts/run.py` using a Python environment with the runtime dependencies. Global options precede the command.
 
 ```text
@@ -27,7 +29,22 @@ hmux read --thread THREAD_ID
 
 List, find, read and wait do not start inference. Titles resolve by exact match first, then a unique case-insensitive substring. Ambiguity returns candidates and performs no delivery. Prefer the resolved thread ID for later operations.
 
-Existing threads route through the provider recorded in their metadata. An explicit conflicting `--provider` fails before delivery. Create and fork may select a target provider. Sending, creating and resuming ensure the selected provider's service automatically. The default App is connection-only: if unavailable, the command reports an error rather than starting another service in its place. Other providers have at most one tool-managed service per local provider ID.
+Existing threads route through the provider recorded in their metadata (and, when both the Codex App and an owned managed server exist for the default provider, to the specific instance that currently loads that thread). An explicit conflicting `--provider` fails before delivery. Create and fork may select a target provider. Sending, creating and resuming ensure the selected provider's service automatically.
+
+By default (`defaultProviderMode = app-only`), the default provider connects only to the Codex App control socket and reports an error if it is unavailable. For headless servers or desktop setups whose Codex App does not expose `app-server-control.sock`, configure `defaultProviderMode` (or `HMUX_DEFAULT_PROVIDER_MODE`):
+
+```bash
+# Auto-start a managed default server only when no external Codex App/app-server process is running
+hmux config set --default-provider-mode auto
+
+# Explicitly allow an isolated managed default server alongside a desktop App without a control socket
+hmux config set --default-provider-mode managed
+
+# Return to strict App-only default routing
+hmux config unset --default-provider-mode
+```
+
+Other providers have at most one tool-managed service per local provider ID.
 
 ```bash
 hmux server ensure --provider PROVIDER_ID --request-id ENSURE_REQUEST_ID

@@ -1,5 +1,7 @@
 # DSH (DeepSeek Harness) Setup Guide
 
+**English** | [简体中文](../zh-CN/harnesses/dsh.md)
+
 DSH (`@deepseek-ai/dsh`, verified on `0.2.2-rc.5`) integrates natively with `harness-mux` — including inside DSH's active `workspace-write` sandbox (`Landlock` / `bwrap` / macOS `Seatbelt`) and with automatic idle wakeups via DSH's built-in background bash tool.
 
 ## 1. Capabilities

@@ -1,5 +1,7 @@
 # Local Multi-Agent Messaging (`mail`, `inbox`, `wait`, `gc`)
 
+**English** | [简体中文](zh-CN/messaging.md)
+
 Layer 2 of `harness-mux` is a symmetric, file-backed collaboration bus for Codex, Claude Code, Gemini/AGY, Pi, DSH, and shell scripts. It requires no Codex binary or App server. `cpr` remains a compatible command alias in v0.x.
 
 It provides two orthogonal primitives:

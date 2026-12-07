@@ -1,5 +1,7 @@
 # Codex Setup Guide
 
+**English** | [简体中文](../zh-CN/harnesses/codex.md)
+
 Codex is the only harness that uses both **Layer 2** (`agent-mailbox` for peer messaging) and **Layer 1** (`codex-provider-tasks` for multi-provider isolated App Servers).
 
 ## 1. Capabilities
@@ -26,7 +28,7 @@ hmux harness setup codex --apply
 
 ## 3. Codex-Specific Notes
 
-- **Official App is never restarted**: `hmux` only connects to the default App Server. If it is unreachable, `hmux` returns an explicit error instead of spawning a conflicting daemon.
+- **Default provider routing mode (`v0.7.0`)**: by default (`app-only`), `hmux` connects only to the Codex App control socket and never starts a duplicate default daemon. On headless hosts without Codex App, run `hmux config set --default-provider-mode auto`; on Windows desktop hosts whose Codex App does not expose `app-server-control.sock`, run `hmux config set --default-provider-mode managed` to allow an isolated managed default server. External Codex App processes are still never stopped by `hmux server stop`.
 - **Strict provider routing**: existing threads are always routed to the provider recorded in thread metadata; passing a conflicting `--provider` fails fast before delivery.
 - **Standalone `codex-delegation`**: if you also use Codex's native subagent division templates (`$CODEX_HOME/codex-delegation/division.md`), install the standalone skill separately:
   ```bash

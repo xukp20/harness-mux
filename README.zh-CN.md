@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.6.0-blue?style=flat-square" alt="Version 0.6.0" />
+  <img src="https://img.shields.io/badge/version-0.7.0-blue?style=flat-square" alt="Version 0.7.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -49,12 +49,12 @@
 
 | Harness | Layer 2 总线（`mail` / `inbox`） | 实时唤醒与集成方式 | 独立配置手册 |
 | --- | --- | --- | --- |
-| **Codex** | 完整支持（`agent-mailbox`） | 原生后台 shell + Layer 1 多 Provider RPC | [docs/harnesses/codex.md](docs/harnesses/codex.md) |
-| **Claude Code** | 完整支持（`agent-mailbox`） | 内置后台 Bash 工具 + 外部直驱 Codex | [docs/harnesses/claude.md](docs/harnesses/claude.md) |
-| **Gemini / AGY** | 完整支持（`agent-mailbox`） | 内置异步后台命令 + 外部直驱 Codex | [docs/harnesses/gemini.md](docs/harnesses/gemini.md) |
-| **DSH** | 完整支持（`agent-mailbox`） | 内置后台 bash + `--add-dir` 沙箱白名单 | [docs/harnesses/dsh.md](docs/harnesses/dsh.md) |
-| **Pi** | 完整支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` 扩展实现空闲唤醒 | [docs/harnesses/pi.md](docs/harnesses/pi.md) |
-| **Shell / CI / 自定义** | 完整支持（`hmux` CLI） | 阻塞式 `hmux wait --inbox` + 插件式 Adapter | [docs/harnesses/README.md](docs/harnesses/README.md) |
+| **Codex** | 完整支持（`agent-mailbox`） | 原生后台 shell + Layer 1 多 Provider RPC | [docs/zh-CN/harnesses/codex.md](docs/zh-CN/harnesses/codex.md) |
+| **Claude Code** | 完整支持（`agent-mailbox`） | 内置后台 Bash 工具 + 外部直驱 Codex | [docs/zh-CN/harnesses/claude.md](docs/zh-CN/harnesses/claude.md) |
+| **Gemini / AGY** | 完整支持（`agent-mailbox`） | 内置异步后台命令 + 外部直驱 Codex | [docs/zh-CN/harnesses/gemini.md](docs/zh-CN/harnesses/gemini.md) |
+| **DSH** | 完整支持（`agent-mailbox`） | 内置后台 bash + `--add-dir` 沙箱白名单 | [docs/zh-CN/harnesses/dsh.md](docs/zh-CN/harnesses/dsh.md) |
+| **Pi** | 完整支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` 扩展实现空闲唤醒 | [docs/zh-CN/harnesses/pi.md](docs/zh-CN/harnesses/pi.md) |
+| **Shell / CI / 自定义** | 完整支持（`hmux` CLI） | 阻塞式 `hmux wait --inbox` + 插件式 Adapter | [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md) |
 
 执行 `hmux harness list --format text` 或 `hmux harness doctor --format text` 即可对五端进行**纯只读体检**；执行 `hmux harness setup <name>` 可预览变更，显式确认后带时间戳备份写入并随时支持 `--revert` 回滚。
 
@@ -118,7 +118,7 @@
 - **不丢不错的状态提交顺序**：每个监听方持有唯一 `--consumer` 的非阻塞独占租约锁（重复监听立即退出 `2`）。事件触发时，进程**先将全部就绪事件以结构化 JSON 输出并 `flush stdout` 唤醒宿主 Agent，随后才原子推进 `cursors/<consumer>.json` 磁盘位点**，并自动对粘性异常去重，重启也不漏信、不死循环。
 - **单表 4 文件与默认 XDG 零污染**：每个项目的 `mail/<scope>/` 永远只包含 `messages.jsonl`、`acks.jsonl`、`readers.json`、`.lock` 4 个文件；新装默认使用 `$XDG_STATE_HOME/harness-mux`（`~/.local/share/harness-mux`）零污染各宿主 home，老用户已有的 `~/.codex/provider-runtime` 会自动原地沿用。
 
-完整设计见 [docs/architecture.md](docs/architecture.md) 与 [docs/messaging.md](docs/messaging.md)。
+完整设计见 [docs/zh-CN/architecture.md](docs/zh-CN/architecture.md) 与 [docs/zh-CN/messaging.md](docs/zh-CN/messaging.md)。
 
 ---
 
@@ -134,7 +134,7 @@
 - **对象归属 + 自动路由**：Layer 1（Codex 线程）永远归属具体 `node` 走 SSH；Layer 2（`mail` / `inbox` / `presence`）归属逻辑 `bus`——有可靠共享盘（CephFS / NFSv4）时自动直读写 `busDir`（POSIX `fcntl` 锁 + 混合唤醒），无共享盘或跨 OS 时统一走 SSH JSON-RPC 信封（强制 UTF-8、无远端 shell 拼接、Windows 自动跳过 `ControlMaster`）。
 - **两阶段跨机多路 `wait`**：远端 `wait` 以 `peek` 模式返回 `commitToken`，本地先 `flush stdout` 再发 `commit`（at-least-once + 事件 ID 去重），并通过跨平台 `stdin` EOF 监听在断连时即刻清理远端进程；SSH 断流（退出码 `255`）对写操作明确回报 `delivery_unknown`（退出码 `7`）以便按原 `requestId` 安全重试。
 
-详细配置、非对称网络（笔记本无需开 `sshd`）与安全边界见 [docs/multi-node.md](docs/multi-node.md)。
+详细配置、非对称网络（笔记本无需开 `sshd`）与安全边界见 [docs/zh-CN/multi-node.md](docs/zh-CN/multi-node.md)。
 
 ---
 
@@ -242,14 +242,14 @@ hmux gc --bus-only --max-age-days 14 --format text
 
 ### 方式一：从 GitHub Release 直接下载便携包安装（推荐，无需 `git clone`）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.6.0-bundle.tar.gz`（或 `.zip`），解压后在解压目录执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.7.0-bundle.tar.gz`（或 `.zip`），解压后在解压目录执行：
 
 ```bash
 # 一次性同步安装到全部 5 端（Codex、Claude、Gemini/AGY、DSH、Pi）
 python scripts/install.py --target all --external-home ~/.gemini/config
 ```
 
-仅需 CLI 时，下载 Release 中的 wheel 包并执行 `python -m pip install harness_mux-0.6.0-py3-none-any.whl`。
+仅需 CLI 时，下载 Release 中的 wheel 包并执行 `python -m pip install harness_mux-0.7.0-py3-none-any.whl`。
 
 ### 方式二：从源码仓库安装
 
@@ -294,12 +294,12 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 
 ### 详细文档
 
-- [docs/harnesses/README.md](docs/harnesses/README.md)：各 Harness 独立配置手册（[Codex](docs/harnesses/codex.md)、[Claude Code](docs/harnesses/claude.md)、[Gemini/AGY](docs/harnesses/gemini.md)、[DSH](docs/harnesses/dsh.md)、[Pi](docs/harnesses/pi.md)）与新宿主扩展指南
-- [docs/architecture.md](docs/architecture.md)：双层架构、目录布局与安全边界
-- [docs/messaging.md](docs/messaging.md)：Layer 2 完整指南（`mail`、`inbox`、`wait --inbox`、`gc`、`config`）
-- [docs/usage.md](docs/usage.md)：Layer 1 + Layer 2 全量 CLI 手册（线程生命周期、发送模式、`--reply-to`、多路 `wait`）
-- [docs/multi-node.md](docs/multi-node.md)：多机 SSH、三端异构（Windows / macOS / Linux）与可选共享 `busDir` 配置指南
-- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
+- [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md)：各 Harness 独立配置手册（[Codex](docs/zh-CN/harnesses/codex.md)、[Claude Code](docs/zh-CN/harnesses/claude.md)、[Gemini/AGY](docs/zh-CN/harnesses/gemini.md)、[DSH](docs/zh-CN/harnesses/dsh.md)、[Pi](docs/zh-CN/harnesses/pi.md)）与新宿主扩展指南
+- [docs/zh-CN/architecture.md](docs/zh-CN/architecture.md)：双层架构、目录布局与安全边界
+- [docs/zh-CN/messaging.md](docs/zh-CN/messaging.md)：Layer 2 完整指南（`mail`、`inbox`、`wait --inbox`、`gc`、`config`）
+- [docs/zh-CN/usage.md](docs/zh-CN/usage.md)：Layer 1 + Layer 2 全量 CLI 手册（线程生命周期、发送模式、`defaultProviderMode`、`--reply-to`、多路 `wait`）
+- [docs/zh-CN/multi-node.md](docs/zh-CN/multi-node.md)：多机 SSH、三端异构（Windows / macOS / Linux）与可选共享 `busDir` 配置指南
+- [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) · [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 
 ### 本地测试与退出码
 

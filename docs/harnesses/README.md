@@ -1,5 +1,7 @@
 # Harness Setup Guides
 
+**English** | [简体中文](../zh-CN/harnesses/README.md)
+
 `harness-mux` (`hmux`) connects heterogeneous coding agents over a single, zero-intrusion collaboration bus (**Layer 2**) while keeping native Codex multi-provider control (**Layer 1**) strictly opt-in.
 
 All supported harnesses share the same CLI, the same neutral bus directory, and the same non-destructive `hmux harness` helper.

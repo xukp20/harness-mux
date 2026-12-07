@@ -14,6 +14,7 @@ from .compat import REMOTE_COMMAND_FLAGS, env_get, external_message, main_cpr_co
 from .config import (
     ConfigError,
     ConfigUsageError,
+    DEFAULT_PROVIDER_MODES,
     DOORBELL_MODES,
     clear_config_fields,
     clear_state_dir,
@@ -277,6 +278,11 @@ def parser():
     cfg_set.add_argument("--node-id", dest="config_node_id", help="Explicit logical node ID for this host")
     cfg_set.add_argument("--socket-dir")
     cfg_set.add_argument("--doorbell-mode", choices=DOORBELL_MODES)
+    cfg_set.add_argument(
+        "--default-provider-mode",
+        choices=DEFAULT_PROVIDER_MODES,
+        help="Default Codex provider routing when App control socket is unavailable (app-only, auto, managed)",
+    )
     cfg_unset = cfg.add_parser("unset")
     cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", help="Remove configured stateDir")
     cfg_unset.add_argument("--bus-dir", dest="unset_bus_dir", action="store_true", help="Remove configured busDir")
@@ -284,6 +290,7 @@ def parser():
     cfg_unset.add_argument("--node-id", dest="unset_node_id", action="store_true", help="Remove configured nodeId")
     cfg_unset.add_argument("--socket-dir", action="store_true")
     cfg_unset.add_argument("--doorbell-mode", action="store_true")
+    cfg_unset.add_argument("--default-provider-mode", action="store_true", help="Reset defaultProviderMode to app-only")
     harness_commands.add_parsers(commands)
 
     q = commands.add_parser("reply")
@@ -692,6 +699,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and args.config_node_id is None
                 and args.socket_dir is None
                 and args.doorbell_mode is None
+                and args.default_provider_mode is None
             ):
                 return save_state_dir(args.config_state_dir, config_path=args.config_file)
             return save_config_fields(
@@ -701,6 +709,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 node_id=args.config_node_id,
                 socket_dir=args.socket_dir,
                 doorbell_mode=args.doorbell_mode,
+                default_provider_mode=args.default_provider_mode,
                 config_path=args.config_file,
             )
         if args.config_command == "unset":
@@ -711,6 +720,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and not args.unset_node_id
                 and not args.socket_dir
                 and not args.doorbell_mode
+                and not args.default_provider_mode
             ):
                 return clear_state_dir(config_path=args.config_file)
             return clear_config_fields(
@@ -720,6 +730,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 node_id=args.unset_node_id,
                 socket_dir=args.socket_dir,
                 doorbell_mode=args.doorbell_mode,
+                default_provider_mode=args.default_provider_mode,
                 config_path=args.config_file,
             )
         resolved = resolve_state_dir(
@@ -750,6 +761,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             "configuredSocketDir": str(resolved["configuredSocketDir"]) if resolved["configuredSocketDir"] else None,
             "effectiveSocketDir": str(resolved["effectiveSocketDir"]) if resolved["effectiveSocketDir"] else None,
             "doorbellMode": resolved["doorbellMode"],
+            "configuredDefaultProviderMode": resolved["configuredDefaultProviderMode"],
+            "defaultProviderMode": resolved["defaultProviderMode"],
         }
         return out
 

@@ -1,6 +1,17 @@
 # Changelog
 
+**English** | [简体中文](CHANGELOG.zh-CN.md)
+
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
+
+## [0.7.0] - 2026-12-07
+
+### Added
+- Add `defaultProviderMode` (`app-only`, `auto`, `managed`) via `hmux config set/unset --default-provider-mode` and `HMUX_DEFAULT_PROVIDER_MODE` (`CPR_DEFAULT_PROVIDER_MODE`), defaulting to `app-only` for zero breaking changes while unblocking headless servers (`auto`) and Windows desktop setups whose Codex App does not expose `app-server-control.sock` (`managed`).
+- Route existing threads by actual loaded ownership (`Runtime.endpoint_for_thread`) and group `wait_multi` watchers by `(provider, socket)` so App recovery never misroutes active managed threads or splits `steer` followups.
+- Allow `hmux server stop` to cleanly stop a verified owned managed server for the default provider (with full paginated `thread/loaded/list` active-turn checks) while strictly refusing to stop the external Codex App.
+- Surface `defaultProvider`, `configuredDefaultProvider`, `defaultProviderMode`, and split-brain dual-endpoint warnings in `hmux doctor`.
+- Add strict bilingual `.github/RELEASE_TEMPLATE.md`, `CHANGELOG.zh-CN.md`, and complete `docs/zh-CN/` Chinese documentation mirrors.
 
 ## [0.6.1] - 2026-12-07
 

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.6.0-blue?style=flat-square" alt="Version 0.6.0" />
+  <img src="https://img.shields.io/badge/version-0.7.0-blue?style=flat-square" alt="Version 0.7.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -242,14 +242,14 @@ hmux gc --bus-only --max-age-days 14 --format text
 
 ### Option 1: Install from GitHub Release Bundles (Recommended, No `git clone` Needed)
 
-Download `harness-mux-v0.6.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.7.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 # Install across all 5 harnesses (Codex, Claude, Gemini/AGY, DSH, Pi)
 python scripts/install.py --target all --external-home ~/.gemini/config
 ```
 
-Need only the CLI package? Download the wheel from Releases and run `python -m pip install harness_mux-0.6.0-py3-none-any.whl`.
+Need only the CLI package? Download the wheel from Releases and run `python -m pip install harness_mux-0.7.0-py3-none-any.whl`.
 
 ### Option 2: Install from Source Checkout
 

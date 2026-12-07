@@ -96,11 +96,18 @@ def validate_state_dir(raw: str | Path, *, source_name: str = "--state-dir") -> 
 
 
 DOORBELL_MODES = ("auto", "dgram", "poll")
+DEFAULT_PROVIDER_MODES = ("app-only", "auto", "managed")
 
 
 def validate_doorbell_mode(mode: str) -> str:
     if mode not in DOORBELL_MODES:
         raise ConfigUsageError("doorbellMode must be auto, dgram, or poll")
+    return mode
+
+
+def validate_default_provider_mode(mode: str) -> str:
+    if not isinstance(mode, str) or mode not in DEFAULT_PROVIDER_MODES:
+        raise ConfigUsageError("defaultProviderMode must be app-only, auto, or managed")
     return mode
 
 
@@ -324,10 +331,14 @@ def save_config_fields(
     node_id: str | None = None,
     socket_dir: str | Path | None = None,
     doorbell_mode: str | None = None,
+    default_provider_mode: str | None = None,
     config_path: str | Path | None = None,
 ) -> dict:
     """Atomically persist one or more top-level user config fields."""
-    if all(value is None for value in (state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode)):
+    if all(
+        value is None
+        for value in (state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode, default_provider_mode)
+    ):
         raise ConfigUsageError("Specify at least one config field to set")
     with _edit_user_config(config_path) as (path, data):
         out: dict = {"configFile": str(path), "updated": True}
@@ -351,6 +362,10 @@ def save_config_fields(
             out["socketDir"] = data["socketDir"] = str(socket_directory(socket_dir))
         if doorbell_mode is not None:
             out["doorbellMode"] = data["doorbellMode"] = validate_doorbell_mode(doorbell_mode)
+        if default_provider_mode is not None:
+            out["defaultProviderMode"] = data["defaultProviderMode"] = validate_default_provider_mode(
+                default_provider_mode
+            )
     return out
 
 
@@ -362,10 +377,11 @@ def clear_config_fields(
     node_id: bool = False,
     socket_dir: bool = False,
     doorbell_mode: bool = False,
+    default_provider_mode: bool = False,
     config_path: str | Path | None = None,
 ) -> dict:
     """Remove one or more top-level fields from user config."""
-    if not any((state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode)):
+    if not any((state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode, default_provider_mode)):
         raise ConfigUsageError("Specify at least one config field to unset")
     with _edit_user_config(config_path) as (path, data):
         cleared_any = False
@@ -377,6 +393,7 @@ def clear_config_fields(
             (node_id, "nodeId"),
             (socket_dir, "socketDir"),
             (doorbell_mode, "doorbellMode"),
+            (default_provider_mode, "defaultProviderMode"),
         ):
             if flag:
                 if key_name in data and data[key_name] is not None:
@@ -454,6 +471,7 @@ def resolve_state_dir(
     configured_bus_path: Path | None = None
     configured_socket_dir: Path | None = None
     configured_doorbell_mode: str | None = None
+    configured_default_provider_mode: str | None = None
     configured_bus: str | None = None
     configured_node_id: str | None = None
     configured_nodes: dict[str, dict] = {}
@@ -461,7 +479,8 @@ def resolve_state_dir(
 
     def _read_config_once() -> None:
         nonlocal cfg_source, configured_state, configured_bus_dir, configured_bus_path
-        nonlocal configured_socket_dir, configured_doorbell_mode, configured_bus, configured_node_id, configured_nodes, cfg_loaded
+        nonlocal configured_socket_dir, configured_doorbell_mode, configured_default_provider_mode
+        nonlocal configured_bus, configured_node_id, configured_nodes, cfg_loaded
         if cfg_loaded:
             return
         cfg_loaded = True
@@ -480,6 +499,7 @@ def resolve_state_dir(
         if data.get("socketDir") is not None:
             configured_socket_dir = socket_directory(data["socketDir"])
         configured_doorbell_mode = data.get("doorbellMode")
+        configured_default_provider_mode = data.get("defaultProviderMode")
         raw_bus = data.get("bus")
         if raw_bus is not None:
             configured_bus = validate_bus_name(raw_bus)
@@ -572,6 +592,24 @@ def resolve_state_dir(
     effective_node_id = default_local_node_id(configured_node_id)
     env_socket = env_get("HMUX_SOCKET_DIR")
 
+    if not bus_only and not cfg_loaded:
+        # Ensure non-bus Codex commands (including --home / SSH codexHome) still read defaultProviderMode.
+        try:
+            _read_config_once()
+        except ConfigError:
+            pass
+
+    effective_default_provider_mode = "app-only"
+    if not bus_only or inspect_config:
+        env_dpm = env_get("HMUX_DEFAULT_PROVIDER_MODE")
+        if env_dpm is not None:
+            effective_default_provider_mode = validate_default_provider_mode(env_dpm.strip())
+        elif configured_default_provider_mode is not None:
+            try:
+                effective_default_provider_mode = validate_default_provider_mode(configured_default_provider_mode)
+            except ConfigUsageError as error:
+                raise ConfigError(f"Invalid Harness Mux config file {cfg_source or cfg_path}: {error}") from error
+
     return {
         "codexHome": codex_home,
         "configFile": cfg_path,
@@ -595,6 +633,8 @@ def resolve_state_dir(
         "configuredSocketDir": configured_socket_dir,
         "effectiveSocketDir": socket_directory(env_socket) if env_socket is not None else configured_socket_dir,
         "doorbellMode": configured_doorbell_mode or "auto",
+        "configuredDefaultProviderMode": configured_default_provider_mode,
+        "defaultProviderMode": effective_default_provider_mode,
     }
 
 
@@ -619,4 +659,5 @@ def format_config_text(result: dict) -> str:
         lines.append(f"configuredNodes: {result['nodeCount']}")
     lines.append(f"socketDir: {result.get('effectiveSocketDir') or '(auto)'}")
     lines.append(f"doorbellMode: {result['doorbellMode']}")
+    lines.append(f"defaultProviderMode: {result.get('defaultProviderMode', 'app-only')}")
     return "\n".join(lines)

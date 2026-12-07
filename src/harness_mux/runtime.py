@@ -19,7 +19,7 @@ import tomllib
 import psutil
 
 from .compat import HOME_STATE_NAME, RUNTIME_PREFIX, env_get
-from .config import resolve_state_dir
+from .config import resolve_state_dir, validate_default_provider_mode
 from .socket_acl import (
     SocketAclError,
     ensure_private_socket_directory,
@@ -172,7 +172,8 @@ class ManagedService:
 class Runtime:
     def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None,
                  config_path=None, require_binary: bool = True, bus_only: bool = False,
-                 resolve_legacy_state: bool = False, strict_socket_dir: bool = True):
+                 resolve_legacy_state: bool = False, strict_socket_dir: bool = True,
+                 default_provider_mode: str | None = None):
         resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir, config_path=config_path,
                                      bus_only=bus_only and not resolve_legacy_state)
         self.home = resolved["codexHome"]
@@ -187,6 +188,11 @@ class Runtime:
         self.nodes_config = resolved["nodes"]
         self.socket_dir = resolved["effectiveSocketDir"]
         self.doorbell_mode = resolved["doorbellMode"]
+        self.default_provider_mode = (
+            validate_default_provider_mode(default_provider_mode)
+            if default_provider_mode is not None
+            else resolved.get("defaultProviderMode", "app-only")
+        )
         # Keep the machine-local path compatible with existing senders and waiters.
         user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
         bell_base = Path(env_get("HMUX_RUNTIME_DIR") or doorbell_base())
@@ -238,8 +244,19 @@ class Runtime:
             }
         self.config = self._read_config()
         profile = self.config.get("profiles", {}).get(self.config.get("profile"), {})
-        self.default_provider = profile.get("model_provider", self.config.get("model_provider", "openai"))
+        self.configured_default_provider = profile.get(
+            "model_provider", self.config.get("model_provider", "openai")
+        )
+        self._app_provider: str | None = None
         self._app_checked = False
+
+    @property
+    def default_provider(self) -> str:
+        return self._app_provider or self.configured_default_provider
+
+    @default_provider.setter
+    def default_provider(self, value: str) -> None:
+        self.configured_default_provider = value
 
     def _read_config(self):
         try:
@@ -251,8 +268,8 @@ class Runtime:
         ep = Endpoint(self.default_provider, self.app_socket, self.binary)
         async with ep.rpc(timeout=3) as c:
             response = await c.request("config/read", {"includeLayers": False})
-            provider = response.get("config", {}).get("model_provider") or self.default_provider
-            self.default_provider = provider
+            provider = response.get("config", {}).get("model_provider") or self.configured_default_provider
+            self._app_provider = provider
             ep.provider = provider
         self._app_checked = True
         return ep
@@ -269,11 +286,143 @@ class Runtime:
             return False
         try:
             process = psutil.Process(record["pid"])
-            return (abs(process.create_time()-record["created"]) < .01
-                    and record["socket"] in " ".join(process.cmdline())
-                    and "app-server" in process.cmdline())
+            cmdline = process.cmdline()
+            sock = str(record["socket"])
+            listen_arg = "unix://" + sock
+            has_socket = listen_arg in cmdline or sock in cmdline
+            return (
+                abs(process.create_time() - record["created"]) < 0.01
+                and has_socket
+                and "app-server" in cmdline
+            )
         except (psutil.Error, KeyError, TypeError, ValueError):
             return False
+
+    def _owned_managed_identities(self) -> set[tuple[int, float]]:
+        identities: set[tuple[int, float]] = set()
+        for directory in (self.run, self.legacy_run):
+            try:
+                if not directory.is_dir():
+                    continue
+                paths = list(directory.glob("*.json"))
+            except OSError:
+                continue
+            for path in paths:
+                try:
+                    rec = read_json(path)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(rec, dict) and self.process_matches(rec):
+                    identities.add((int(rec["pid"]), float(rec["created"])))
+        return identities
+
+    @staticmethod
+    def _is_app_server_cmdline(cmdline: list[str]) -> bool:
+        """True when argv invokes `app-server` (not `app-server proxy`)."""
+        for idx, token in enumerate(cmdline[1:], start=1):
+            if token == "app-server":
+                nxt = cmdline[idx + 1] if idx + 1 < len(cmdline) else None
+                return nxt != "proxy"
+        return False
+
+    @staticmethod
+    def _is_desktop_app_exe(exe_path: str) -> bool:
+        norm = exe_path.replace("\\", "/").casefold()
+        if norm.endswith("/codex.app/contents/macos/codex"):
+            return True
+        if norm.endswith("/openai/codex/codex.exe"):
+            return True
+        if "/windowsapps/openai.codex" in norm and norm.endswith("/codex.exe"):
+            return True
+        return False
+
+    def _detect_external_codex_app(self) -> tuple[list[dict], bool]:
+        """Detect visible external Codex App / app-server processes for this user & home.
+
+        Returns ``(matches, certain)``. If process enumeration fails or a candidate
+        Codex process cannot be inspected (e.g. AccessDenied on cmdline), ``certain``
+        is ``False`` so ``auto`` mode refuses to silently start a duplicate daemon.
+        """
+        owned = self._owned_managed_identities()
+        my_pid = os.getpid()
+        my_uid = os.getuid() if hasattr(os, "getuid") else None
+        binary_names = {"codex", "codex.exe"}
+        if self.binary:
+            binary_names.add(Path(self.binary).name.casefold())
+
+        matches: list[dict] = []
+        certain = True
+        try:
+            iterator = list(psutil.process_iter(["pid", "name", "exe", "cmdline", "create_time"]))
+        except (psutil.Error, OSError):
+            return [], False
+
+        for proc in iterator:
+            try:
+                pid = proc.pid
+                if pid == my_pid:
+                    continue
+                info = proc.info
+                created = info.get("create_time")
+                if any(opid == pid and created is not None and abs(created - ocreated) < 0.01 for opid, ocreated in owned):
+                    continue
+                if my_uid is not None:
+                    try:
+                        if proc.uids().real != my_uid:
+                            continue
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+                name = (info.get("name") or "").casefold()
+                exe = info.get("exe") or ""
+                cmdline = info.get("cmdline")
+                exe_base = Path(exe).name.casefold() if exe else ""
+                cmd_base = Path(cmdline[0]).name.casefold() if cmdline else ""
+                looks_codex = name in binary_names or exe_base in binary_names or cmd_base in binary_names
+                if not looks_codex and exe and self._is_desktop_app_exe(exe):
+                    looks_codex = True
+                if not looks_codex:
+                    continue
+                if cmdline is None:
+                    certain = False
+                    continue
+                is_app_server = self._is_app_server_cmdline(cmdline)
+                is_desktop = bool(exe and self._is_desktop_app_exe(exe)) and not is_app_server
+                if not (is_app_server or is_desktop):
+                    continue
+                # Skip only when we can affirmatively confirm a different CODEX_HOME.
+                try:
+                    proc_home = proc.environ().get("CODEX_HOME")
+                    if proc_home and Path(proc_home).expanduser().resolve() != self.home:
+                        continue
+                except (psutil.Error, OSError, RuntimeError):
+                    pass
+                matches.append({
+                    "pid": pid,
+                    "kind": "app-server" if is_app_server else "desktop-app",
+                    "name": info.get("name") or exe_base or cmd_base,
+                })
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                continue
+            except (psutil.Error, OSError):
+                certain = False
+        return matches, certain
+
+    async def loaded_threads(self, ep: Endpoint) -> set[str]:
+        """Return all loaded thread IDs on ``ep``, paging through ``thread/loaded/list``."""
+        ids: set[str] = set()
+        cursor = None
+        async with ep.rpc() as c:
+            while True:
+                params = {"cursor": cursor} if cursor else {}
+                resp = await c.request("thread/loaded/list", params)
+                for tid in resp.get("data", []):
+                    if isinstance(tid, str):
+                        ids.add(tid)
+                cursor = resp.get("nextCursor")
+                if not cursor:
+                    return ids
 
     def _legacy_process_matches(self, record, provider: str, socket: Path) -> bool:
         if (not isinstance(record, dict) or record.get("provider") != provider
@@ -368,32 +517,42 @@ class Runtime:
                 raise RuntimeFailure(f"Endpoint provider mismatch: expected {ep.provider}, received {actual}")
         return ep
 
-    async def endpoint(self, provider: str, *, start: bool = True) -> Endpoint:
-        # Check the running App's effective provider, including startup overrides.
-        if not self._app_checked:
-            try:
-                await self.app()
-            except (TransportError, RpcError, OSError):
-                self._app_checked = True
-        if provider == self.default_provider:
-            try:
-                return await self.app()
-            except (TransportError, RpcError, OSError) as error:
-                raise RuntimeFailure(f"Default App endpoint unavailable for {provider}; reconnect the App") from error
+    async def _managed_endpoint(self, provider: str, *, start: bool, is_default: bool = False) -> Endpoint:
         providers = self.config.get("model_providers", {})
         if provider != "openai" and provider not in providers:
             raise RuntimeFailure(f"Unknown native provider ID: {provider}")
         async with self._provider_locks(provider) as lock_legacy:
+            if is_default:
+                # Re-check App inside the lock in case it came online while waiting.
+                try:
+                    app_ep = await self.app()
+                    if app_ep.provider == provider:
+                        return app_ep
+                except (TransportError, RpcError, OSError):
+                    self._app_provider = None
             record = self.record(provider)
             if record:
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
-                try:
-                    await self._probe(ep)
-                    ep.owned = self.process_matches(record)
-                    return ep
-                except (TransportError, RpcError, OSError):
-                    if self.process_matches(record):
-                        raise RuntimeFailure(f"Managed {provider} process is alive but unreachable; inspect server status")
+                owned_now = self.process_matches(record)
+                if not is_default or owned_now:
+                    try:
+                        await self._probe(ep)
+                        ep.owned = owned_now
+                        return ep
+                    except (TransportError, RpcError, OSError):
+                        if owned_now:
+                            raise RuntimeFailure(
+                                f"Managed {provider} process is alive but unreachable; inspect server status"
+                            )
+                else:
+                    try:
+                        await self._probe(ep)
+                    except (TransportError, RpcError, OSError):
+                        pass
+                    else:
+                        raise RuntimeFailure(
+                            f"Default provider socket {ep.socket} responded without verifiable ownership; inspect server status"
+                        )
             if await lock_legacy():
                 previous = await self._legacy_service(provider)
                 if previous is not None:
@@ -404,12 +563,32 @@ class Runtime:
                     return previous.endpoint
             if not start:
                 raise RuntimeFailure(f"No running local server for {provider}")
+            if is_default and self.default_provider_mode == "auto":
+                external, certain = self._detect_external_codex_app()
+                if not certain:
+                    raise RuntimeFailure(
+                        f"Default App endpoint unavailable for {provider}, and process inspection was incomplete; "
+                        f"reconnect the App or run 'hmux config set --default-provider-mode managed' to start an isolated managed server"
+                    )
+                if external:
+                    pids = ", ".join(str(item["pid"]) for item in external[:4])
+                    raise RuntimeFailure(
+                        f"Default App endpoint unavailable for {provider}, and external Codex process(es) (PID {pids}) "
+                        f"are running without exposing {self.app_socket}. Reconnect the App or run "
+                        f"'hmux config set --default-provider-mode managed' to start an isolated managed server"
+                    )
             sock = str(self.run/(key(provider)[:12]+".sock"))
             # A restored/missing record must not make an existing socket our process.
             try:
-                return await self._probe(Endpoint(provider, sock, self.binary))
+                existing = await self._probe(Endpoint(provider, sock, self.binary))
             except (TransportError, RpcError, OSError):
-                pass
+                existing = None
+            if existing is not None:
+                if is_default:
+                    raise RuntimeFailure(
+                        f"Unowned socket {sock} is already responding for default provider {provider}; inspect server status"
+                    )
+                return existing
             try:
                 Path(sock).unlink(missing_ok=True)
             except OSError as error:
@@ -449,6 +628,89 @@ class Runtime:
                 self.record_path(provider).unlink(missing_ok=True)
                 Path(sock).unlink(missing_ok=True)
                 raise
+
+    async def endpoint(self, provider: str | None = None, *, start: bool = True) -> Endpoint:
+        # Always probe the running App when needed, without clobbering configured_default_provider.
+        app_ep: Endpoint | None = None
+        app_error: Exception | None = None
+        try:
+            app_ep = await self.app()
+        except (TransportError, RpcError, OSError) as error:
+            self._app_provider = None
+            self._app_checked = True
+            app_error = error
+
+        effective_provider = provider or (app_ep.provider if app_ep is not None else self.configured_default_provider)
+        if app_ep is not None and effective_provider == app_ep.provider:
+            return app_ep
+
+        is_default = effective_provider == self.configured_default_provider
+        if is_default and app_ep is None:
+            if self.default_provider_mode == "app-only":
+                raise RuntimeFailure(
+                    f"Default App endpoint unavailable for {effective_provider}; reconnect the App, "
+                    f"or configure 'hmux config set --default-provider-mode auto' (headless/no App) "
+                    f"or 'managed' (isolated server alongside an App without a control socket)"
+                ) from app_error
+            return await self._managed_endpoint(effective_provider, start=start, is_default=True)
+
+        return await self._managed_endpoint(effective_provider, start=start, is_default=False)
+
+    async def _owned_managed_for_provider(self, provider: str) -> Endpoint | None:
+        record = self.record(provider)
+        if isinstance(record, dict) and record.get("provider") == provider and self.process_matches(record):
+            ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
+            try:
+                await self._probe(ep)
+                ep.owned = True
+                return ep
+            except (TransportError, RpcError, OSError) as error:
+                raise RuntimeFailure(
+                    f"Managed {provider} process is alive but unreachable; inspect server status"
+                ) from error
+        if self._has_legacy_dir():
+            legacy = await self._legacy_service(provider)
+            if legacy is not None:
+                if not legacy.reachable:
+                    raise RuntimeFailure(
+                        f"v0.4.1 managed provider {provider} in {self.legacy_run} is alive but unreachable"
+                    )
+                return legacy.endpoint
+        return None
+
+    async def endpoint_for_thread(self, provider: str, thread_id: str, *, start: bool = True) -> Endpoint:
+        """Route an existing thread to the instance that actually holds it when both App and managed exist."""
+        managed_ep = await self._owned_managed_for_provider(provider)
+        if managed_ep is None:
+            return await self.endpoint(provider, start=start)
+
+        app_ep: Endpoint | None = None
+        try:
+            candidate = await self.app()
+            if candidate.provider == provider:
+                app_ep = candidate
+        except (TransportError, RpcError, OSError):
+            self._app_provider = None
+            self._app_checked = True
+
+        if app_ep is None:
+            return managed_ep
+
+        # Both App and an owned managed server are live for the same provider: route by loaded ownership.
+        app_loaded, managed_loaded = await asyncio.gather(
+            self.loaded_threads(app_ep),
+            self.loaded_threads(managed_ep),
+        )
+        in_app = thread_id in app_loaded
+        in_managed = thread_id in managed_loaded
+        if in_app and in_managed:
+            raise RuntimeFailure(
+                f"Thread {thread_id} is loaded in both the Codex App and managed {provider} server; "
+                f"stop the duplicate managed server with 'hmux server stop --provider {provider}'"
+            )
+        if in_managed:
+            return managed_ep
+        return app_ep
 
     async def catalog(self):
         try:
@@ -499,17 +761,22 @@ class Runtime:
         return rows
 
     async def stop(self, provider):
-        # Stop is deliberately restricted to our recorded process identity.
+        # Stop is strictly restricted to our verified owned managed process identity;
+        # the external Codex App server is never stopped by this tool.
         try:
             await self.app()
         except (TransportError, RpcError, OSError):
-            pass
-        if provider == self.default_provider:
-            raise RuntimeFailure("The default App server is never stopped by this tool")
+            self._app_provider = None
         async with self._provider_locks(provider) as lock_legacy:
             record = self.record(provider)
             legacy = None
-            if self.process_matches(record):
+            expected_sock = (self.run / (key(provider)[:12] + ".sock")).resolve()
+            if (
+                isinstance(record, dict)
+                and record.get("provider") == provider
+                and self.process_matches(record)
+                and Path(record["socket"]).resolve() == expected_sock
+            ):
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
                 path = self.record_path(provider)
             elif await lock_legacy() and (legacy := await self._legacy_service(provider)) is not None:
@@ -517,12 +784,14 @@ class Runtime:
                 if not legacy.reachable:
                     raise RuntimeFailure(f"Managed provider {provider} at {path} is unreachable; cannot check active tasks")
             else:
+                if provider in {self.default_provider, self.configured_default_provider}:
+                    raise RuntimeFailure("The default App server is never stopped by this tool")
                 raise RuntimeFailure("No matching owned process; refusing to stop a foreign or stale PID")
             if Path(ep.socket).resolve() == Path(self.app_socket).resolve():
                 raise RuntimeFailure("The default App server is never stopped by this tool")
+            loaded = await self.loaded_threads(ep)
             async with ep.rpc() as c:
-                r = await c.request("thread/loaded/list", {})
-                for tid in r.get("data", []):
+                for tid in loaded:
                     row = await c.request("thread/read", {"threadId": tid, "includeTurns": True})
                     if any(t.get("status") == "inProgress" for t in row["thread"].get("turns", [])):
                         raise RuntimeFailure("Owned server has active tasks; interrupt the intended task first")
@@ -548,9 +817,8 @@ async def build_doctor_report(
     install_meta: dict | None = None,
 ) -> dict:
     """Build a unified local/remote doctor or server-status report."""
-    rows = await runtime.status()
-    if provider:
-        rows = [r for r in rows if r["provider"] == provider]
+    all_rows = await runtime.status()
+    rows = [r for r in all_rows if r["provider"] == provider] if provider else list(all_rows)
     out: dict = {
         "version": version,
         "node": runtime.node_id,
@@ -563,6 +831,9 @@ async def build_doctor_report(
         "configFile": str(runtime.config_file),
         "binary": runtime.binary,
         "runtimeDirectory": str(runtime.run),
+        "defaultProvider": runtime.default_provider,
+        "configuredDefaultProvider": runtime.configured_default_provider,
+        "defaultProviderMode": runtime.default_provider_mode,
         "inboxChannelCount": len(tasks.inboxes.known_channels()),
         "mailScopes": tasks.mail.list_scopes(),
         "presenceCount": len([p for p in tasks.presence.list_instances() if p["status"] != "stale"]),
@@ -591,15 +862,35 @@ async def build_doctor_report(
                     f"Legacy runtimeDirectory ({runtime.legacy_run}) is not private to the current user{reason}; "
                     f"remove stale legacy sockets or restrict its permissions before reusing v0.4.1 daemons"
                 )
-        app_row = next((r for r in rows if r.get("kind") == "app"), None)
+        app_row = next((r for r in all_rows if r.get("kind") == "app"), None)
+        if app_row is not None and app_row.get("reachable"):
+            dup_managed = [
+                r for r in all_rows
+                if r.get("kind") == "managed"
+                and r.get("owned")
+                and r.get("provider") == app_row.get("provider")
+                and r.get("socket") != app_row.get("socket")
+            ]
+            if dup_managed:
+                warnings.append(
+                    f"Both the Codex App and an owned managed server are running for default provider "
+                    f"'{app_row.get('provider')}'. Once managed tasks finish, run "
+                    f"'hmux server stop --provider {app_row.get('provider')}' to avoid split instances."
+                )
         if app_row is not None and not app_row.get("reachable"):
             app_sock = Path(runtime.app_socket)
             if not app_sock.exists():
+                mode_hint = (
+                    " Set 'hmux config set --default-provider-mode auto' (headless/no App) or 'managed' "
+                    "(isolated managed server alongside a desktop App without a control socket) if needed."
+                    if runtime.default_provider_mode == "app-only"
+                    else f" Current defaultProviderMode is '{runtime.default_provider_mode}'."
+                )
                 warnings.append(
                     f"Default Codex App control socket ({runtime.app_socket}) was not found. "
                     f"Opening Codex Desktop App alone may not expose a local control socket unless its "
                     f"control daemon is enabled (or set CODEX_APP_SERVER_SOCKET). Managed non-default "
-                    f"providers can still start independently."
+                    f"providers can still start independently.{mode_hint}"
                 )
             if app_sock.parent.is_dir():
                 app_parent_sec = inspect_socket_directory(app_sock.parent)

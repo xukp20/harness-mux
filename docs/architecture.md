@@ -1,5 +1,7 @@
 # Architecture & Storage Design
 
+**English** | [简体中文](zh-CN/architecture.md)
+
 `harness-mux` (`hmux`) has a provider-isolated Codex task runtime and a file-backed collaboration bus. The bus defaults to `stateDir`. A separate `busDir` lets messaging run in a sandbox that can write only to that directory.
 
 ```text

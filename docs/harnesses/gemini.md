@@ -1,5 +1,7 @@
 # Gemini / Antigravity (AGY) Setup Guide
 
+**English** | [简体中文](../zh-CN/harnesses/gemini.md)
+
 Gemini CLI and Antigravity (AGY) join `harness-mux` over **Layer 2** (`agent-mailbox`) and can dispatch attributed tasks to local or remote Codex threads over **Layer 1** (`codex-provider-external`).
 
 ## 1. Capabilities

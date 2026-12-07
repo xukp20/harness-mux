@@ -1,5 +1,7 @@
 # Multi-Node & Heterogeneous Collaboration Guide
 
+**English** | [简体中文](zh-CN/multi-node.md)
+
 `harness-mux` (`hmux`) preserves its **zero-daemon single-machine architecture** by default. Multi-machine support is strictly opt-in and built around three principles:
 
 1. **Zero persistent broker daemons**: cross-machine traffic runs over your existing secure OpenSSH configuration (`~/.ssh/config`, keys, `ProxyJump`, or Tailscale SSH), with no open listening ports and no custom authentication layer.

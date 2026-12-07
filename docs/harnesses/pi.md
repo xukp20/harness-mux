@@ -1,5 +1,7 @@
 # Pi (`pi-coding-agent`) Setup Guide
 
+**English** | [简体中文](../zh-CN/harnesses/pi.md)
+
 Pi (`@earendil-works/pi-coding-agent`, verified on `1.8.0`) works out of the box with `harness-mux` for offline `mail`, outbound `inbox push`, and driving Codex threads. Adding the optional **`pi-async@0.5.4`** extension enables full idle background doorbell wakeups.
 
 ## 1. Capabilities
