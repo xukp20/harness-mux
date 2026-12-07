@@ -22,8 +22,8 @@ def _safe_read_json(path: Path):
 
 
 @contextmanager
-def _cleanup_lock(path: Path, *, dry_run: bool, shared_fs: bool = False):
-    lock = FileLock(path, timeout=0, create=not dry_run, shared_fs=shared_fs)
+def _cleanup_lock(path: Path, *, dry_run: bool, shared_fs: bool = False, legacy_flock: bool = False):
+    lock = FileLock(path, timeout=0, create=not dry_run, shared_fs=shared_fs, legacy_flock=legacy_flock)
     try:
         lock.acquire()
     except FileNotFoundError:
@@ -113,7 +113,9 @@ def run_gc(
             bus_record = isinstance(data, dict) and data.get("storage") == "bus"
             if bus_only and not bus_record:
                 continue
-            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run, shared_fs=bus_record and shared_fs) as free:
+            shared_receipts = shared_fs and (root == effective_bus_dir or bus_record)
+            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run, shared_fs=shared_receipts,
+                               legacy_flock=True) as free:
                 if not free:
                     skipped_active += 1
                     continue

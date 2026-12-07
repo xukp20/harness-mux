@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import csv
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -85,6 +86,14 @@ class Endpoint:
 
     def rpc(self, timeout: float = 15):
         return Rpc(self.socket, self.binary, timeout)
+
+
+@dataclass(frozen=True)
+class ManagedService:
+    endpoint: Endpoint
+    record_path: Path
+    record: dict
+    reachable: bool
 
 
 class Runtime:
@@ -187,7 +196,23 @@ class Runtime:
         except (psutil.Error, OSError, RuntimeError):
             return False
 
-    async def _legacy_endpoint(self, provider: str) -> Endpoint | None:
+    def _has_legacy_dir(self) -> bool:
+        try:
+            return self.legacy_run.is_dir() and not self.legacy_run.samefile(self.run)
+        except FileNotFoundError:
+            return False
+
+    @asynccontextmanager
+    async def _provider_locks(self, provider: str):
+        lock_name = key(provider) + ".lock"
+        async with AsyncExitStack() as locks:
+            await locks.enter_async_context(locked(self.run / lock_name))
+            has_legacy = self._has_legacy_dir()
+            if has_legacy:
+                await locks.enter_async_context(locked(self.legacy_run / lock_name))
+            yield has_legacy
+
+    async def _legacy_service(self, provider: str) -> ManagedService | None:
         path = self.legacy_run / (key(provider) + ".json")
         socket = self.legacy_run / (key(provider)[:12] + ".sock")
         diagnostic = f"Cannot verify v0.4.1 managed provider {provider} in {self.legacy_run}"
@@ -197,6 +222,18 @@ class Runtime:
             raise RuntimeFailure(f"{diagnostic}: cannot read the provider record") from error
         pid = record.get("pid") if isinstance(record, dict) else None
         live = isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid)
+        if live:
+            try:
+                created = psutil.Process(pid).create_time()
+            except psutil.NoSuchProcess:
+                live = False
+            except psutil.Error:
+                pass  # An inaccessible PID is still an ownership conflict.
+            else:
+                old_created = record.get("created")
+                if (type(old_created) in (int, float) and math.isfinite(old_created)
+                        and math.isfinite(created) and abs(created - old_created) >= .01):
+                    live = False  # The recorded service's PID has been reused.
         if live and not self._legacy_process_matches(record, provider, socket):
             raise RuntimeFailure(f"{diagnostic}: PID {pid} is alive but ownership is unclear; inspect the legacy service")
         if not live and not socket.exists():
@@ -205,15 +242,29 @@ class Runtime:
                       version=record.get("version") if live else None)
         try:
             await self._probe(ep)
-        except (TransportError, RpcError, OSError) as error:
-            if not live:
-                return None
-            raise RuntimeFailure(f"{diagnostic}: the owned process is alive but its endpoint is unreachable") from error
-        except RuntimeFailure as error:
+        except (TransportError, OSError):
+            return ManagedService(ep, path, record, False) if live else None
+        except (RpcError, RuntimeFailure) as error:
             raise RuntimeFailure(f"{diagnostic}: {error}") from error
         if not self._legacy_process_matches(record, provider, socket):
             raise RuntimeFailure(f"{diagnostic}: an endpoint responded without matching process ownership")
-        return ep
+        return ManagedService(ep, path, record, True)
+
+    async def legacy_services(self):
+        """Discover verifiably owned v0.4.1 services without taking write locks."""
+        if not self._has_legacy_dir():
+            return
+        for path in sorted(self.legacy_run.glob("*.json")):
+            try:
+                record = read_json(path)
+                provider = record.get("provider") if isinstance(record, dict) else None
+                if not isinstance(provider, str) or not provider or path.name != key(provider) + ".json":
+                    continue
+                service = await self._legacy_service(provider)
+            except (OSError, ValueError, RuntimeFailure):
+                continue
+            if service is not None:
+                yield service
 
     async def _probe(self, ep: Endpoint):
         async with ep.rpc(timeout=3) as c:
@@ -238,9 +289,7 @@ class Runtime:
         providers = self.config.get("model_providers", {})
         if provider != "openai" and provider not in providers:
             raise RuntimeFailure(f"Unknown native provider ID: {provider}")
-        async with AsyncExitStack() as locks:
-            lock_name = key(provider) + ".lock"
-            await locks.enter_async_context(locked(self.run / lock_name))
+        async with self._provider_locks(provider) as has_legacy:
             record = self.record(provider)
             if record:
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
@@ -251,11 +300,14 @@ class Runtime:
                 except (TransportError, RpcError, OSError):
                     if self.process_matches(record):
                         raise RuntimeFailure(f"Managed {provider} process is alive but unreachable; inspect server status")
-            if self.legacy_run.is_dir() and not self.legacy_run.samefile(self.run):
-                await locks.enter_async_context(locked(self.legacy_run / lock_name))
-                previous = await self._legacy_endpoint(provider)
+            if has_legacy:
+                previous = await self._legacy_service(provider)
                 if previous is not None:
-                    return previous
+                    if not previous.reachable:
+                        raise RuntimeFailure(
+                            f"v0.4.1 managed provider {provider} in {self.legacy_run} is alive but unreachable"
+                        )
+                    return previous.endpoint
             if not start:
                 raise RuntimeFailure(f"No running local server for {provider}")
             sock = str(self.run/(key(provider)[:12]+".sock"))
@@ -317,6 +369,9 @@ class Runtime:
                     return await self._probe(ep)
                 except (TransportError, RpcError, OSError):
                     continue
+            async for service in self.legacy_services():
+                if service.reachable:
+                    return service.endpoint
         raise RuntimeFailure("No reachable catalog endpoint; connect the App or ensure a provider server")
 
     async def status(self):
@@ -336,6 +391,9 @@ class Runtime:
             except (TransportError, RpcError, OSError):
                 reachable = False
             rows.append({**asdict(ep), "owned": self.process_matches(record), "reachable": reachable, "kind": "managed", "log": record.get("log")})
+        async for service in self.legacy_services():
+            rows.append({**asdict(service.endpoint), "reachable": service.reachable,
+                         "kind": "managed", "log": service.record.get("log")})
         return rows
 
     async def stop(self, provider):
@@ -346,11 +404,20 @@ class Runtime:
             pass
         if provider == self.default_provider:
             raise RuntimeFailure("The default App server is never stopped by this tool")
-        async with locked(self.run/(key(provider)+".lock")):
+        async with self._provider_locks(provider) as has_legacy:
             record = self.record(provider)
-            if not self.process_matches(record):
+            legacy = None
+            if self.process_matches(record):
+                ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
+                path = self.record_path(provider)
+            elif has_legacy and (legacy := await self._legacy_service(provider)) is not None:
+                ep, path, record = legacy.endpoint, legacy.record_path, legacy.record
+                if not legacy.reachable:
+                    raise RuntimeFailure(f"Managed provider {provider} at {path} is unreachable; cannot check active tasks")
+            else:
                 raise RuntimeFailure("No matching owned process; refusing to stop a foreign or stale PID")
-            ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
+            if Path(ep.socket).resolve() == Path(self.app_socket).resolve():
+                raise RuntimeFailure("The default App server is never stopped by this tool")
             async with ep.rpc() as c:
                 r = await c.request("thread/loaded/list", {})
                 for tid in r.get("data", []):
@@ -358,8 +425,12 @@ class Runtime:
                     if any(t.get("status") == "inProgress" for t in row["thread"].get("turns", [])):
                         raise RuntimeFailure("Owned server has active tasks; interrupt the intended task first")
             process = psutil.Process(record["pid"])
+            matches = (self._legacy_process_matches(record, provider, Path(ep.socket))
+                       if legacy is not None else self.process_matches(record))
+            if not matches:
+                raise RuntimeFailure("Managed process identity changed while checking active tasks")
             process.terminate()
             await asyncio.to_thread(process.wait, 15)
-            self.record_path(provider).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
             Path(record["socket"]).unlink(missing_ok=True)
             return {"provider": provider, "stopped": True, "pid": record["pid"]}

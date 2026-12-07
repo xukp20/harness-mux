@@ -134,17 +134,19 @@ _local_locks_guard = threading.Lock()
 
 
 class FileLock:
-    def __init__(self, path: Path, timeout: float = 30, *, shared_fs: bool = False, create: bool = True):
+    def __init__(self, path: Path, timeout: float = 30, *, shared_fs: bool = False, create: bool = True,
+                 legacy_flock: bool = False):
         self.path = path
         self.timeout = timeout
         self.shared_fs = bool(shared_fs)
+        self.legacy_flock = legacy_flock
         self.create = create
         self.stream = None
         self.local_lock = None
 
     def acquire(self):
         deadline = time.monotonic() + self.timeout
-        if self.shared_fs and os.name != "nt":
+        if (self.shared_fs or self.legacy_flock) and os.name != "nt":
             # lockf locks are process-wide. Serialize local callers before opening the file.
             path = self.path.resolve()
             with _local_locks_guard:
@@ -169,6 +171,11 @@ class FileLock:
             raise
 
     def _acquire_file(self, deadline):
+        # Shared-bus receipts also exclude v0.4.2's flock-only writers. On
+        # Linux NFS, flock is already emulated by a whole-file POSIX lock.
+        take_flock = not self.shared_fs or (
+            self.legacy_flock and os.name != "nt" and detect_network_fs(self.path) not in {"nfs", "nfs4"}
+        )
         while True:
             try:
                 self.stream.seek(0)
@@ -177,11 +184,11 @@ class FileLock:
                     msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
+                    if take_flock:
+                        fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if self.shared_fs:
                         # POSIX F_SETLK record lock propagates across NFSv4 / CephFS clients.
                         fcntl.lockf(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    else:
-                        fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except (BlockingIOError, OSError):
                 if time.monotonic() >= deadline:
@@ -208,6 +215,8 @@ class FileLock:
     def _close(self):
         try:
             if self.stream is not None:
+                # Closing also releases a compatibility flock (or one acquired
+                # before a POSIX lock timed out).
                 self.stream.close()
                 self.stream = None
         finally:
@@ -223,8 +232,8 @@ class FileLock:
 
 
 @asynccontextmanager
-async def locked(path: Path, timeout: float = 30, *, shared_fs: bool = False):
-    lock = FileLock(path, timeout, shared_fs=shared_fs)
+async def locked(path: Path, timeout: float = 30, *, shared_fs: bool = False, legacy_flock: bool = False):
+    lock = FileLock(path, timeout, shared_fs=shared_fs, legacy_flock=legacy_flock)
     # Shield acquisition: cancellation must not leave a later acquired lock open.
     task = asyncio.create_task(asyncio.to_thread(lock.acquire))
     try:

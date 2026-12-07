@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from harness_mux import runtime as runtime_mod
 
 from codex_provider_runtime.cli import parser, run, status_code
 from codex_provider_runtime.runtime import RuntimeFailure, Runtime
-from codex_provider_runtime.state import atomic_json, key, read_json
+from codex_provider_runtime.state import FileLock, atomic_json, key, read_json
 from codex_provider_runtime.tasks import Tasks, select_name
 from codex_provider_runtime.transport import TransportError
 
@@ -27,8 +28,8 @@ def test_exact_name_and_ambiguity():
         select_name(rows, "missing")
 
 
-@pytest.mark.parametrize("outcome", ["reuse", "foreign-home", "provider-mismatch"])
-async def test_v041_provider_endpoint_reused_only_with_verified_identity(tmp_path, monkeypatch, outcome):
+@pytest.fixture
+def legacy_provider(tmp_path, monkeypatch):
     home, state, run_root = tmp_path / "codex", tmp_path / "custom-state", tmp_path / "run"
     home.mkdir()
     (home / "config.toml").write_text("[model_providers.fixture]\nname='fixture'\n")
@@ -40,16 +41,27 @@ async def test_v041_provider_endpoint_reused_only_with_verified_identity(tmp_pat
     legacy = run_root / ("cpr-" + key(str(state) + user)[:12])
     socket_path = legacy / (key("fixture")[:12] + ".sock")
     pid = 321
-    atomic_json(legacy / (key("fixture") + ".json"),
+    record_path = legacy / (key("fixture") + ".json")
+    atomic_json(record_path,
                 {"owned": True, "pid": pid, "created": 123.0, "provider": "fixture",
                  "socket": str(socket_path), "binary": sys.executable})
     fixture_process = SimpleNamespace(
         create_time=lambda: 123.0, cmdline=lambda: ["codex", "app-server", f"unix://{socket_path}"],
-        environ=lambda: {"CODEX_HOME": str(tmp_path / "other" if outcome == "foreign-home" else home)},
+        environ=lambda: {"CODEX_HOME": str(home)},
     )
     monkeypatch.setattr(runtime_mod.psutil, "pid_exists", lambda value: value == pid)
     monkeypatch.setattr(runtime_mod.psutil, "Process", lambda value: fixture_process)
     monkeypatch.setattr(runtime_mod.subprocess, "Popen", lambda *a, **kw: pytest.fail("A second provider server was started"))
+    monkeypatch.setattr(service, "app", AsyncMock(side_effect=TransportError("isolated App is offline")))
+    assert service.legacy_run == legacy and service.run != legacy
+    return service, record_path, socket_path, pid, fixture_process
+
+
+@pytest.mark.parametrize("outcome", ["reuse", "foreign-home", "provider-mismatch"])
+async def test_v041_provider_endpoint_reused_only_with_verified_identity(legacy_provider, monkeypatch, outcome):
+    service, _, socket_path, pid, fixture_process = legacy_provider
+    if outcome == "foreign-home":
+        fixture_process.environ = lambda: {"CODEX_HOME": str(service.home.with_name("other"))}
 
     async def probe(endpoint):
         assert endpoint.socket == str(socket_path)
@@ -58,7 +70,6 @@ async def test_v041_provider_endpoint_reused_only_with_verified_identity(tmp_pat
         return endpoint
 
     monkeypatch.setattr(service, "_probe", probe)
-    assert service.legacy_run == legacy and service.run != legacy
     if outcome == "reuse":
         result = await service.endpoint("fixture")
         assert result.owned and result.pid == pid and result.socket == str(socket_path)
@@ -66,6 +77,85 @@ async def test_v041_provider_endpoint_reused_only_with_verified_identity(tmp_pat
         with pytest.raises(RuntimeFailure, match=r"v0\.4\.1 managed provider fixture"):
             await service.endpoint("fixture")
     assert not service.record_path("fixture").exists()
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_legacy_status_catalog_and_safe_stop(legacy_provider, monkeypatch, reachable):
+    service, record_path, socket_path, pid, fixture_process = legacy_provider
+    socket_path.touch()
+    current_path = service.record_path("fixture")
+    atomic_json(current_path, {"owned": False})
+    terminated = []
+
+    async def probe(endpoint):
+        assert endpoint.socket == str(socket_path)
+        if not reachable:
+            raise TransportError("isolated legacy endpoint is offline")
+        return endpoint
+
+    @asynccontextmanager
+    async def rpc(endpoint, **_):
+        assert endpoint.socket == str(socket_path)
+        yield SimpleNamespace(request=AsyncMock(return_value={"data": []}))
+
+    def terminate():
+        with pytest.raises(TimeoutError):
+            with FileLock(record_path.with_suffix(".lock"), timeout=0):
+                pytest.fail("Legacy stop did not retain the legacy provider lock")
+        terminated.append(pid)
+
+    fixture_process.terminate = terminate
+    fixture_process.wait = lambda timeout: None
+    monkeypatch.setattr(service, "_probe", probe)
+    monkeypatch.setattr(runtime_mod.Endpoint, "rpc", rpc)
+
+    rows = await service.status()
+    assert [(row["kind"], row["reachable"]) for row in rows] == [("app", False), ("managed", reachable)]
+    assert rows[1]["owned"] and rows[1]["pid"] == pid
+    if reachable:
+        assert (await service.catalog()).socket == str(socket_path)
+        assert [ep.socket for ep in await Tasks(service).catalogs()] == [str(socket_path)]
+        assert (await service.stop("fixture"))["stopped"]
+        assert terminated == [pid]
+        assert not record_path.exists() and not socket_path.exists()
+    else:
+        with pytest.raises(RuntimeFailure, match="No reachable catalog endpoint"):
+            await service.catalog()
+        with pytest.raises(RuntimeFailure, match="unreachable; cannot check active tasks"):
+            await service.stop("fixture")
+        assert not terminated and record_path.exists() and socket_path.exists()
+    assert current_path.exists()
+
+
+@pytest.mark.parametrize("old_socket", ["missing", "unreachable", "responding"])
+async def test_reused_legacy_pid_blocks_only_if_old_endpoint_responds(legacy_provider, monkeypatch, old_socket):
+    service, record_path, socket_path, _, fixture_process = legacy_provider
+    fixture_process.create_time = lambda: 456.0
+    if old_socket != "missing":
+        socket_path.touch()
+
+    class StartRequested(Exception):
+        pass
+
+    def start(*_args, **_kwargs):
+        raise StartRequested()
+
+    async def probe(endpoint):
+        if endpoint.socket == str(socket_path):
+            assert old_socket != "missing"
+            if old_socket == "responding":
+                return endpoint
+        raise TransportError("isolated endpoint is unavailable")
+
+    monkeypatch.setattr(service, "_probe", probe)
+    monkeypatch.setattr(runtime_mod.subprocess, "Popen", start)
+    if old_socket == "responding":
+        with pytest.raises(RuntimeFailure, match="endpoint responded without matching process ownership"):
+            await service.endpoint("fixture")
+    else:
+        with pytest.raises(StartRequested):
+            await service.endpoint("fixture")
+    assert record_path.exists()  # The new runtime never deletes the old process's record.
 
 
 async def test_receipt_reuses_success_and_rejects_different_body(tmp_path):

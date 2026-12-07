@@ -29,6 +29,17 @@ from .transport import RpcError, TransportError
 
 
 PROTO_VERSION = 1
+_lease_epoch_lock = threading.Lock()
+_last_lease_epoch = 0
+
+
+def _next_lease_epoch() -> int:
+    global _last_lease_epoch
+    # Wall-clock microseconds keep the values comparable across processes and
+    # hosts. Fence ties and clock reversals between callers in this process.
+    with _lease_epoch_lock:
+        _last_lease_epoch = max(time.time_ns() // 1_000, _last_lease_epoch + 1)
+        return _last_lease_epoch
 
 
 class DeliveryUnknownError(RuntimeError):
@@ -858,7 +869,7 @@ async def wait_across_nodes(
 ) -> dict[str, Any]:
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
-    lease_epoch = int(time.time() * 1000)
+    lease_epoch = _next_lease_epoch() if consumer else None
     remote_consumer = registry.qualify_sender(consumer) if consumer else None
     qualified_sender = registry.qualify_sender(sender) if sender else None
 

@@ -322,11 +322,43 @@ async def test_released_epoch_fences_delayed_wait_without_invalidating_peek(tmp_
         token = store.stage_commit(tmp_path, consumer, lease, baseline, working, bus_only=True)
     metadata = json.loads(store.lease_meta_path(consumer).read_bytes())
     assert not metadata["active"] and metadata["lastEpoch"] == 200
-    with pytest.raises(ConsumerBusyError, match="stale epoch 100"):
-        async with store.lease(consumer, epoch=100):
-            pytest.fail("A delayed lease superseded a released cursor token")
+    for delayed in (100, 200):
+        with pytest.raises(ConsumerBusyError, match=f"stale epoch {delayed}"):
+            async with store.lease(consumer, epoch=delayed):
+                pytest.fail("A delayed lease superseded a released cursor token")
     assert (await store.apply_commit(tmp_path, token))["committed"]
     assert store.load(consumer)["inboxes"]["coord"]["lastSeq"] == 1
+
+
+async def test_cross_node_wait_lease_epochs_increase_during_a_clock_tie(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    save_node_config("peer", {"target": "peer-host"}, config_path=config)
+    registry = NodeRegistry.load(config_path=config, state_dir=tmp_path / "state")
+    clock = 1_800_000_000_000_001_000
+    monkeypatch.setattr(rpc_mod.time, "time_ns", lambda: clock)
+    monkeypatch.setattr(rpc_mod, "_last_lease_epoch", 0)
+    delivered = []
+
+    async def call_wait(self, args, **_kwargs):
+        delivered.append(args["leaseEpoch"])
+        return {"status": "timeout", "events": []}
+
+    monkeypatch.setattr(SshTransport, "call_wait", call_wait)
+
+    async def wait():
+        return await rpc_mod.wait_across_nodes(
+            registry=registry, local_tasks=None, local_rows=[], local_inboxes=[],
+            remote_targets={"peer": {"threads": [], "names": [], "inboxes": ["coord"]}},
+            inbox_kinds=[], markers=[], marker_mode="line", consumer="lead", no_advance=False,
+            timeout=1, idle_timeout=0, sender=None, external=False, commit_callbacks=None,
+        )
+
+    await asyncio.gather(wait(), wait())
+    clock -= 100_000
+    await wait()
+    first = 1_800_000_000_000_001
+    assert sorted(delivered[:2]) == [first, first + 1]
+    assert delivered[2] == first + 2
 
 
 def test_daemon_free_presence_states_and_gc(tmp_path: Path):

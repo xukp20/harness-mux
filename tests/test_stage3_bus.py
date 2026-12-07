@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -13,7 +15,7 @@ import pytest
 
 from harness_mux import cli, inbox, presence, rpc, runtime
 from harness_mux.inbox import InboxDoorbell, InboxStore, doorbell_prefix, poke_doorbells
-from harness_mux.state import atomic_json, key
+from harness_mux.state import FileLock, atomic_json, key
 from harness_mux.tasks import Tasks
 
 
@@ -176,6 +178,77 @@ def test_shared_directory_receipts_and_event_recovery_survive_rollback(isolated_
     retry = _cli(capsys, push + ["--summary", "one delivery"])
     assert retry["reusedReceipt"] and retry["id"] == first["id"]
     assert InboxStore(bus, bus / "unused").latest_seq("coord") == 1
+
+
+def test_retained_event_distinguishes_json_types_after_receipt_gc(isolated_bus, capsys):
+    _, state, bus = isolated_bus
+    push = ["inbox", "push", "--channel", "coord", "--kind", "done", "--summary", "typed payload",
+            "--request-id", "typed", "--payload-json"]
+    initial = _cli(capsys, push + ['{"value":true,"other":2}'])
+    assert _cli(capsys, ["gc", "--bus-only", "--max-age-days", "0"])["receiptsFilesRemoved"] == 1
+    rejected = _cli(capsys, push + ['{"other":2,"value":1}'], expected=2)
+    assert "different inbox event" in rejected["error"]
+    assert not (bus / "receipts" / f"{key('typed')}.json").exists()
+    retry = _cli(capsys, push + ['{"other":2, "value":true}'])
+    assert retry["reusedReceipt"] and retry["id"] == initial["id"]
+    assert InboxStore(bus, bus / "unused").latest_seq("coord") == 1
+    assert not list(state.iterdir())
+
+
+@pytest.mark.skipif(sys.platform not in ("linux",), reason="Linux independent flock and POSIX lock protocols")
+async def test_shared_bus_receipt_excludes_legacy_and_shared_writers(isolated_bus, monkeypatch):
+    _, state, bus = isolated_bus
+    monkeypatch.setenv("HMUX_BUS", "lock-test")
+    rt = runtime.Runtime(bus_only=True)
+    assert rt.shared_bus and rt.state == state
+    tasks = Tasks(rt)
+    request_id = "concurrent"
+    lock_path = bus / "receipts" / f"{key(request_id)}.lock"
+    probe = """
+import fcntl
+import json
+import sys
+
+acquired = []
+with open(sys.argv[1], "r+b") as record:
+    for name in ("flock", "lockf"):
+        lock = getattr(fcntl, name)
+        try:
+            lock(record.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        acquired.append(name)
+        lock(record.fileno(), fcntl.LOCK_UN)
+print(json.dumps(acquired))
+"""
+
+    async def competing_locks():
+        result = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", probe, str(lock_path)],
+                                         capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    async def append():
+        assert await competing_locks() == []
+        return await tasks.inboxes.push("coord", kind="done", summary="delivered", request_id=request_id)
+
+    result = await tasks.mutate(request_id, {"summary": "delivered"}, append, bus_only=True)
+    assert result["seq"] == 1
+    assert await competing_locks() == ["flock", "lockf"]
+    assert not list(state.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux legacy receipt flock")
+def test_bus_gc_respects_legacy_flock_on_shared_receipt(isolated_bus, capsys, monkeypatch):
+    _, _, bus = isolated_bus
+    monkeypatch.setenv("HMUX_BUS", "lock-test")
+    _cli(capsys, ["inbox", "push", "--channel", "coord", "--kind", "done", "--summary", "ready", "--request-id", "locked"])
+    receipt = bus / "receipts" / f"{key('locked')}.json"
+    args = ["gc", "--bus-only", "--max-age-days", "0"]
+    with FileLock(receipt.with_suffix(".lock")):
+        result = _cli(capsys, args)
+        assert result["receiptsFilesRemoved"] == 0 and result["skippedActive"] == 1
+        assert receipt.is_file()
+    assert _cli(capsys, args)["receiptsFilesRemoved"] == 1
 
 
 def test_doorbell_config_and_environment_precedence(isolated_bus, tmp_path, capsys, monkeypatch):
@@ -395,3 +468,23 @@ def test_activity_does_not_extend_cross_namespace_listener_ttl(tmp_path, monkeyp
     assert store.list_instances(now=116)[0]["status"] == "recent"
     now = 117
     assert not store.touch("pi", instance_id=listener["instanceId"])["listeners"]
+
+
+def test_legacy_presence_last_seen_retains_cross_namespace_listener(tmp_path, monkeypatch):
+    now = 1_000.0
+    monkeypatch.setattr(presence.time, "time", lambda: now)
+    monkeypatch.setattr(presence, "pid_namespace", lambda: "outside")
+    monkeypatch.setattr(presence.psutil, "pid_exists", lambda _pid: pytest.fail("cross-namespace PID lookup"))
+    store = presence.PresenceStore(tmp_path, "host")
+    instance = "pi:host:legacy"
+    atomic_json(store.path(instance), {
+        "instanceId": instance, "node": "host", "armed": True, "pid": 42, "pidNamespace": "old-sandbox",
+        "listenerId": "old-listener", "channels": ["coord"], "socketPaths": ["/tmp/old.sock"],
+        "armedAt": 550, "lastSeen": 950, "ttl": 300,
+    })
+    assert store.list_instances()[0]["armed"]
+    touched = store.touch("pi", instance_id=instance)
+    assert touched["lastSeen"] == now
+    assert touched["listeners"]["old-listener"]["listenerSeen"] == 950
+    assert list(store.doorbell_paths("coord")) == [Path("/tmp/old.sock")]
+    assert store.list_instances(now=1_251)[0]["status"] == "recent"

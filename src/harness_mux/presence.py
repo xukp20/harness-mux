@@ -92,7 +92,7 @@ class PresenceStore:
         # Pre-0.6 records exposed a single listener at the top level.
         listener = {field: record[field] for field in _LISTENER_FIELDS if field in record}
         listener["listenerChannels"] = record.get("listenerChannels", record.get("channels") or [])
-        listener["listenerSeen"] = record.get("listenerSeen") or record.get("armedAt") or record.get("lastSeen", 0)
+        listener["listenerSeen"] = record.get("lastSeen") or record.get("armedAt") or 0
         return {record.get("listenerId") or "legacy": listener}
 
     @staticmethod

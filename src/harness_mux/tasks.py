@@ -95,6 +95,11 @@ class Tasks:
             ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
             if ep.socket != primary.socket:
                 endpoints.append(ep)
+        seen = {endpoint.socket for endpoint in endpoints}
+        async for service in self.runtime.legacy_services():
+            if service.reachable and service.endpoint.socket not in seen:
+                endpoints.append(service.endpoint)
+                seen.add(service.endpoint.socket)
         return endpoints
 
     async def loaded_ids(self, c):
@@ -933,8 +938,10 @@ class Tasks:
         request_id = request_id or str(uuid.uuid4())
         root = self._bus_dir if bus_only else self.runtime.state
         path = root/"receipts"/(key(request_id)+".json")
+        # Preserve the v0.4.2 fingerprint bytes for shared-directory retries.
         fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        async with locked(path.with_suffix(".lock"), timeout=60, shared_fs=bus_only and self._shared_bus):
+        async with locked(path.with_suffix(".lock"), timeout=60, shared_fs=bus_only and self._shared_bus,
+                          legacy_flock=True):
             previous = read_json(path)
             if previous:
                 if previous["fingerprint"] != fingerprint:

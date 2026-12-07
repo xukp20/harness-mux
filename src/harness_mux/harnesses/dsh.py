@@ -20,6 +20,8 @@ _STOCK_BUNDLES = {
     "sdk": [_BASE, "@deepseek-ai/dsh-sdk-app"],
     "sdk-minimal": ["@deepseek-ai/dsh-sdk-minimal"],
 }
+# dsh-app-boot normalizes this exact retired tuple before loading headless.
+_HISTORICAL_HEADLESS = [_BASE, "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-headless"]
 
 
 def _stock_profile(manifest: Path) -> bool:
@@ -32,7 +34,10 @@ def _stock_profile(manifest: Path) -> bool:
         return False
     dsh = data.get("dsh") if isinstance(data, dict) else None
     profile = dsh.get("profile") if isinstance(dsh, dict) else None
-    return isinstance(profile, dict) and profile.get("bundles") == _STOCK_BUNDLES.get(name, [_BASE])
+    bundles = profile.get("bundles") if isinstance(profile, dict) else None
+    return bundles == _STOCK_BUNDLES.get(name, [_BASE]) or (
+        name == "headless" and bundles == _HISTORICAL_HEADLESS
+    )
 
 
 def _fields(node):
@@ -91,7 +96,7 @@ def _inspect(paths: list[Path]) -> tuple[dict, list[dict], list[str]]:
             if name == "sandbox-policy" and str(path) not in conflicts:
                 conflicts.append(str(path))
             if name in ("sandbox-policy", "tool-jobs") and "config" in fields:
-                rows[name] = _fields(fields["config"])
+                rows[name] = fields["config"]
     return rows, files, conflicts
 
 
@@ -114,10 +119,13 @@ def diagnostics(home: Path, bus: Path) -> dict:
         stock = _stock_profile(profile / "package.json")
         rows, files, _ = _inspect([profile / _HOST_PATCH, home / _HOST_PATCH])
         policy_unknown = not stock or any("error" in item for item in files)
-        root = rows.get("sandbox-policy", {}).get("additionalWritableRoots")
+        sandbox = rows.get("sandbox-policy")
+        root = _fields(sandbox).get("additionalWritableRoots")
         roots = [_scalar(value) for value in root.value] if isinstance(root, SequenceNode) else None
         if policy_unknown:
             roots_status = "unknown"
+        elif _dynamic(sandbox):
+            roots_status = "dynamic"
         elif root is None:
             roots_status = "cli" if name == "headless" and "sandbox-policy" not in rows else "unset"
         elif _dynamic(root) or (isinstance(root, SequenceNode) and any(_dynamic(value) for value in root.value)):
@@ -126,10 +134,11 @@ def diagnostics(home: Path, bus: Path) -> dict:
             roots_status = "includes-bus" if str(bus) in roots else "configured"
         else:
             roots_status = "unknown"
-        jobs = rows.get("tool-jobs", {})
+        job_config = rows.get("tool-jobs")
+        jobs = _fields(job_config)
         raw_limit = _scalar(jobs.get("maxConsecutiveWakes"))
         limit = int(raw_limit) if raw_limit and raw_limit.isascii() and raw_limit.isdecimal() and len(raw_limit) < 20 else None
-        if policy_unknown:
+        if policy_unknown or _dynamic(job_config):
             wake_status = "unknown"
         elif _scalar(jobs.get("completionDelivery")) == "quiet":
             wake_status = "quiet"

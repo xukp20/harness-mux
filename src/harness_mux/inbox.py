@@ -437,7 +437,10 @@ class InboxStore:
                         if previous.get("requestId") != request_id:
                             continue
                         payload_fields = event_fields | (previous.keys() - {"id", "seq", "ts"})
-                        if any(previous.get(field) != record.get(field) for field in payload_fields):
+                        previous_body = {field: previous.get(field) for field in payload_fields}
+                        request_body = {field: record.get(field) for field in payload_fields}
+                        options = {"sort_keys": True, "separators": (",", ":")}
+                        if json.dumps(previous_body, **options) != json.dumps(request_body, **options):
                             raise InboxUsageError("Request ID already belongs to a different inbox event")
                         return {**previous, "notifiedListeners": 0, "reusedReceipt": True}
             serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
@@ -737,7 +740,7 @@ class CursorStore:
             if isinstance(existing, dict):
                 last_epoch = max(int(existing.get("lastEpoch", existing.get("epoch") or 0)),
                                  int(existing.get("epoch") or 0))
-                if epoch is not None and my_epoch < last_epoch:
+                if epoch is not None and my_epoch <= last_epoch:
                     raise ConsumerBusyError(
                         f"Consumer '{consumer}' rejected stale epoch {my_epoch}; highest seen is {last_epoch}"
                     )

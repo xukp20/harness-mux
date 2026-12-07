@@ -113,19 +113,19 @@ def test_doctor_reads_dsh_profiles_and_preserves_dynamic_patch(homes, tmp_path, 
     assert "patchCommand" not in preview and not (home / "skills").exists()
 
 
-@pytest.mark.parametrize("bundles", [
-    ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"],
-    ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "file:../read-only-policy"],
-    ["@deepseek-ai/dsh-headless", "@deepseek-ai/dsh-base"],
+@pytest.mark.parametrize(("bundles", "stock"), [
+    (["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"], True),
+    (["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-headless"], True),
+    (["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "file:../read-only-policy"], False),
+    (["@deepseek-ai/dsh-headless", "@deepseek-ai/dsh-base"], False),
 ])
-def test_dsh_overlay_requires_stock_bundle_order(homes, capsys, bundles):
+def test_dsh_overlay_requires_stock_bundle_order(homes, capsys, bundles, stock):
     home = homes["dsh"]
     profile = home / "profiles/headless"
     profile.mkdir(parents=True)
     manifest = profile / "package.json"
     content = json.dumps({"dsh": {"profile": {"bundles": bundles}}})
     manifest.write_text(content)
-    stock = bundles == ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"]
     row = call(capsys, "harness", "doctor", "dsh")["harnesses"][0]
     assert row["additionalWritableRoots"]["status"] == ("cli" if stock else "unknown")
     assert row["maxConsecutiveWakes"]["status"] == ("unlimited" if stock else "unknown")
@@ -136,6 +136,26 @@ def test_dsh_overlay_requires_stock_bundle_order(homes, capsys, bundles):
         assert result["patchConflicts"] == [str(manifest)]
         assert "--add-dir" in result["patchHint"]
     assert manifest.read_text() == content
+
+
+def test_dsh_doctor_preserves_dynamic_config_at_the_effective_layer(homes, capsys):
+    home = homes["dsh"]
+    profile = home / "profiles/headless"
+    profile.mkdir(parents=True)
+    (profile / "cordis.patch.yml").write_text(
+        "- id: sandbox-policy\n  config: {additionalWritableRoots: ['/tmp/fixture']}\n"
+        "- id: tool-jobs\n  config: {maxConsecutiveWakes: 4}\n"
+    )
+    patch = home / "cordis.patch.yml"
+    contents = (
+        "- id: sandbox-policy\n  config: !!js 'getSandboxSettings()'\n"
+        "- id: tool-jobs\n  config: !!js 'getJobsSettings()'\n"
+    )
+    patch.write_text(contents)
+    row = call(capsys, "harness", "doctor", "dsh")["harnesses"][0]
+    assert row["additionalWritableRoots"]["status"] == "dynamic"
+    assert row["maxConsecutiveWakes"] == {"status": "unknown", "limit": None}
+    assert patch.read_text() == contents
 
 
 def seed_codex_sources(home):

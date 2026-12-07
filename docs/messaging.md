@@ -131,9 +131,9 @@ hmux inbox ack --channel lean-coord --consumer agy-main --latest
 
 Inbox push receipts and inbox-only `wait --peek` tokens live under `<busDir>/receipts/` and `<busDir>/commits/`. Commit a peeked cursor with `hmux commit --token TOKEN`. Task receipts, task wait tokens and watcher logs use the node-local state directory. Full GC prunes expired files across both directories and preserves mail, cursors, pending receipts, active locks, and live watches.
 
-When `stateDir` and `busDir` are the same physical directory, old and new releases read the same inbox receipts. Keep those receipts through the rollback window. The current release can also recover a matching retained event when an explicit request ID is retried on its original channel.
+When `stateDir` and `busDir` are the same physical directory, old and new releases read the same inbox receipts. Shared receipt writers use the channel's POSIX lock protocol and honor the v0.4.2 receipt lock on that same file. Keep the receipts through the rollback window. The current release can also recover a matching retained event when an explicit request ID is retried on its original channel.
 
-With a separate `busDir`, pre-0.6 writers consult node-local receipts and 0.6 writers consult bus receipts. Pause writers during upgrades and use a single release for inbox writes on that bus. Before rolling back, reconcile outstanding request IDs against retained events and receipts. An old writer retrying a request accepted by 0.6 on a split bus can deliver it twice.
+With a separate `busDir`, pre-0.6 writers consult node-local receipts and 0.6 writers consult bus receipts. Pause inbox writers and let in-flight pushes settle before changing releases. Reconcile outstanding request IDs against the retained events and receipts, including any pending or uncertain requests, before resuming with a single writer release. On rollback, an old writer can redeliver a 0.6 event if the old receipt directory lacks its successful receipt.
 
 ```bash
 # Preview reclaimable files and bytes
