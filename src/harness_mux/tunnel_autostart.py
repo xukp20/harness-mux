@@ -470,12 +470,25 @@ def _compute_autostart_plan_hash(plan_core: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _is_legacy_runtime_record(rec: Any, name: str) -> bool:
+    """Distinguish a legacy `<name>.runtime.json` runtime record from a valid spec named `<name>.runtime`."""
+    if not isinstance(rec, dict):
+        return False
+    # Autostart specs always contain `bridge` and `remotePort`; runtime files never do.
+    if "bridge" in rec or "remotePort" in rec:
+        return False
+    rec_name = rec.get("name")
+    if rec_name is not None and rec_name != name:
+        return False
+    return rec.get("recordType") == "autostart_runtime" or "servicePid" in rec
+
+
 def _read_service_runtime(state_dir: Path, name: str, spec: dict[str, Any] | None = None) -> dict[str, Any]:
     rt = read_json(_autostart_runtime_path(state_dir, name))
     if isinstance(rt, dict):
         return rt
     legacy_rt = read_json(_autostart_legacy_runtime_path(state_dir, name))
-    if isinstance(legacy_rt, dict):
+    if _is_legacy_runtime_record(legacy_rt, name):
         return legacy_rt
     if isinstance(spec, dict) and spec.get("servicePid") is not None:
         return {
@@ -483,6 +496,31 @@ def _read_service_runtime(state_dir: Path, name: str, spec: dict[str, Any] | Non
             "serviceCreated": spec.get("serviceCreated"),
         }
     return {}
+
+
+def _os_service_lock_path(plat: str, service_id: str, *, home: Path | None = None) -> Path:
+    base = Path(home) if home is not None else Path.home()
+    lock_dir = base / ".harness-mux" / "autostart-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{plat}-{service_id}")
+    return lock_dir / f"{safe_key}.lock"
+
+
+def _extract_windows_run_launcher_path(raw_value: str) -> str | None:
+    """Extract the `.pyw` launcher path from a Windows HKCU Run command string."""
+    s = (raw_value or "").strip()
+    if not s:
+        return None
+    # Typical form: `"C:\...\pythonw.exe" "C:\...\tunnels\autostart\<name>.pyw"`
+    quoted = re.findall(r'"([^"]+)"', s)
+    for tok in quoted:
+        if tok.lower().endswith(".pyw"):
+            return tok
+    for tok in s.split():
+        cleaned = tok.strip('"')
+        if cleaned.lower().endswith(".pyw"):
+            return cleaned
+    return None
 
 
 def _check_cross_statedir_conflict(
@@ -493,8 +531,7 @@ def _check_cross_statedir_conflict(
     state_dir: Path,
     winreg_get_fn=_winreg_get_run_value,
 ) -> None:
-    """Prevent silently overwriting an existing OS autostart entry owned by a different --state-dir."""
-    expected_state = str(state_dir.resolve()).lower()
+    """Prevent silently overwriting or deleting an existing OS autostart entry owned by a different --state-dir."""
     if plat == "macos" and artifact_path:
         p = Path(artifact_path)
         if p.is_file():
@@ -506,7 +543,7 @@ def _check_cross_statedir_conflict(
                         if not _paths_equal_safe(prog[idx + 1], state_dir):
                             raise TunnelUsageError(
                                 f"macOS LaunchAgent '{service_id}' already belongs to a different stateDir ({prog[idx + 1]}).",
-                                remediation="Pass a different --name or uninstall the existing service from its original --state-dir first.",
+                                remediation="Pass a different --name or manage the existing service from its original --state-dir.",
                                 error_code="autostart_name_in_use",
                             )
             except TunnelUsageError:
@@ -516,11 +553,19 @@ def _check_cross_statedir_conflict(
     elif plat == "windows":
         existing_val = winreg_get_fn(service_id)
         if existing_val:
-            expected_launcher = str(_autostart_windows_launcher_path(state_dir, service_id.removeprefix("HarnessMuxTunnel-"))).lower()
-            if expected_state not in existing_val.lower() and expected_launcher not in existing_val.lower():
+            svc_name = service_id.removeprefix("HarnessMuxTunnel-")
+            expected_launcher = _autostart_windows_launcher_path(state_dir, svc_name)
+            actual_launcher = _extract_windows_run_launcher_path(existing_val)
+            if actual_launcher:
+                owns = _paths_equal_safe(actual_launcher, expected_launcher)
+            else:
+                # Non-launcher Run value: check exact --state-dir token if present
+                m_sd = re.search(r'--state-dir\s+(?:"([^"]+)"|(\S+))', existing_val)
+                owns = bool(m_sd and _paths_equal_safe(m_sd.group(1) or m_sd.group(2), state_dir))
+            if not owns:
                 raise TunnelUsageError(
                     f"Windows HKCU Run entry '{service_id}' already belongs to a different stateDir.",
-                    remediation="Pass a different --name or uninstall the existing service from its original --state-dir first.",
+                    remediation="Pass a different --name or manage the existing service from its original --state-dir.",
                     error_code="autostart_name_in_use",
                 )
     elif plat == "linux" and artifact_path:
@@ -534,7 +579,7 @@ def _check_cross_statedir_conflict(
                     if not _paths_equal_safe(other_state, state_dir):
                         raise TunnelUsageError(
                             f"systemd unit '{service_id}' already belongs to a different stateDir ({other_state}).",
-                            remediation="Pass a different --name or uninstall the existing service from its original --state-dir first.",
+                            remediation="Pass a different --name or manage the existing service from its original --state-dir.",
                             error_code="autostart_name_in_use",
                         )
             except TunnelUsageError:
@@ -757,7 +802,7 @@ def install_tunnel_autostart(
     spec_path = _autostart_spec_path(state_dir, eff_name)
     runtime_path = _autostart_runtime_path(state_dir, eff_name)
 
-    with FileLock(_autostart_lock_path(state_dir, eff_name), timeout=15):
+    with FileLock(_os_service_lock_path(plat, service_id, home=home), timeout=15), FileLock(_autostart_lock_path(state_dir, eff_name), timeout=15):
         _check_cross_statedir_conflict(
             plat=plat,
             service_id=service_id,
@@ -862,7 +907,9 @@ def install_tunnel_autostart(
             elif not start_now:
                 with suppress(OSError):
                     runtime_path.unlink(missing_ok=True)
-                    _autostart_legacy_runtime_path(state_dir, eff_name).unlink(missing_ok=True)
+                    leg_rt_p = _autostart_legacy_runtime_path(state_dir, eff_name)
+                    if leg_rt_p.exists() and _is_legacy_runtime_record(read_json(leg_rt_p), eff_name):
+                        leg_rt_p.unlink(missing_ok=True)
 
             # Write short .pyw launcher script and register HKCU\...\Run value.
             launcher_path = Path(plan["launcherPath"])
@@ -887,6 +934,7 @@ def install_tunnel_autostart(
                 atomic_json(
                     runtime_path,
                     {
+                        "recordType": "autostart_runtime",
                         "name": eff_name,
                         "generation": generation,
                         "servicePid": spid,
@@ -961,6 +1009,7 @@ async def uninstall_tunnel_autostart(
     home: Path | None = None,
     run_cmd_fn=_default_run_cmd,
     winreg_delete_fn=_winreg_delete_run_value,
+    winreg_get_fn=_winreg_get_run_value,
     win_stop_fn=_stop_windows_service_process,
     bridge_rpc_fn=None,
 ) -> dict[str, Any]:
@@ -971,7 +1020,17 @@ async def uninstall_tunnel_autostart(
     cleanup_pending = False
     warnings: list[str] = []
 
-    with FileLock(_autostart_lock_path(state_dir, eff_name), timeout=15):
+    pre_spec = read_json(_autostart_spec_path_readonly(state_dir, eff_name))
+    pre_plat = detect_autostart_platform(
+        platform_override or (pre_spec.get("platform") if isinstance(pre_spec, dict) else None)
+    )
+    pre_service_id = (
+        macos_launchagent_label(eff_name)
+        if pre_plat == "macos"
+        else (windows_run_value_name(eff_name) if pre_plat == "windows" else linux_systemd_unit_name(eff_name))
+    )
+
+    with FileLock(_os_service_lock_path(pre_plat, pre_service_id, home=home), timeout=15), FileLock(_autostart_lock_path(state_dir, eff_name), timeout=15):
         # Always read spec and runtime INSIDE the management lock so reinstall/stop cannot race.
         spec_path = _autostart_spec_path_readonly(state_dir, eff_name)
         runtime_path = _autostart_runtime_path(state_dir, eff_name)
@@ -980,6 +1039,24 @@ async def uninstall_tunnel_autostart(
         rt = _read_service_runtime(state_dir, eff_name, spec if isinstance(spec, dict) else None)
         plat = detect_autostart_platform(
             platform_override or (spec.get("platform") if isinstance(spec, dict) else None)
+        )
+        service_id = (
+            macos_launchagent_label(eff_name)
+            if plat == "macos"
+            else (windows_run_value_name(eff_name) if plat == "windows" else linux_systemd_unit_name(eff_name))
+        )
+        artifact_path = (
+            str(macos_launchagent_path(eff_name, home=home))
+            if plat == "macos"
+            else (None if plat == "windows" else str(linux_systemd_unit_path(eff_name, home=home)))
+        )
+        # Refuse to delete an OS autostart entry owned by a different --state-dir.
+        _check_cross_statedir_conflict(
+            plat=plat,
+            service_id=service_id,
+            artifact_path=artifact_path,
+            state_dir=state_dir,
+            winreg_get_fn=winreg_get_fn,
         )
 
         # 1. Persist stop intent & unregister policy BEFORE stopping OS manager so POSIX service `finally` honors --keep-registered.
@@ -1071,7 +1148,10 @@ async def uninstall_tunnel_autostart(
 
         removed_spec = False
         if not cleanup_pending:
-            for p in {spec_path, _autostart_spec_path(state_dir, eff_name), runtime_path, legacy_runtime_path}:
+            unlink_targets = {spec_path, _autostart_spec_path(state_dir, eff_name), runtime_path}
+            if legacy_runtime_path.exists() and _is_legacy_runtime_record(read_json(legacy_runtime_path), eff_name):
+                unlink_targets.add(legacy_runtime_path)
+            for p in unlink_targets:
                 if p.exists():
                     with suppress(OSError):
                         p.unlink()
@@ -1305,6 +1385,7 @@ async def run_tunnel_service_foreground(
     atomic_json(
         runtime_path,
         {
+            "recordType": "autostart_runtime",
             "name": eff_name,
             "generation": spec.get("generation", 1),
             "servicePid": my_pid,
@@ -1328,7 +1409,8 @@ async def run_tunnel_service_foreground(
     backoff = backoff_initial
     cycles = 0
     eff_node_id = local_node_id or default_local_node_id()
-    owned_tunnel = False
+    owned_pid: int | None = None
+    owned_epoch: int | None = None
     try:
         while not stop_event.is_set():
             # Re-read spec every iteration: if uninstalled or disabled, stop immediately.
@@ -1362,7 +1444,15 @@ async def run_tunnel_service_foreground(
                     local_node_id=eff_node_id,
                 )
                 if up_res.get("status") == "running":
-                    owned_tunnel = True
+                    owned_pid = up_res.get("pid")
+                    owned_epoch = up_res.get("epoch")
+                elif up_res.get("status") == "already_running":
+                    if up_res.get("pid") != owned_pid or (
+                        owned_epoch is not None and up_res.get("epoch") != owned_epoch
+                    ):
+                        # Another process (e.g. manual `hmux tunnel up`) replaced this tunnel; do not claim ownership.
+                        owned_pid = None
+                        owned_epoch = None
             except Exception:
                 # Back off and retry when bridge/network is temporarily offline (e.g. during logon/wake)
                 with suppress(asyncio.TimeoutError):
@@ -1378,7 +1468,14 @@ async def run_tunnel_service_foreground(
                     break
                 st = tunnel_status(state_dir, name=eff_name)
                 if not st.get("running"):
+                    owned_pid = None
+                    owned_epoch = None
                     break
+                if owned_pid is not None and (
+                    st.get("pid") != owned_pid or (owned_epoch is not None and st.get("epoch") != owned_epoch)
+                ):
+                    owned_pid = None
+                    owned_epoch = None
                 if time.monotonic() - started_at >= 60.0:
                     backoff = backoff_initial
                 with suppress(asyncio.TimeoutError):
@@ -1389,20 +1486,27 @@ async def run_tunnel_service_foreground(
                     await asyncio.wait_for(stop_event.wait(), timeout=backoff)
                 backoff = min(backoff * 2.0, backoff_max)
     finally:
-        if owned_tunnel:
-            final_spec = read_json(_autostart_spec_path_readonly(state_dir, eff_name))
-            should_unreg = (
-                bool(final_spec.get("unregisterOnStop", True))
-                if isinstance(final_spec, dict)
-                else True
+        if owned_pid is not None:
+            cur_st = tunnel_status(state_dir, name=eff_name)
+            still_owns = (
+                cur_st.get("running")
+                and cur_st.get("pid") == owned_pid
+                and (owned_epoch is None or cur_st.get("epoch") == owned_epoch)
             )
-            with suppress(Exception):
-                await tunnel_down(
-                    state_dir=state_dir,
-                    name=eff_name,
-                    unregister=should_unreg,
-                    local_node_id=eff_node_id,
+            if still_owns:
+                final_spec = read_json(_autostart_spec_path_readonly(state_dir, eff_name))
+                should_unreg = (
+                    bool(final_spec.get("unregisterOnStop", True))
+                    if isinstance(final_spec, dict)
+                    else True
                 )
+                with suppress(Exception):
+                    await tunnel_down(
+                        state_dir=state_dir,
+                        name=eff_name,
+                        unregister=should_unreg,
+                        local_node_id=eff_node_id,
+                    )
         with suppress(OSError):
             rt_cur = read_json(runtime_path)
             if isinstance(rt_cur, dict) and rt_cur.get("servicePid") == my_pid:

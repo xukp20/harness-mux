@@ -810,7 +810,7 @@ def test_round2_b2_watcher_kills_spawned_ssh_or_marks_cleanup_pending_on_persist
             spawn_fn=_fake_spawn,
         )
     )
-    assert wres["status"] == "stopped"
+    assert wres["status"] == "cleanup_pending"
     assert 424242 in terminated
     saved = state.read_json(tpath)
     assert saved["status"] == "cleanup_pending"
@@ -1170,3 +1170,525 @@ def test_round2_m1_m8_m9_m10_host_keys_consumer_anchor_split_marker_shared_bus_a
     # M10: `hmux --node gpu1 tunnel status` rejected
     with pytest.raises(cli.UsageFailure, match="--node"):
         asyncio.run(cli.run(cli.parser().parse_args(["--node", "gpu1", "tunnel", "status"])))
+
+
+def test_round3_b1_b2_b3_m1_m3_tunnel_hardening(tmp_path: Path, monkeypatch):
+    import base64
+
+    # B1a: Standard SSH argv uses LogLevel=DEBUG1 (required for OpenSSH `remote forward success`)
+    argv = tunnel.build_tunnel_ssh_argv(bridge="b1", remote_port=22931, local_port=22)
+    assert "LogLevel=DEBUG1" in argv
+
+    # B1b: Windows PowerShell fallback uses -EncodedCommand (safe under Windows OpenSSH default cmd.exe shell)
+    ps_cmds: list[list[str] | None] = []
+
+    def _fake_win_ps_probe(bridge, script, *, remote_cmd=None, **kw):
+        ps_cmds.append(remote_cmd)
+        if remote_cmd is None:
+            return (1, "", "'sh' is not recognized")
+        if remote_cmd and remote_cmd[0] == "powershell":
+            return (0, '{"LocalAddress":"127.0.0.1","LocalPort":22931}', "")
+        return (1, "", "unexpected")
+
+    monkeypatch.setattr(tunnel, "_run_bridge_probe", _fake_win_ps_probe)
+    vp = tunnel.verify_bridge_loopback_listeners("win-b", 22931)
+    assert vp["ok"] is True and vp["verified"] is True
+    assert ps_cmds[1][:3] == ["powershell", "-NoProfile", "-EncodedCommand"]
+    decoded = base64.b64decode(ps_cmds[1][3]).decode("utf-16le")
+    assert "Get-NetTCPConnection -LocalPort 22931" in decoded and "|" in decoded
+
+    # B1c: `_wait_and_verify_tunnel_ready` requires port-matching `remote forward success`
+    log_p = tmp_path / "b1_port.log"
+    log_p.write_text(
+        "debug1: OpenSSH_9.6\n"
+        "debug1: remote forward success for: listen 127.0.0.1:22999, connect 127.0.0.1:22\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+    with pytest.raises(tunnel.TunnelUsageError) as exc_port:
+        asyncio.run(
+            tunnel._wait_and_verify_tunnel_ready(
+                pid=99991,
+                created=1.0,
+                bridge="b1",
+                remote_port=22931,
+                local_port=22,
+                ssh_options=[],
+                isolated_config_path=None,
+                log_path=log_p,
+                log_offset=0,
+                connect_timeout=0.5,
+                skip_bridge_checks=False,
+                allow_non_loopback=False,
+                verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22931"], "nonLoopback": []},
+            )
+        )
+    assert exc_port.value.error_code == "loopback_unverified"
+
+    # B2: When BOTH atomic_json fails AND spawned SSH refuses to exit, watcher stops immediately (spawns only ONCE!)
+    st_b2 = tmp_path / "st-b2"
+    tp_b2 = tunnel._tunnel_state_path(st_b2, "b2-once")
+    state.atomic_json(
+        tp_b2,
+        {
+            "name": "b2-once",
+            "bridge": "b1",
+            "remotePort": 22932,
+            "localPort": 22,
+            "pid": 888888,
+            "created": 1.0,
+            "epoch": 1,
+            "desired": "running",
+            "sshOptions": [],
+            "isolatedSshConfig": False,
+            "allowNonLoopback": False,
+            "skipBridgeChecks": True,
+            "status": "running",
+            "logPath": str(tunnel._tunnel_log_path(st_b2, "b2-once")),
+        },
+    )
+    spawn_count = [0]
+
+    def _spawn_b2(**kw):
+        spawn_count[0] += 1
+        return 777000 + spawn_count[0], 50.0, ["ssh", "-R", "127.0.0.1:22932:127.0.0.1:22", "--", "b1"]
+
+    def _always_fail_atomic(path, payload):
+        raise OSError("disk read-only")
+
+    monkeypatch.setattr(tunnel, "atomic_json", _always_fail_atomic)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: False)
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda pid, created, **kw: bool(pid and 777000 <= pid < 778000))
+    wres_b2 = asyncio.run(
+        tunnel.run_tunnel_watcher(
+            st_b2,
+            "b2-once",
+            backoff_initial=0.01,
+            backoff_max=0.02,
+            max_cycles=5,
+            check_local_port_fn=lambda _p: True,
+            spawn_fn=_spawn_b2,
+        )
+    )
+    assert wres_b2["status"] == "cleanup_pending"
+    assert spawn_count[0] == 1  # NEVER spawned a 2nd or 3rd SSH!
+    monkeypatch.setattr(tunnel, "atomic_json", state.atomic_json)
+
+    # B3: Lost-response recovery on `tunnel_up --register-as --require-register` succeeds on retry via persisted pending record
+    st_client = tmp_path / "st-client"
+    st_bridge = tmp_path / "st-bridge"
+    drop_first_reply = {"dropped": False}
+
+    async def _bridge_rpc_lost_first(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            res = tunnel.register_ephemeral_tunnel(
+                state_dir=st_bridge,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="client-host-1",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            if not drop_first_reply["dropped"]:
+                drop_first_reply["dropped"] = True
+                raise RuntimeError("simulated network drop after bridge commit")
+            return res
+        return {}
+
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    with pytest.raises(tunnel.TunnelUsageError) as exc_b3:
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_client,
+                bridge="b1",
+                name="rec-test",
+                remote_port=22933,
+                register_as="win-rec",
+                require_register=True,
+                local_node_id="client-host-1",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (33301, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_rpc_lost_first,
+            )
+        )
+    assert exc_b3.value.error_code == "register_failed"
+    # Second `tunnel_up` reuses saved (requestId, epoch, recoverySecret) and recovers cleanly!
+    up_ok = asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_client,
+            bridge="b1",
+            name="rec-test",
+            remote_port=22933,
+            register_as="win-rec",
+            require_register=True,
+            local_node_id="client-host-1",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (33302, 20.0, ["ssh"]),
+            bridge_rpc_fn=_bridge_rpc_lost_first,
+        )
+    )
+    assert up_ok["status"] == "running" and up_ok["registeredAs"] == "win-rec"
+
+    # M1: `_upsert_ssh_host_block` updates first Host block WITHOUT deleting subsequent Host blocks
+    existing_cfg = (
+        "Host win-a\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 22901\n\n"
+        "Host mac-b\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 22902\n"
+    )
+    updated_cfg = tunnel._upsert_ssh_host_block(
+        existing_cfg,
+        "win-a",
+        "Host win-a\n    HostName 127.0.0.1\n    Port 22999\n",
+    )
+    assert "Port 22999" in updated_cfg
+    assert "Port 22901" not in updated_cfg
+    assert "Host mac-b" in updated_cfg and "Port 22902" in updated_cfg
+
+    # M3: Duplicate active `tunnel_up` with `--register-as --require-register` cannot bypass registration
+    st_m3 = tmp_path / "st-m3"
+    tp_m3 = tunnel._tunnel_state_path(st_m3, "unreg-dup")
+    state.atomic_json(
+        tp_m3,
+        {
+            "name": "unreg-dup",
+            "bridge": "b1",
+            "remotePort": 22934,
+            "localPort": 22,
+            "pid": 44401,
+            "created": 10.0,
+            "epoch": 1,
+            "registeredAs": None,
+            "status": "running",
+        },
+    )
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda pid, *a, **kw: pid == 44401)
+    with pytest.raises(tunnel.TunnelUsageError) as exc_m3:
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_m3,
+                bridge="b1",
+                name="unreg-dup",
+                remote_port=22934,
+                register_as="win-m3",
+                require_register=True,
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                bridge_rpc_fn=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("bridge down")),
+            )
+        )
+    assert exc_m3.value.error_code == "register_failed"
+
+
+def test_round3_b6_m4_autostart_uninstall_isolation_and_ownership(tmp_path: Path, monkeypatch):
+    state_a = tmp_path / "state-a"
+    state_b = tmp_path / "state-b"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    reg_store: dict[str, str] = {}
+
+    # B6a: Install `svc` under state_a, then attempt uninstall from state_b -> MUST fail & keep state_a's Run key!
+    r_inst = ta.install_tunnel_autostart(
+        state_dir=state_a,
+        bridge="k8s-gpu",
+        name="svc",
+        remote_port=22940,
+        yes=True,
+        platform_override="windows",
+        home=fake_home,
+        winreg_set_fn=lambda k, v: reg_store.__setitem__(k, v),
+        winreg_get_fn=lambda k: reg_store.get(k),
+        win_spawn_fn=lambda _argv, _log: (6001, 100.0),
+        win_stop_fn=lambda pid, created: (True, True),
+    )
+    assert r_inst["installed"] is True
+    assert "HarnessMuxTunnel-svc" in reg_store
+
+    with pytest.raises(tunnel.TunnelUsageError) as exc_un:
+        asyncio.run(
+            ta.uninstall_tunnel_autostart(
+                state_dir=state_b,
+                name="svc",
+                platform_override="windows",
+                home=fake_home,
+                winreg_get_fn=lambda k: reg_store.get(k),
+                winreg_delete_fn=lambda k: reg_store.pop(k, None) is not None,
+                win_stop_fn=lambda pid, created: (True, True),
+            )
+        )
+    assert exc_un.value.error_code == "autostart_name_in_use"
+    assert "HarnessMuxTunnel-svc" in reg_store  # NOT deleted!
+
+    # B6b: Installing a valid service named `svc.runtime` MUST NOT be touched when uninstalling `svc`!
+    r_rt_name = ta.install_tunnel_autostart(
+        state_dir=state_a,
+        bridge="k8s-gpu",
+        name="svc.runtime",
+        remote_port=22941,
+        yes=True,
+        start_now=False,
+        platform_override="windows",
+        home=fake_home,
+        winreg_set_fn=lambda k, v: reg_store.__setitem__(k, v),
+        winreg_get_fn=lambda k: reg_store.get(k),
+        win_spawn_fn=lambda _argv, _log: (6002, 100.0),
+        win_stop_fn=lambda pid, created: (True, True),
+    )
+    assert r_rt_name["installed"] is True
+    rt_spec_path = ta._autostart_spec_path(state_a, "svc.runtime")
+    assert rt_spec_path.is_file()
+    # Uninstall `svc` (from state_a, which owns it)
+    un_ok = asyncio.run(
+        ta.uninstall_tunnel_autostart(
+            state_dir=state_a,
+            name="svc",
+            platform_override="windows",
+            home=fake_home,
+            winreg_get_fn=lambda k: reg_store.get(k),
+            winreg_delete_fn=lambda k: reg_store.pop(k, None) is not None,
+            win_stop_fn=lambda pid, created: (True, True),
+        )
+    )
+    assert un_ok["status"] == "uninstalled"
+    assert rt_spec_path.is_file(), "Uninstalling `svc` must NEVER delete `svc.runtime` spec!"
+
+    # M4: `run_tunnel_service_foreground` does NOT kill a manual replacement tunnel on stop
+    state_m4 = tmp_path / "state-m4"
+    spec_m4 = ta._autostart_spec_path(state_m4, "m4-svc")
+    state.atomic_json(
+        spec_m4,
+        {
+            "name": "m4-svc",
+            "bridge": "b1",
+            "remotePort": 22942,
+            "localPort": 22,
+            "desired": "running",
+            "generation": 1,
+        },
+    )
+    down_calls: list[str] = []
+    up_cycle = [0]
+
+    async def _fake_up(**kw):
+        up_cycle[0] += 1
+        if up_cycle[0] == 1:
+            return {"status": "running", "pid": 1001, "epoch": 1}
+        return {"status": "already_running", "pid": 2002, "epoch": 2}
+
+    status_cycle = [0]
+
+    def _fake_status(sdir, *, name):
+        status_cycle[0] += 1
+        if status_cycle[0] == 1:
+            # First monitor tick: service's tunnel dropped
+            return {"running": False, "pid": None, "epoch": 1}
+        # Manual replacement is now running!
+        return {"running": True, "pid": 2002, "epoch": 2}
+
+    async def _fake_down(**kw):
+        down_calls.append(kw["name"])
+        return {"status": "stopped"}
+
+    monkeypatch.setattr(ta, "tunnel_up", _fake_up)
+    monkeypatch.setattr(ta, "tunnel_status", _fake_status)
+    monkeypatch.setattr(ta, "tunnel_down", _fake_down)
+    # Mark spec stopped after 2 cycles via status side-effect
+    orig_fake_status = _fake_status
+
+    def _fake_status_stop_on_2(sdir, *, name):
+        res = orig_fake_status(sdir, name=name)
+        if status_cycle[0] >= 2:
+            s = state.read_json(spec_m4)
+            s["desired"] = "stopped"
+            state.atomic_json(spec_m4, s)
+        return res
+
+    monkeypatch.setattr(ta, "tunnel_status", _fake_status_stop_on_2)
+    asyncio.run(ta.run_tunnel_service_foreground(state_m4, "m4-svc", backoff_initial=0.01, backoff_max=0.01, max_cycles=3))
+    assert down_calls == [], f"Autostart service must NOT tear down manually replaced tunnel! got {down_calls}"
+
+
+def test_round3_b7_b8_m5_m6_m8_m9_drivers_and_cursors(tmp_path: Path, monkeypatch):
+    # B7: Starting interrupt followed by late Popen error MUST preserve `interrupted` receipt!
+    store = SessionOverlayStore(tmp_path / "state")
+    sess = store.create_session("claude", title="b7-r3", cwd=str(tmp_path))
+    sid = sess["sessionId"]
+    store.begin_receipt("req-b7-r3", harness="claude", op="send", fingerprint_payload={"a": 1}, session_id=sid)
+    dummy = tmp_path / "dummy_b7.py"
+    dummy.write_text("print('hi')\n", encoding="utf-8")
+
+    def _interrupt_then_fail_popen(*a, **kw):
+        # Simulate concurrent interrupt arriving while session is in `starting` before Popen fails
+        drv_runner.interrupt_session_process(store, "claude", sid)
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(drv_runner.subprocess, "Popen", _interrupt_then_fail_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        drv_runner.spawn_detached_turn(
+            store,
+            harness="claude",
+            session_id=sid,
+            turn_id="turn-r3-1",
+            binary=str(dummy),
+            cli_args=[],
+            prompt="hello",
+            prompt_delivery="stdin",
+            cwd=str(tmp_path),
+            request_id="req-b7-r3",
+        )
+    rec_b7 = state.read_json(store.receipt_path("req-b7-r3"))
+    assert rec_b7["state"] == "interrupted"
+    monkeypatch.undo()
+
+    # B8: Empty active `events.jsonl` after rotation + stale `meta.lastSeq=1` still assigns `seq=3` (not duplicate 2!)
+    s_b8 = store.create_session("claude", title="b8-empty-active", cwd=str(tmp_path))
+    sid_b8 = s_b8["sessionId"]
+    sdir_b8 = store.session_dir("claude", sid_b8)
+    (sdir_b8 / "events.jsonl.1").write_text(
+        json.dumps({"seq": 1, "kind": "assistant_delta", "text": "a"}) + "\n"
+        + json.dumps({"seq": 2, "kind": "assistant_delta", "text": "b"}) + "\n",
+        encoding="utf-8",
+    )
+    (sdir_b8 / "events.jsonl").write_text("", encoding="utf-8")  # 0-byte active file
+    store.update_session("claude", sid_b8, {"lastSeq": 1, "logGeneration": 1})
+    ev_new = store.append_event("claude", sid_b8, {"kind": "turn_completed", "status": "completed"})
+    assert ev_new["seq"] == 3 and ev_new["logGeneration"] >= 2
+
+    # B8 tail gap: retained log ends at seq=3 while durable metadata says lastSeq=5 -> reports gap 4..5
+    store.update_session("claude", sid_b8, {"lastSeq": 5})
+    _, _, _, gaps_tail = store.read_events_with_gaps("claude", sid_b8, after_seq=0)
+    assert any((g["fromSeq"], g["toSeq"]) == (4, 5) for g in gaps_tail)
+
+    # M5: Turn 2 native header supersedes Turn 1 fallback ID
+    mock_m5 = tmp_path / "mock_m5.py"
+    mock_m5.write_text(
+        "import json, sys\n"
+        "p = sys.stdin.read()\n"
+        "if 'TURN1' in p:\n"
+        "    print(json.dumps({'weird_event': 'hello', 'conversation_id': 'fb-guess-1234', 'reply': 'T1'}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'native-real-9999'}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'session_id': 'native-real-9999', 'result': 'T2'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    reg_m5 = DriverRegistry(tmp_path / "st-m5", drivers_config={"claude": {"binary": str(mock_m5)}})
+    c_drv = reg_m5.get("claude")
+    r_t1 = asyncio.run(c_drv.create(cwd=str(tmp_path), message="TURN1", wait=True, timeout=15))
+    assert r_t1["nativeSessionId"] == "fb-guess-1234"
+    assert reg_m5.store.read_session("claude", r_t1["sessionId"])["nativeSessionIdSource"] == "fallback"
+    r_t2 = asyncio.run(c_drv.send(r_t1["sessionId"], "TURN2", wait=True, timeout=15))
+    assert r_t2["nativeSessionId"] == "native-real-9999"
+    assert reg_m5.store.read_session("claude", r_t1["sessionId"])["nativeSessionIdSource"] == "native"
+
+    # M6: Incremental bounded reads (`max_events=2`) + O(1) idle fast-path
+    s_m6 = store.create_session("claude", title="m6-inc", cwd=str(tmp_path))
+    sid_m6 = s_m6["sessionId"]
+    for idx in range(5):
+        store.append_event("claude", sid_m6, {"kind": "assistant_delta", "turnId": "t1", "text": f"line{idx}\n"})
+    evs1, _, _, _, seg1, off1 = store.read_events_incremental("claude", sid_m6, after_seq=0, max_events=2)
+    assert [e["seq"] for e in evs1] == [1, 2]
+    evs2, _, _, _, seg2, off2 = store.read_events_incremental(
+        "claude", sid_m6, after_seq=2, start_segment=seg1, start_offset=off1, max_events=2
+    )
+    assert [e["seq"] for e in evs2] == [3, 4]
+    evs3, _, _, _, seg3, off3 = store.read_events_incremental(
+        "claude", sid_m6, after_seq=4, start_segment=seg2, start_offset=off2, max_events=2
+    )
+    assert [e["seq"] for e in evs3] == [5]
+    # Idle poll at EOF returns empty immediately
+    evs_idle, _, _, gaps_idle, _, _ = store.read_events_incremental(
+        "claude", sid_m6, after_seq=5, start_segment=seg3, start_offset=off3, max_events=2
+    )
+    assert evs_idle == [] and gaps_idle == []
+
+    # M8: Idempotent `create --request-id --consumer` replay does NOT reset consumed progress back to 0
+    mock_m8 = tmp_path / "mock_m8.py"
+    mock_m8.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'m8-s1'}), flush=True)\n"
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'m8-s1','result':'M8_OK'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    st_m8, bus_m8, cfg_m8 = tmp_path / "st-m8", tmp_path / "bus-m8", tmp_path / "cfg-m8.json"
+    cfg_m8.write_text(json.dumps({"drivers": {"claude": {"binary": str(mock_m8)}}}), encoding="utf-8")
+    create_argv = [
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "create", "--harness", "claude", "--cwd", str(tmp_path), "--message", "hi",
+        "--request-id", "req-m8-idem", "--consumer", "orch-m8", "--wait", "--timeout", "15",
+    ]
+    c1 = asyncio.run(cli.run(cli.parser().parse_args(create_argv)))
+    w1 = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "wait", "--session", f"claude:{c1['sessionId']}", "--consumer", "orch-m8", "--timeout", "3",
+    ])))
+    assert w1["status"] == "events"
+    # Replay the EXACT same create request-id -> MUST NOT reset consumer cursor back to 0!
+    c2 = asyncio.run(cli.run(cli.parser().parse_args(create_argv)))
+    assert c2["sessionId"] == c1["sessionId"]
+    w2 = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "wait", "--session", f"claude:{c1['sessionId']}", "--consumer", "orch-m8", "--timeout", "0.15",
+    ])))
+    assert w2["status"] == "timeout"
+
+    # M9a: Late-arriving sibling branch of same (epoch, fanout_group) can re-enter after first sibling exited
+    cs = CursorStore(tmp_path / "bus-m9a", tmp_path / "bell-m9a", shared_fs=False)
+
+    async def _check_late_sibling():
+        async with cs.lease("orch", epoch=10, fanout_group="fg-late") as l1:
+            pass
+        # First sibling exited & released; late sibling of SAME (10, fg-late) MUST succeed!
+        async with cs.lease("orch", epoch=10, fanout_group="fg-late") as l2:
+            assert l2 == l1
+        # Different fanout_group at epoch 10 is STILL rejected!
+        with pytest.raises(Exception):
+            async with cs.lease("orch", epoch=10, fanout_group="fg-other"):
+                pass
+        # Newer epoch 11 supersedes fg-late; old fg-late is now fenced!
+        async with cs.lease("orch", epoch=11, fanout_group="fg-new"):
+            pass
+        with pytest.raises(Exception):
+            async with cs.lease("orch", epoch=10, fanout_group="fg-late"):
+                pass
+
+    asyncio.run(_check_late_sibling())
+
+    # M9b: Markdown code fence split across 3 separate streaming deltas suppresses fenced READY, wakes on real READY
+    s_m9b = store.create_session("claude", title="m9b-fence", cwd=str(tmp_path))
+    sid_m9b = s_m9b["sessionId"]
+    w_m9b: dict = {}
+    store.append_event("claude", sid_m9b, {"kind": "assistant_delta", "turnId": "t1", "text": "```python\n"})
+    e_f1, _ = drv_wait.evaluate_driver_sessions(
+        store, [{"harness": "claude", "sessionId": sid_m9b}], node_id="local", working_sessions=w_m9b, markers=["READY"]
+    )
+    assert e_f1 == [] and w_m9b[f"local:claude:{sid_m9b}"].get("pendingMarkerFence") == "```"
+    store.append_event("claude", sid_m9b, {"kind": "assistant_delta", "turnId": "t1", "text": "READY\n"})
+    e_f2, _ = drv_wait.evaluate_driver_sessions(
+        store, [{"harness": "claude", "sessionId": sid_m9b}], node_id="local", working_sessions=w_m9b, markers=["READY"]
+    )
+    assert e_f2 == [], "READY inside multi-delta code fence MUST NOT wake!"
+    store.append_event("claude", sid_m9b, {"kind": "assistant_delta", "turnId": "t1", "text": "```\n"})
+    e_f3, _ = drv_wait.evaluate_driver_sessions(
+        store, [{"harness": "claude", "sessionId": sid_m9b}], node_id="local", working_sessions=w_m9b, markers=["READY"]
+    )
+    assert e_f3 == [] and "pendingMarkerFence" not in w_m9b[f"local:claude:{sid_m9b}"]
+    store.append_event("claude", sid_m9b, {"kind": "assistant_delta", "turnId": "t1", "text": "READY\n"})
+    e_f4, _ = drv_wait.evaluate_driver_sessions(
+        store, [{"harness": "claude", "sessionId": sid_m9b}], node_id="local", working_sessions=w_m9b, markers=["READY"]
+    )
+    assert [e["marker"] for e in e_f4 if e["kind"] == "session_marker"] == ["READY"]

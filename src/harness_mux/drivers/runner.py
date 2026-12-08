@@ -557,20 +557,23 @@ def spawn_detached_turn(
         with suppress(OSError):
             prompt_path.unlink(missing_ok=True)
             spec_path.unlink(missing_ok=True)
+        still_owned = False
         with store.lock_session(harness, session_id):
             fresh = store.read_session(harness, session_id)
             if isinstance(fresh, dict) and fresh.get("activeTurnId") == turn_id:
+                still_owned = True
                 store.update_session(
                     harness,
                     session_id,
                     {
                         "status": "failed",
                         "activeTurnId": None,
+                        "activeRequestId": None,
                         "lastError": f"Failed to launch detached worker: {exc}",
                     },
                     _locked=True,
                 )
-        if request_id:
+        if request_id and still_owned:
             store.update_receipt(
                 request_id,
                 state="finished",
@@ -843,8 +846,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     raw_plain_lines: list[str] = []
     raw_plain_bytes = 0
     final_result_text: str | None = None
-    discovered_native_id: str | None = spec.get("nativeSessionId")
-    native_id_from_fallback = False
+    initial_sess = store.read_session(harness, session_id) or {}
+    discovered_native_id: str | None = spec.get("nativeSessionId") or initial_sess.get("nativeSessionId")
+    native_id_from_fallback = initial_sess.get("nativeSessionIdSource") == "fallback"
     exit_code: int | None = None
     saw_terminal_frame = False
 

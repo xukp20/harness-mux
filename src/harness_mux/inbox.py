@@ -656,10 +656,18 @@ class CursorStore:
         session_id: str,
         last_seq: int = 0,
         log_generation: int = 1,
+        only_if_missing: bool = False,
     ) -> dict:
         consumer = validate_name(consumer, "consumer")
         async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
             data = self.load(consumer)
+            existing = data["sessions"].get(session_key)
+            if isinstance(existing, dict):
+                if only_if_missing:
+                    return existing
+                prev_seq = int(existing.get("lastSeq") or 0)
+                if prev_seq >= int(last_seq):
+                    return existing
             entry = {
                 "node": node,
                 "harness": harness,
@@ -812,16 +820,18 @@ class CursorStore:
             if (
                 fanout_group
                 and isinstance(existing, dict)
-                and existing.get("active")
                 and existing.get("fanoutGroup") == fanout_group
                 and int(existing.get("epoch") or 0) == my_epoch
+                and not _epoch_is_newer(int(existing.get("lastEpoch") or 0), my_epoch)
             ):
                 # Sibling branch of the same coordinated multi-node fan-out on a shared bus:
-                # share the active leaseId instead of rejecting each other with stale epoch.
+                # allow both concurrent overlap AND late-arriving siblings after an earlier sibling
+                # timed out/released, provided no strictly newer epoch has superseded this group.
                 lease_id = str(existing.get("leaseId") or lease_id)
                 holders = list(existing.get("holders") or [])
                 holders.append(holder_id)
                 existing["holders"] = holders
+                existing["active"] = True
                 existing["updatedAt"] = now
                 atomic_json(meta_path, existing)
                 joined_fanout = True

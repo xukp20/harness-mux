@@ -302,6 +302,8 @@ def run_gc(
                         for runtime_path in runtime_candidates:
                             if runtime_path.exists():
                                 rdata, rok = _safe_read_json(runtime_path)
+                                if runtime_path.parent.name != "runtime" and isinstance(rdata, dict) and ("bridge" in rdata or "remotePort" in rdata):
+                                    continue
                                 if not rok or (
                                     isinstance(rdata, dict)
                                     and _pid_alive(rdata.get("servicePid"), rdata.get("serviceCreated"))

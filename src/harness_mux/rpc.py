@@ -551,7 +551,14 @@ async def _dispatch_driver_rpc(
 
     consumer_anchor = args.get("consumer")
 
-    async def _anchor_remote_consumer(hname: str, session_id: str, *, last_seq: int, log_gen: int = 1) -> None:
+    async def _anchor_remote_consumer(
+        hname: str,
+        session_id: str,
+        *,
+        last_seq: int,
+        log_gen: int = 1,
+        only_if_missing: bool = False,
+    ) -> None:
         if not consumer_anchor or hname == "codex":
             return
         cursors = CursorStore(bus_dir, doorbell_base(), shared_fs=shared_bus, node_id=node_id)
@@ -564,6 +571,7 @@ async def _dispatch_driver_rpc(
             session_id=session_id,
             last_seq=last_seq,
             log_generation=log_gen,
+            only_if_missing=only_if_missing,
         )
 
     if op == "driver.create":
@@ -584,7 +592,7 @@ async def _dispatch_driver_rpc(
             actor=sender,
         )
         if res.get("sessionId"):
-            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1)
+            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         res["node"] = node_id
         return res
 
@@ -649,7 +657,7 @@ async def _dispatch_driver_rpc(
             actor=sender,
         )
         if res.get("sessionId"):
-            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1)
+            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
     elif op == "driver.read":
         res = await drv.read(str(sid), limit=args.get("limit"))
     elif op == "driver.status":

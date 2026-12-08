@@ -9,7 +9,7 @@
 1. **零常驻中继服务**：每条隧道都是标准 OpenSSH 客户端（`ssh -NT -R 127.0.0.1:<remote_port>:127.0.0.1:<local_port> <bridge>`），用时 `tunnel up`，用完 `tunnel down`。
 2. **默认安全 + 给出具体修复指引 + 保留用户显式绕过开关**：
    - **默认尊重用户的 `~/.ssh/config`**：不强制覆盖你自定义的 `ProxyJump`、`IdentityFile` 与别名；若检测到继承的端口转发会发出告警；需要彻底隔绝用户配置时可显式加 `--isolated-ssh-config`（使用最小独立 `-F` 配置，绝不使用会连带清除命令行 `-R` 的 `ClearAllForwardings=yes`）。
-   - **启动前策略探测 + 启动后 IPv4/IPv6 全端口复核**：启动前尝试通过桥接端 `sshd -T` 检查 `GatewayPorts` 与 `AllowTcpForwarding`。若确认 `GatewayPorts yes`，默认拦截并给出修复命令；若桥接账号为非 root 导致无法读取 `sshd -T`，则告警放行并在隧道建立后跨 IPv4/IPv6 核验监听地址（Linux `ss → netstat → /proc/net/tcp + /proc/net/tcp6`、macOS `lsof → netstat -anv -p tcp`、Windows `Get-NetTCPConnection → netstat -ano -p tcp`）。自定义拓扑可通过 `--allow-non-loopback` 或 `--skip-bridge-checks` 显式覆盖。
+   - **启动前策略探测 + 启动后 IPv4/IPv6 全端口复核**：启动前尝试通过桥接端 `sshd -T` 检查 `GatewayPorts` 与 `AllowTcpForwarding`。若确认 `GatewayPorts yes`，默认拦截并给出修复命令；若桥接账号为非 root 导致无法读取 `sshd -T`，则告警放行并在隧道建立后跨 IPv4/IPv6 核验监听地址（Linux `ss → netstat → /proc/net/tcp + /proc/net/tcp6`、macOS 合并 `lsof + netstat -anv -p tcp`、Windows PowerShell `Get-NetTCPConnection → netstat -ano`）。自定义拓扑可通过 `--allow-non-loopback` 或 `--skip-bridge-checks` 显式覆盖。
    - **正向 SSH 选项白名单**：`--ssh-option` 默认仅放行安全传输项（`ServerAliveInterval`、`ConnectTimeout`、`IdentityFile` 等），如需传递特殊选项可显式加 `--unsafe-ssh-options`。
 3. **两条方向严格隔离的 SSH 密钥**：
    - **方向 1（`local -> bridge`）**：用于建立 `-R` 隧道的常规公钥，允许端口转发（可选 `permitlisten="127.0.0.1:<PORT>"`）。

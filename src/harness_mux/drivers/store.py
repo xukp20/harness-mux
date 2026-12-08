@@ -360,13 +360,15 @@ class SessionOverlayStore:
             gen = int(current.get("logGeneration") or 1)
             durable_seq = int(current.get("lastSeq") or 0)
             needs_newline = False
+            active_tail_seq = 0
 
             if ev_path.exists():
-                tail_seq, needs_newline = self._scan_tail_highest_seq_and_newline(ev_path)
-                if tail_seq > durable_seq:
-                    durable_seq = tail_seq
-            # Also check latest rotated segment if active log is missing/empty after a crash mid-rotation.
-            if not ev_path.exists() or durable_seq == 0:
+                active_tail_seq, needs_newline = self._scan_tail_highest_seq_and_newline(ev_path)
+                if active_tail_seq > durable_seq:
+                    durable_seq = active_tail_seq
+            # Whenever active log is missing OR empty/contains no complete record (e.g. crash right after rotation),
+            # always reconcile seq and generation against the latest non-empty rotated segment.
+            if active_tail_seq == 0:
                 segs = self._event_segment_paths(canonical, sid)
                 for seg in reversed(segs):
                     if seg == ev_path:
@@ -374,6 +376,12 @@ class SessionOverlayStore:
                     seg_seq, _ = self._scan_tail_highest_seq_and_newline(seg)
                     if seg_seq > durable_seq:
                         durable_seq = seg_seq
+                    try:
+                        seg_gen = int(seg.name.rsplit(".", 1)[1])
+                        if seg_gen >= gen:
+                            gen = seg_gen + 1
+                    except (ValueError, IndexError):
+                        pass
                     if seg_seq > 0:
                         break
             if ev_path.exists():
@@ -414,6 +422,163 @@ class SessionOverlayStore:
             atomic_json(self.meta_path(canonical, sid), current)
             return record
 
+    def read_events_incremental(
+        self,
+        harness: str,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        start_segment: str | None = None,
+        start_offset: int = 0,
+        max_events: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, int]], str | None, int]:
+        """Bounded incremental NDJSON event reader with O(1) idle fast path, segment skipping, and full gap detection.
+
+        Returns `(events, highest_seq, log_generation, gaps, next_segment, next_offset)`.
+        """
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        meta = self.read_session(canonical, sid)
+        gen = int((meta or {}).get("logGeneration") or 1)
+        high_seq = int((meta or {}).get("lastSeq") or 0)
+        segments = self._event_segment_paths(canonical, sid)
+        if not segments:
+            gaps = [{"fromSeq": after_seq + 1, "toSeq": high_seq}] if high_seq > after_seq else []
+            return ([], high_seq, gen, gaps, None, 0)
+
+        # O(1) idle fast-path: if cursor already points at EOF of the current last segment and metadata has no newer seq.
+        last_seg = segments[-1]
+        if start_segment and start_segment == last_seg.name and after_seq > 0 and high_seq <= after_seq:
+            try:
+                cur_size = last_seg.stat().st_size
+                if cur_size == start_offset:
+                    return ([], high_seq, gen, [], start_segment, start_offset)
+            except OSError:
+                pass
+
+        # Determine starting segment & byte offset cleanly.
+        seg_start_idx = 0
+        initial_offset = 0
+        if start_segment and start_offset > 0 and after_seq > 0:
+            for idx, sp in enumerate(segments):
+                if sp.name == start_segment:
+                    try:
+                        sp_size = sp.stat().st_size
+                        if start_offset <= sp_size:
+                            valid_boundary = False
+                            if start_offset == sp_size:
+                                valid_boundary = True
+                            else:
+                                with sp.open("rb") as chk:
+                                    chk.seek(start_offset - 1)
+                                    valid_boundary = chk.read(1) == b"\n"
+                            if valid_boundary:
+                                seg_start_idx = idx
+                                initial_offset = start_offset
+                    except OSError:
+                        pass
+                    break
+
+        events: list[dict[str, Any]] = []
+        min_retained_seq: int | None = None
+        max_retained_seq = 0
+        last_seen_seq = 0
+        expected_next = after_seq + 1
+        gaps: list[dict[str, int]] = []
+        next_segment: str | None = start_segment
+        next_offset: int = start_offset
+        capped = False
+        used_fast_seek = initial_offset > 0
+
+        for idx in range(seg_start_idx, len(segments)):
+            seg_path = segments[idx]
+            seek_pos = initial_offset if idx == seg_start_idx else 0
+            # Skip rotated segments whose highest seq is already <= after_seq without parsing every line.
+            if seek_pos == 0 and after_seq > 0 and seg_path != segments[-1]:
+                seg_tail_seq, _ = self._scan_tail_highest_seq_and_newline(seg_path)
+                if 0 < seg_tail_seq <= after_seq:
+                    if seg_tail_seq > max_retained_seq:
+                        max_retained_seq = seg_tail_seq
+                    if seg_tail_seq > high_seq:
+                        high_seq = seg_tail_seq
+                    continue
+            try:
+                with seg_path.open("rb") as fh:
+                    if seek_pos > 0:
+                        fh.seek(seek_pos)
+                    while True:
+                        raw_line = fh.readline()
+                        if not raw_line:
+                            next_segment = seg_path.name
+                            next_offset = fh.tell()
+                            break
+                        if not raw_line.endswith(b"\n"):
+                            # Partial trailing line still being written; stop before it without advancing offset past it.
+                            next_segment = seg_path.name
+                            next_offset = fh.tell() - len(raw_line)
+                            break
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            next_segment = seg_path.name
+                            next_offset = fh.tell()
+                            continue
+                        try:
+                            obj = json.loads(stripped.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            next_segment = seg_path.name
+                            next_offset = fh.tell()
+                            continue
+                        if not isinstance(obj, dict):
+                            next_segment = seg_path.name
+                            next_offset = fh.tell()
+                            continue
+                        seq = int(obj.get("seq") or 0)
+                        if seq <= 0:
+                            next_segment = seg_path.name
+                            next_offset = fh.tell()
+                            continue
+                        if min_retained_seq is None or seq < min_retained_seq:
+                            min_retained_seq = seq
+                        if seq > max_retained_seq:
+                            max_retained_seq = seq
+                        if seq > high_seq:
+                            high_seq = seq
+                        next_segment = seg_path.name
+                        next_offset = fh.tell()
+                        if seq > after_seq and seq > last_seen_seq:
+                            if seq > expected_next:
+                                gaps.append({"fromSeq": expected_next, "toSeq": seq - 1})
+                            last_seen_seq = seq
+                            expected_next = seq + 1
+                            events.append(obj)
+                            if max_events is not None and max_events > 0 and len(events) >= max_events:
+                                capped = True
+                                break
+            except OSError:
+                continue
+            if capped:
+                break
+
+        if not capped:
+            if not used_fast_seek and min_retained_seq is None and max_retained_seq == 0 and high_seq > after_seq:
+                gaps.append({"fromSeq": after_seq + 1, "toSeq": high_seq})
+            elif not used_fast_seek and high_seq > max_retained_seq and high_seq > after_seq:
+                tail_from = max(expected_next, max_retained_seq + 1)
+                if tail_from <= high_seq:
+                    gaps.append({"fromSeq": tail_from, "toSeq": high_seq})
+            elif used_fast_seek and not events and high_seq > after_seq:
+                # Metadata reports newer seq than fast-seek saw; fall back to full scan to catch any gap/rotation.
+                return self.read_events_incremental(
+                    harness,
+                    session_id,
+                    after_seq=after_seq,
+                    start_segment=None,
+                    start_offset=0,
+                    max_events=max_events,
+                )
+
+        return (events, high_seq, gen, gaps, next_segment, next_offset)
+
     def read_events_with_gaps(
         self,
         harness: str,
@@ -424,58 +589,19 @@ class SessionOverlayStore:
     ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, int]]]:
         """Streaming NDJSON event reader across all retained rotated generations + full gap detection.
 
-        Detects prefix gaps (including from `after_seq == 0` when earliest retained seq > 1) AND
-        interior missing sequence intervals (e.g. retained 1 and 3 with 2 missing).
+        Detects prefix gaps (including from `after_seq == 0` when earliest retained seq > 1),
+        interior missing sequence intervals (e.g. retained 1 and 3 with 2 missing), AND
+        tail gaps when retained segments stop below durable metadata `lastSeq`.
         Returns `(events, highest_seq, log_generation, gaps)`.
         """
-        canonical = normalize_harness_name(harness)
-        sid = validate_session_id(session_id)
-        meta = self.read_session(canonical, sid)
-        gen = int((meta or {}).get("logGeneration") or 1)
-        high_seq = int((meta or {}).get("lastSeq") or 0)
-        segments = self._event_segment_paths(canonical, sid)
-        if not segments:
-            gaps = [{"fromSeq": after_seq + 1, "toSeq": high_seq}] if high_seq > after_seq else []
-            return ([], high_seq, gen, gaps)
-
-        use_window = limit is not None and limit > 0
-        window: deque[dict[str, Any]] | list[dict[str, Any]] = deque(maxlen=limit) if use_window else []
-        min_retained_seq: int | None = None
-        last_seen_seq = 0
-        expected_next = after_seq + 1
-        gaps: list[dict[str, int]] = []
-
-        for seg_path in segments:
-            try:
-                with seg_path.open("rb") as fh:
-                    for raw_line in fh:
-                        if not raw_line.strip():
-                            continue
-                        try:
-                            obj = json.loads(raw_line.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        seq = int(obj.get("seq") or 0)
-                        if seq <= 0:
-                            continue
-                        if min_retained_seq is None or seq < min_retained_seq:
-                            min_retained_seq = seq
-                        if seq > high_seq:
-                            high_seq = seq
-                        if seq > after_seq and seq > last_seen_seq:
-                            if seq > expected_next:
-                                gaps.append({"fromSeq": expected_next, "toSeq": seq - 1})
-                            last_seen_seq = seq
-                            expected_next = seq + 1
-                            window.append(obj)
-            except OSError:
-                continue
-
-        if min_retained_seq is None and high_seq > after_seq:
-            gaps.append({"fromSeq": after_seq + 1, "toSeq": high_seq})
-        return (list(window), high_seq, gen, gaps)
+        events, high_seq, gen, gaps, _, _ = self.read_events_incremental(
+            harness,
+            session_id,
+            after_seq=after_seq,
+        )
+        if limit is not None and limit > 0 and len(events) > limit:
+            events = events[-limit:]
+        return (events, high_seq, gen, gaps)
 
     def read_events_with_gap(
         self,
@@ -607,8 +733,11 @@ class SessionOverlayStore:
             if not isinstance(rec, dict):
                 return
             cur_state = str(rec.get("state") or "pending")
-            # Enforce strictly monotonic receipt transitions so a late parent `running` write
-            # can never regress an already-finished or interrupted receipt.
+            # Enforce strictly monotonic receipt transitions: once a receipt reaches a terminal state
+            # (`finished` or `interrupted`), it is immutable so a late startup failure can never
+            # overwrite a committed `interrupted` receipt (nor vice versa).
+            if cur_state in {"finished", "interrupted"}:
+                return
             if _RECEIPT_STATE_RANK.get(state, 0) < _RECEIPT_STATE_RANK.get(cur_state, 0):
                 return
             rec["state"] = state

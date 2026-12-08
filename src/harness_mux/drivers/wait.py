@@ -31,6 +31,50 @@ def session_cursor_key(node_id: str, harness: str, session_id: str) -> str:
     return f"{node_id}:{normalize_harness_name(harness)}:{session_id}"
 
 
+def _scan_incremental_lines(
+    text: str,
+    markers: list[str],
+    *,
+    mode: str,
+    pending_line: str,
+    pending_fence: str | None,
+    flush: bool,
+) -> tuple[list[tuple[str, str]], str, str | None]:
+    """Incrementally scan streaming text for markers while preserving partial lines and Markdown code-fence state."""
+    chunk = pending_line + text
+    if not chunk:
+        return ([], "", pending_fence)
+
+    if flush:
+        complete_lines = chunk.splitlines()
+        new_pending = ""
+    else:
+        if "\n" in chunk:
+            head, tail = chunk.rsplit("\n", 1)
+            complete_lines = head.splitlines()
+            new_pending = tail[-4096:]
+        else:
+            complete_lines = []
+            new_pending = chunk[-4096:]
+
+    matches: list[tuple[str, str]] = []
+    fence = pending_fence
+    for raw_line in complete_lines:
+        stripped = raw_line.lstrip()
+        if fence is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                fence = stripped[:3]
+                continue
+            matches.extend(match_markers(raw_line, markers, mode=mode))
+        elif stripped.startswith(fence):
+            fence = None
+
+    if not flush and mode == "substring" and new_pending and fence is None:
+        matches.extend(match_markers(new_pending, markers, mode=mode))
+
+    return (matches, new_pending, fence)
+
+
 def evaluate_driver_sessions(
     store: SessionOverlayStore,
     targets: list[dict[str, str]],
@@ -98,8 +142,13 @@ def evaluate_driver_sessions(
             working_sessions[skey] = state
 
         after_seq = int(state.get("lastSeq") or 0)
-        raw_events, high_seq, gen, cursor_gaps = store.read_events_with_gaps(
-            harness, session_id, after_seq=after_seq
+        raw_events, high_seq, gen, cursor_gaps, next_seg, next_off = store.read_events_incremental(
+            harness,
+            session_id,
+            after_seq=after_seq,
+            start_segment=state.get("readSegment"),
+            start_offset=int(state.get("readOffset") or 0),
+            max_events=512,
         )
         max_contiguous_seq = after_seq
 
@@ -134,9 +183,12 @@ def evaluate_driver_sessions(
             state["ackedGaps"] = acked_gaps_list[-32:]
             state["ackedGap"] = acked_gaps_list[-1]
 
-        # Bounded O(delta) incremental marker matcher with persisted partial-line prefix across commits.
+        # Bounded O(delta) incremental marker matcher preserving both partial-line prefix AND Markdown fence state across commits.
         pending_turn: str | None = state.get("pendingMarkerTurnId")
         pending_line: str = str(state.get("pendingMarkerLine") or "")[-4096:]
+        pending_fence: str | None = state.get("pendingMarkerFence")
+        if pending_fence not in {"```", "~~~"}:
+            pending_fence = None
         seen_marker_keys: set[str] = set(state.get("matchedMarkers") or [])
         marker_keys_order: list[str] = list(state.get("matchedMarkers") or [])
         had_stream_text_turns: set[str] = set()
@@ -154,30 +206,71 @@ def evaluate_driver_sessions(
                 "assistant_message",
                 "turn_completed",
             }:
+                if pending_turn != turn_key:
+                    pending_turn = turn_key
+                    pending_line = ""
+                    pending_fence = None
+
                 if kind == "assistant_delta":
                     had_stream_text_turns.add(turn_key)
-                    prefix = pending_line if pending_turn == turn_key else ""
-                    chunk = prefix + text
-                    scan_text = chunk
-                    pending_turn = turn_key
-                    pending_line = (chunk.rsplit("\n", 1)[1] if "\n" in chunk else chunk)[-4096:]
+                    matches, pending_line, pending_fence = _scan_incremental_lines(
+                        text,
+                        marker_list,
+                        mode=marker_mode,
+                        pending_line=pending_line,
+                        pending_fence=pending_fence,
+                        flush=False,
+                    )
                 elif kind == "assistant_message":
                     had_stream_text_turns.add(turn_key)
-                    prefix = pending_line if pending_turn == turn_key else ""
-                    scan_text = f"{prefix}\n{text}" if prefix and not prefix.endswith("\n") else (prefix + text)
-                    pending_turn = turn_key
-                    pending_line = ""
-                else:
-                    # Terminal summary text: flush any trailing partial line and check summary text (deduped).
-                    prefix = pending_line if pending_turn == turn_key else ""
-                    if turn_key in had_stream_text_turns:
-                        scan_text = f"{prefix}\n{text}" if prefix else text
+                    if pending_line and not pending_line.endswith("\n"):
+                        prefix_matches, _, pending_fence = _scan_incremental_lines(
+                            "",
+                            marker_list,
+                            mode=marker_mode,
+                            pending_line=pending_line,
+                            pending_fence=pending_fence,
+                            flush=True,
+                        )
+                        pending_line = ""
                     else:
-                        scan_text = text
+                        prefix_matches = []
+                    msg_matches, pending_line, pending_fence = _scan_incremental_lines(
+                        text,
+                        marker_list,
+                        mode=marker_mode,
+                        pending_line=pending_line,
+                        pending_fence=pending_fence,
+                        flush=True,
+                    )
+                    matches = prefix_matches + msg_matches
+                else:
+                    # Terminal summary text: flush any trailing partial delta line, then scan summary text if not already streamed.
+                    matches = []
+                    if pending_line:
+                        tail_matches, _, pending_fence = _scan_incremental_lines(
+                            "",
+                            marker_list,
+                            mode=marker_mode,
+                            pending_line=pending_line,
+                            pending_fence=pending_fence,
+                            flush=True,
+                        )
+                        matches.extend(tail_matches)
+                    if turn_key not in had_stream_text_turns:
+                        summary_matches, _, _ = _scan_incremental_lines(
+                            text,
+                            marker_list,
+                            mode=marker_mode,
+                            pending_line="",
+                            pending_fence=None,
+                            flush=True,
+                        )
+                        matches.extend(summary_matches)
                     pending_turn = None
                     pending_line = ""
+                    pending_fence = None
 
-                matches = match_markers(scan_text, marker_list, mode=marker_mode)
                 for idx, (matched_marker, matched_line) in enumerate(matches):
                     dedup_key = f"{turn_key}:{matched_marker}:{matched_line}"
                     if dedup_key in seen_marker_keys:
@@ -198,7 +291,7 @@ def evaluate_driver_sessions(
                         "seq": seq,
                         "summary": matched_line[:200],
                     })
-                # Advance watermark safely because any incomplete line tail is persisted in `pendingMarkerLine`.
+                # Advance watermark safely because partial line & fence state are persisted in cursor state.
                 max_contiguous_seq = max(max_contiguous_seq, seq)
 
             # 2. Terminal / actionable turn events
@@ -231,21 +324,30 @@ def evaluate_driver_sessions(
                 if pending_turn == turn_key:
                     pending_turn = None
                     pending_line = ""
+                    pending_fence = None
             elif not marker_list:
                 max_contiguous_seq = max(max_contiguous_seq, seq)
 
         if marker_keys_order:
             state["matchedMarkers"] = marker_keys_order[-64:]
-        if pending_line:
+        if pending_line or pending_fence:
             state["pendingMarkerTurnId"] = pending_turn
             state["pendingMarkerLine"] = pending_line
+            if pending_fence:
+                state["pendingMarkerFence"] = pending_fence
+            else:
+                state.pop("pendingMarkerFence", None)
         else:
             state.pop("pendingMarkerTurnId", None)
             state.pop("pendingMarkerLine", None)
+            state.pop("pendingMarkerFence", None)
 
         if max_contiguous_seq > after_seq or state.get("logGeneration") != gen:
             state["lastSeq"] = max_contiguous_seq
             state["logGeneration"] = gen
+        if next_seg is not None:
+            state["readSegment"] = next_seg
+            state["readOffset"] = next_off
 
         # 3. Idle timeout check
         is_active = status in ACTIVE_SESSION_STATUSES

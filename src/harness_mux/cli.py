@@ -924,7 +924,13 @@ async def _run_local_driver_command(
             "use `hmux wait --session <id>` or Layer 2 inbox/mail for non-Codex harnesses"
         )
 
-    async def _maybe_anchor_driver_consumer(sid: str, *, last_seq: int, log_gen: int = 1) -> None:
+    async def _maybe_anchor_driver_consumer(
+        sid: str,
+        *,
+        last_seq: int,
+        log_gen: int = 1,
+        only_if_missing: bool = False,
+    ) -> None:
         if not consumer_anchor or canonical == "codex":
             return
         cursors = CursorStore(
@@ -942,6 +948,7 @@ async def _run_local_driver_command(
             session_id=sid,
             last_seq=last_seq,
             log_generation=log_gen,
+            only_if_missing=only_if_missing,
         )
 
     if command == "create":
@@ -959,8 +966,9 @@ async def _run_local_driver_command(
             actor=actor,
         )
         if res.get("sessionId"):
-            # Anchor at 0 so consumer sees turn 1 events even when --wait was passed.
-            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1)
+            # Initialize missing anchor at 0 so consumer sees turn 1 events even with --wait,
+            # while idempotent request-id replays never reset already-consumed progress.
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         return res
 
     if not resolved_sid and getattr(args, "name", None) and canonical != "codex":
@@ -1015,7 +1023,7 @@ async def _run_local_driver_command(
             actor=actor,
         )
         if res.get("sessionId"):
-            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1)
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         return res
     if command == "read":
         return await driver.read(str(resolved_sid), limit=getattr(args, "limit", None))
