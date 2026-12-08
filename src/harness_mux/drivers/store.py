@@ -708,6 +708,7 @@ class SessionOverlayStore:
         op: str,
         fingerprint_payload: dict[str, Any],
         session_id: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """Begin or replay a 3-state mutation receipt.
 
@@ -737,21 +738,21 @@ class SessionOverlayStore:
                     session_id=existing.get("sessionId") or session_id,
                     request_id=request_id,
                 )
-            atomic_json(
-                rpath,
-                {
-                    "requestId": request_id,
-                    "storage": "local",
-                    "harness": harness,
-                    "op": op,
-                    "sessionId": session_id,
-                    "fingerprint": fp,
-                    "state": "pending",
-                    "createdAt": time.time(),
-                    "updatedAt": time.time(),
-                    "result": None,
-                },
-            )
+            rec_payload: dict[str, Any] = {
+                "requestId": request_id,
+                "storage": "local",
+                "harness": harness,
+                "op": op,
+                "sessionId": session_id,
+                "fingerprint": fp,
+                "state": "pending",
+                "createdAt": time.time(),
+                "updatedAt": time.time(),
+                "result": None,
+            }
+            if extra:
+                rec_payload.update(extra)
+            atomic_json(rpath, rec_payload)
             return (None, fp)
 
     def update_receipt(

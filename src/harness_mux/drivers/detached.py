@@ -343,6 +343,8 @@ class DetachedCliDriver:
         ) or session.get("permissionMode")
 
         req_id = request_id or str(uuid.uuid4())
+        pre_seq = int(session.get("lastSeq") or 0)
+        pre_gen = int(session.get("logGeneration") or 1)
         replayed, _ = self.store.begin_receipt(
             req_id,
             harness=self.name,
@@ -357,6 +359,7 @@ class DetachedCliDriver:
                 "message": message,
                 "actor": actor,
             },
+            extra={"preSeq": pre_seq, "preLogGeneration": pre_gen},
         )
         if replayed is not None:
             return replayed

@@ -1574,13 +1574,13 @@ def _upsert_ssh_host_block(cur: str, alias: str, block: str) -> str:
     i = 0
     replaced = False
     while i < len(lines):
-        m = re.match(r"^\s*[Hh][Oo][Ss][Tt]\s+(.+?)\s*$", lines[i].rstrip("\r\n"))
+        m = re.match(r"^\s*[Hh][Oo][Ss][Tt](?:\s+|=|\s*=\s*)(.+?)\s*$", lines[i].rstrip("\r\n"))
         if m and m.group(1).strip() == alias:
             if not replaced:
                 out_lines.append(norm_block)
                 replaced = True
             i += 1
-            while i < len(lines) and not re.match(r"^\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\s+", lines[i]):
+            while i < len(lines) and not re.match(r"^\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\s+|=)", lines[i]):
                 i += 1
             if i < len(lines) and out_lines and not out_lines[-1].endswith("\n\n"):
                 out_lines.append("\n")
@@ -1613,13 +1613,13 @@ def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan
         "    i = 0\n"
         "    replaced = False\n"
         "    while i < len(lines):\n"
-        "        m = re.match(r'^\\s*[Hh][Oo][Ss][Tt]\\s+(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
+        "        m = re.match(r'^\\s*[Hh][Oo][Ss][Tt](?:\\s+|=|\\s*=\\s*)(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
         "        if m and m.group(1).strip() == alias:\n"
         "            if not replaced:\n"
         "                out_lines.append(norm_block)\n"
         "                replaced = True\n"
         "            i += 1\n"
-        "            while i < len(lines) and not re.match(r'^\\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\\s+', lines[i]):\n"
+        "            while i < len(lines) and not re.match(r'^\\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\\s+|=)', lines[i]):\n"
         "                i += 1\n"
         "            if i < len(lines) and out_lines and not out_lines[-1].endswith('\\n\\n'):\n"
         "                out_lines.append('\\n')\n"
@@ -1912,14 +1912,28 @@ def deregister_ephemeral_tunnel(
     *,
     state_dir: Path,
     name: str,
-    registration_token: str,
+    registration_token: str = "",
     fingerprint: str | None = None,
+    request_id: str | None = None,
+    epoch: int | None = None,
+    recovery_secret: str | None = None,
+    origin_node: str | None = None,
 ) -> dict[str, Any]:
-    """Bridge-side handler for narrow `tunnel.deregister` RPC requiring valid token + optional fingerprint."""
+    """Bridge-side handler for narrow `tunnel.deregister` RPC.
+
+    Accepts either a valid `registrationToken` OR pending-registration recovery proof
+    `(recoverySecret + requestId + epoch + originNode)` so `tunnel down` can cleanly
+    remove an already-committed registration without ever creating a new one.
+    """
     node_name = validate_node_name(name)
     token = (registration_token or "").strip()
-    if not token:
-        raise TunnelUsageError("tunnel.deregister requires registrationToken")
+    rec_secret = (recovery_secret or "").strip()
+    caller_origin = (origin_node or "").strip() or None
+    if not token and not (rec_secret and request_id):
+        raise TunnelUsageError(
+            "tunnel.deregister requires registrationToken or recovery credentials",
+            error_code="invalid_token",
+        )
     reg_path = _registry_path(state_dir)
     with FileLock(_registry_lock(state_dir), timeout=15):
         raw = read_json(reg_path)
@@ -1930,7 +1944,19 @@ def deregister_ephemeral_tunnel(
         entry = meta.get(node_name)
         if not isinstance(entry, dict):
             return {"deregistered": False, "node": node_name, "reason": "not_found"}
-        if not hmac.compare_digest(entry.get("tokenHash") or "", _hash_token(token)):
+        token_ok = bool(token) and hmac.compare_digest(entry.get("tokenHash") or "", _hash_token(token))
+        existing_origin = entry.get("originNode")
+        recovery_ok = (
+            not token_ok
+            and bool(rec_secret)
+            and bool(entry.get("recoverySecretHash"))
+            and hmac.compare_digest(str(entry["recoverySecretHash"]), _hash_token(rec_secret))
+            and bool(request_id)
+            and entry.get("requestId") == request_id
+            and (epoch is None or entry.get("epoch") == int(epoch))
+            and (existing_origin is None or caller_origin == existing_origin)
+        )
+        if not token_ok and not recovery_ok:
             raise TunnelUsageError(
                 f"Invalid registrationToken for tunnel node '{node_name}'",
                 error_code="invalid_token",
@@ -2182,9 +2208,9 @@ async def _wait_and_verify_tunnel_ready(
     has_verbose_handshake = False
     forward_confirmed = False
     recent_tail = ""
-    # Match `remote forward success` and exact target port on the SAME log line (e.g.
-    # `debug1: remote forward success for: listen 127.0.0.1:22901, connect 127.0.0.1:22` or `listen :22901`).
-    same_line_port_re = re.compile(rf"remote forward success.*(?::{remote_port}(?!\d)|\blisten\s+{remote_port}(?!\d))")
+    # Match `remote forward success` and parse the exact `listen` endpoint port on the SAME line
+    # (never accidentally matching the `connect` target port or a different line).
+    same_line_listen_re = re.compile(r"remote forward success[^\n]*\blisten\s+(?:[^\s,:]*:)?(\d+)\b")
 
     while True:
         if not _pid_still_running(pid):
@@ -2219,7 +2245,8 @@ async def _wait_and_verify_tunnel_ready(
                 if "debug1:" in ln or "openssh_" in ln:
                     has_verbose_handshake = True
                 if "remote forward success" in ln:
-                    if same_line_port_re.search(ln) or "listen " not in ln:
+                    m_listen = same_line_listen_re.search(ln)
+                    if m_listen is not None and int(m_listen.group(1)) == remote_port:
                         forward_confirmed = True
 
         if any(marker in recent_tail for marker in _PERMANENT_SSH_ERRORS):
@@ -2748,7 +2775,7 @@ async def _register_with_pending_recovery(
             bridge_rpc_fn=bridge_rpc_fn,
         )
     except Exception as exc:
-        if isinstance(exc, TunnelUsageError) and exc.error_code in _PRE_COMMIT_REGISTER_ERRORS:
+        if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
             with suppress(OSError):
                 pending_path.unlink(missing_ok=True)
         raise
@@ -2834,17 +2861,26 @@ async def _call_bridge_deregister(
     bridge: str,
     ssh_options: list[str],
     name: str,
-    registration_token: str,
-    fingerprint: str | None,
+    registration_token: str = "",
+    fingerprint: str | None = None,
     origin_node: str,
+    recovery_request_id: str | None = None,
+    epoch: int | None = None,
+    recovery_secret: str | None = None,
     isolated_config_path: Path | None = None,
     bridge_rpc_fn=None,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "name": name,
         "registrationToken": registration_token,
         "fingerprint": fingerprint,
     }
+    if recovery_request_id:
+        payload["recoveryRequestId"] = recovery_request_id
+    if epoch is not None:
+        payload["epoch"] = int(epoch)
+    if recovery_secret:
+        payload["recoverySecret"] = recovery_secret
     if bridge_rpc_fn is not None:
         return await bridge_rpc_fn("tunnel.deregister", payload)
     from .nodes import NodeSpec
@@ -2973,6 +3009,58 @@ async def tunnel_down(
         with FileLock(_tunnel_lock_path(state_dir, tname), timeout=15):
             rec = read_json(read_path)
             if not isinstance(rec, dict):
+                # Even without an active tunnel state file (e.g. `--require-register` rolled back after
+                # bridge committed while response was lost), clean up any pending bridge registration.
+                if unregister and pending_reg_path.is_file() and expected_pid is None and expected_epoch is None:
+                    preg = read_json(pending_reg_path)
+                    binding = preg.get("binding") if isinstance(preg, dict) else None
+                    if (
+                        isinstance(binding, dict)
+                        and binding.get("bridge")
+                        and binding.get("registeredAs")
+                        and preg.get("requestId")
+                        and preg.get("recoverySecret")
+                    ):
+                        try:
+                            dres = await _call_bridge_deregister(
+                                bridge=binding["bridge"],
+                                ssh_options=list(binding.get("sshOptions") or []),
+                                isolated_config_path=None,
+                                name=binding["registeredAs"],
+                                registration_token="",
+                                fingerprint=None,
+                                origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
+                                recovery_request_id=str(preg["requestId"]),
+                                epoch=int(preg.get("epoch") or 1),
+                                recovery_secret=str(preg["recoverySecret"]),
+                                bridge_rpc_fn=bridge_rpc_fn,
+                            )
+                            with suppress(OSError):
+                                pending_reg_path.unlink(missing_ok=True)
+                            results.append({
+                                "name": tname,
+                                "stopped": True,
+                                "sshKilled": False,
+                                "supervisorKilled": False,
+                                "deregistered": bool(dres.get("deregistered")),
+                                "status": "stopped",
+                            })
+                            continue
+                        except Exception as exc:
+                            if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
+                                with suppress(OSError):
+                                    pending_reg_path.unlink(missing_ok=True)
+                                results.append({"name": tname, "stopped": True, "deregistered": False, "status": "stopped"})
+                                continue
+                            any_pending = True
+                            results.append({
+                                "name": tname,
+                                "stopped": True,
+                                "deregistered": False,
+                                "status": "deregister_pending",
+                                "error": str(exc),
+                            })
+                            continue
                 results.append({"name": tname, "stopped": False, "status": "not_found"})
                 continue
             # Atomic ownership check under the tunnel lock (prevents autostart stop from racing with manual replacement).
@@ -3028,7 +3116,8 @@ async def tunnel_down(
                     dereg_err = str(exc)
             elif unregister and pending_reg_path.is_file():
                 # An earlier optional registration may have committed on the bridge even though the response was lost:
-                # recover its token using the persisted recoverySecret and deregister cleanly before deleting pending_reg.
+                # call deregister directly with recovery credentials (NEVER calls tunnel.register, so it can never
+                # create a new registration if the original request never reached the bridge).
                 preg = read_json(pending_reg_path)
                 binding = preg.get("binding") if isinstance(preg, dict) else None
                 if (
@@ -3039,44 +3128,33 @@ async def tunnel_down(
                     and preg.get("recoverySecret")
                 ):
                     try:
-                        rec_res = await _call_bridge_register(
+                        dres = await _call_bridge_deregister(
                             bridge=binding["bridge"],
                             ssh_options=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
                             isolated_config_path=iso_cfg_path,
                             name=binding["registeredAs"],
-                            remote_port=int(binding.get("remotePort") or rport),
-                            remote_user=str(binding.get("remoteUser") or rec.get("remoteUser") or getpass.getuser()),
-                            remote_os=str(binding.get("remoteOs") or rec.get("remoteOs") or "auto"),
-                            bridge_ssh_alias=binding.get("bridgeSshAlias"),
-                            request_id=str(preg["requestId"]),
-                            epoch=int(preg.get("epoch") or 1),
+                            registration_token="",
+                            fingerprint=None,
                             origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
-                            registration_token=None,
+                            recovery_request_id=str(preg["requestId"]),
+                            epoch=int(preg.get("epoch") or 1),
                             recovery_secret=str(preg["recoverySecret"]),
                             bridge_rpc_fn=bridge_rpc_fn,
                         )
-                        rec_tok = rec_res.get("registrationToken")
-                        if rec_tok:
-                            await _call_bridge_deregister(
-                                bridge=binding["bridge"],
-                                ssh_options=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
-                                isolated_config_path=iso_cfg_path,
-                                name=binding["registeredAs"],
-                                registration_token=rec_tok,
-                                fingerprint=rec_res.get("fingerprint"),
-                                origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
-                                bridge_rpc_fn=bridge_rpc_fn,
-                            )
                         clear_pending_reg = True
-                    except TunnelUsageError as exc:
-                        if exc.error_code in _PRE_COMMIT_REGISTER_ERRORS:
+                        pending_deregistered = bool(dres.get("deregistered"))
+                    except Exception as exc:
+                        if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
                             clear_pending_reg = True
+                            pending_deregistered = False
                         else:
                             dereg_ok = False
                             dereg_err = str(exc)
-                    except Exception as exc:
-                        dereg_ok = False
-                        dereg_err = str(exc)
+                            pending_deregistered = False
+                else:
+                    pending_deregistered = False
+            else:
+                pending_deregistered = False
 
             if dereg_ok and not still_alive:
                 for p in {state_path, read_path}:
@@ -3093,7 +3171,7 @@ async def tunnel_down(
                     "stopped": True,
                     "sshKilled": ssh_killed,
                     "supervisorKilled": sup_killed,
-                    "deregistered": bool(unregister and (rec.get("registeredAs") or clear_pending_reg)),
+                    "deregistered": bool(unregister and (rec.get("registeredAs") or pending_deregistered)),
                     "status": "stopped",
                 })
             else:

@@ -1778,8 +1778,12 @@ def test_round4_all_8_final_fixes(tmp_path: Path, monkeypatch):
             return tunnel.deregister_ephemeral_tunnel(
                 state_dir=st_br,
                 name=payload["name"],
-                registration_token=payload["registrationToken"],
+                registration_token=payload.get("registrationToken"),
                 fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node="cli-1",
             )
         return {}
 
@@ -1921,3 +1925,352 @@ def test_round4_all_8_final_fixes(tmp_path: Path, monkeypatch):
         winreg_get_fn=lambda k: reg_list.get(k),
     )
     assert any(row["name"] == "audit.runtime" for row in listed["autostart"])
+
+
+def test_round5_final_5_fixes(tmp_path: Path, monkeypatch):
+    # 1. B1: `_wait_and_verify_tunnel_ready` matches ONLY the `listen` port on the same line
+    # (NEVER the `connect` port and NEVER a line lacking `listen`).
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+    log_connect_only = tmp_path / "b1_connect_only.log"
+    log_connect_only.write_text(
+        "debug1: OpenSSH_9.6\n"
+        "debug1: remote forward success for: listen 127.0.0.1:22999, connect 127.0.0.1:22961\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(tunnel.TunnelUsageError) as exc_conn:
+        asyncio.run(
+            tunnel._wait_and_verify_tunnel_ready(
+                pid=99992,
+                created=1.0,
+                bridge="b1",
+                remote_port=22961,
+                local_port=22961,
+                ssh_options=[],
+                isolated_config_path=None,
+                log_path=log_connect_only,
+                log_offset=0,
+                connect_timeout=0.35,
+                skip_bridge_checks=False,
+                allow_non_loopback=False,
+                verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22961"], "nonLoopback": []},
+            )
+        )
+    assert exc_conn.value.error_code == "loopback_unverified"
+
+    log_missing_listen = tmp_path / "b1_no_listen.log"
+    log_missing_listen.write_text(
+        "debug1: OpenSSH_9.6\n"
+        "debug1: remote forward success for: connect 127.0.0.1:22961\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(tunnel.TunnelUsageError) as exc_nolisten:
+        asyncio.run(
+            tunnel._wait_and_verify_tunnel_ready(
+                pid=99993,
+                created=1.0,
+                bridge="b1",
+                remote_port=22961,
+                local_port=22961,
+                ssh_options=[],
+                isolated_config_path=None,
+                log_path=log_missing_listen,
+                log_offset=0,
+                connect_timeout=0.35,
+                skip_bridge_checks=False,
+                allow_non_loopback=False,
+                verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22961"], "nonLoopback": []},
+            )
+        )
+    assert exc_nolisten.value.error_code == "loopback_unverified"
+
+    log_valid_listen = tmp_path / "b1_valid_listen.log"
+    log_valid_listen.write_text(
+        "debug1: OpenSSH_9.6\n"
+        "debug1: remote forward success for: listen 127.0.0.1:22961, connect 127.0.0.1:22\n",
+        encoding="utf-8",
+    )
+    ok_check = asyncio.run(
+        tunnel._wait_and_verify_tunnel_ready(
+            pid=99994,
+            created=1.0,
+            bridge="b1",
+            remote_port=22961,
+            local_port=22,
+            ssh_options=[],
+            isolated_config_path=None,
+            log_path=log_valid_listen,
+            log_offset=0,
+            connect_timeout=1.0,
+            skip_bridge_checks=False,
+            allow_non_loopback=False,
+            verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22961"], "nonLoopback": []},
+        )
+    )
+    assert ok_check and ok_check["verified"] is True
+
+    # 2. B3:
+    # (a) `--require-register` rolls back local state leaving ONLY pending-register file after bridge committed:
+    #     `tunnel_down` deregisters on bridge via `tunnel.deregister` recovery proof (NEVER calls `tunnel.register`!)
+    # (b) When first registration never reached the bridge, `tunnel_down` gets `not_found`, removes pending file,
+    #     and NEVER creates a bridge entry!
+    # (c) `RemoteRpcError.error_code` survives real `run_rpc_stdio` -> `SshTransport._parse_response` so
+    #     pre-commit rejections (`tunnel_registration_disabled`) unlink the pending file cleanly.
+    st_cli_a, st_br_a = tmp_path / "r5-b3a-cli", tmp_path / "r5-b3a-br"
+    rpc_ops_a: list[str] = []
+
+    async def _bridge_rpc_r5a(op, payload, *, request_id=None):
+        rpc_ops_a.append(op)
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            tunnel.register_ephemeral_tunnel(
+                state_dir=st_br_a,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r5",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            raise RuntimeError("response lost after bridge commit")
+        if op == "tunnel.deregister":
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_br_a,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken"),
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node="cli-r5",
+            )
+        return {}
+
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli_a,
+                bridge="b1",
+                name="req-drop",
+                remote_port=22962,
+                register_as="win-req-drop",
+                require_register=True,
+                local_node_id="cli-r5",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55601, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_rpc_r5a,
+            )
+        )
+    # Local state was rolled back, pending file remains, bridge holds the committed registration.
+    assert not tunnel._tunnel_state_path(st_cli_a, "req-drop").exists()
+    assert tunnel._pending_register_path(st_cli_a, "req-drop").exists()
+    assert "win-req-drop" in (state.read_json(tunnel._registry_path(st_br_a)) or {}).get("nodes", {})
+
+    rpc_ops_a.clear()
+    down_a = asyncio.run(
+        tunnel.tunnel_down(state_dir=st_cli_a, name="req-drop", local_node_id="cli-r5", bridge_rpc_fn=_bridge_rpc_r5a)
+    )
+    assert down_a["status"] == "stopped" and down_a["deregistered"] is True
+    assert "tunnel.register" not in rpc_ops_a
+    assert "tunnel.deregister" in rpc_ops_a
+    assert not tunnel._pending_register_path(st_cli_a, "req-drop").exists()
+    assert "win-req-drop" not in (state.read_json(tunnel._registry_path(st_br_a)) or {}).get("nodes", {})
+
+    # (b) First registration never reached bridge: `tunnel_down` MUST NOT create any bridge entry!
+    st_cli_b, st_br_b = tmp_path / "r5-b3b-cli", tmp_path / "r5-b3b-br"
+    rpc_ops_b: list[str] = []
+
+    async def _bridge_rpc_r5b(op, payload, *, request_id=None):
+        rpc_ops_b.append(op)
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            raise RuntimeError("network dropped BEFORE reaching bridge")
+        if op == "tunnel.deregister":
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_br_b,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken"),
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node="cli-r5",
+            )
+        return {}
+
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli_b,
+                bridge="b1",
+                name="never-reached",
+                remote_port=22963,
+                register_as="win-never",
+                require_register=True,
+                local_node_id="cli-r5",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55602, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_rpc_r5b,
+            )
+        )
+    rpc_ops_b.clear()
+    down_b = asyncio.run(
+        tunnel.tunnel_down(state_dir=st_cli_b, name="never-reached", local_node_id="cli-r5", bridge_rpc_fn=_bridge_rpc_r5b)
+    )
+    assert down_b["status"] == "stopped" and down_b["deregistered"] is False
+    assert "tunnel.register" not in rpc_ops_b
+    assert not tunnel._pending_register_path(st_cli_b, "never-reached").exists()
+    assert not (state.read_json(tunnel._registry_path(st_br_b)) or {}).get("nodes", {})
+
+    # (c) Real RPC stdio round-trip preserves `errorCode` into `RemoteRpcError.error_code` and cleans pending file!
+    st_rpc_br = tmp_path / "r5-rpc-br"
+    cfg_rpc_br = tmp_path / "r5-rpc-br.json"
+    cfg_rpc_br.write_text(json.dumps({"allowTunnelRegistration": False}), encoding="utf-8")
+    req_env = {
+        "protoVersion": 1,
+        "op": "tunnel.register",
+        "requestId": "treg-r5-disabled",
+        "originNode": "cli-r5",
+        "args": {
+            "stateDir": str(st_rpc_br),
+            "configFile": str(cfg_rpc_br),
+            "name": "win-dis",
+            "remotePort": 22964,
+            "remoteUser": "tester",
+            "remoteOs": "windows",
+            "epoch": 1,
+            "recoverySecret": "hrec-disabled",
+        },
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "harness_mux.cli", "rpc"],
+        input=(json.dumps(req_env) + "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    spec_dummy = nodes.NodeSpec(name="b-rpc", transport="ssh", target="b-rpc")
+    transport = rpc.SshTransport(spec_dummy)
+    with pytest.raises(rpc.RemoteRpcError) as exc_rpc:
+        transport._parse_response(proc.stdout, proc.stderr, proc.returncode, mutating=True, request_id="treg-r5-disabled")
+    assert exc_rpc.value.error_code == "tunnel_registration_disabled"
+
+    # Verify `_register_with_pending_recovery` unlinks pending file on that exact RemoteRpcError!
+    st_cli_c = tmp_path / "r5-b3c-cli"
+
+    async def _bridge_rpc_disabled(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        raise exc_rpc.value
+
+    with pytest.raises(rpc.RemoteRpcError):
+        asyncio.run(
+            tunnel._register_with_pending_recovery(
+                state_dir=st_cli_c,
+                tunnel_name="dis-tun",
+                bridge="b-rpc",
+                ssh_options=[],
+                isolated_ssh_config=False,
+                isolated_config_path=None,
+                register_as="win-dis",
+                remote_port=22964,
+                remote_user="tester",
+                remote_os="windows",
+                bridge_ssh_alias=None,
+                epoch=1,
+                origin_node="cli-r5",
+                prev_token=None,
+                bridge_rpc_fn=_bridge_rpc_disabled,
+            )
+        )
+    assert not tunnel._pending_register_path(st_cli_c, "dis-tun").exists()
+
+    # 3. M1: `_upsert_ssh_host_block` preserves adjacent `Host=` and `Match=` blocks!
+    eq_cfg = (
+        "Host=win-eq\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 22901\n"
+        "Host=eq-neighbor\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 21200\n"
+        "Match=host other\n"
+        "    User bob\n"
+    )
+    up_eq = tunnel._upsert_ssh_host_block(eq_cfg, "win-eq", "Host win-eq\n    HostName 127.0.0.1\n    Port 22990\n")
+    assert "Port 22990" in up_eq
+    assert "Host=eq-neighbor" in up_eq and "Port 21200" in up_eq
+    assert "Match=host other" in up_eq and "User bob" in up_eq
+
+    # 4. M8: If first `send --request-id --consumer` succeeded but crashed before writing consumer anchor,
+    #    replaying with the same `--request-id --consumer` backfills the anchor at the original `preSeq` (0)
+    #    so subsequent `wait` wakes on that turn instead of skipping it!
+    mock_m8r5 = tmp_path / "mock_m8r5.py"
+    mock_m8r5.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'m8r5-1'}), flush=True)\n"
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'m8r5-1','result':'CRASH_ANCHOR_OK'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    st_m8, bus_m8, cfg_m8 = tmp_path / "st-m8r5", tmp_path / "bus-m8r5", tmp_path / "cfg-m8r5.json"
+    cfg_m8.write_text(json.dumps({"drivers": {"claude": {"binary": str(mock_m8r5)}}}), encoding="utf-8")
+    cr_m8 = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "create", "--harness", "claude", "--cwd", str(tmp_path),
+    ])))
+    send_m8_argv = [
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "send", "--session", cr_m8["sessionId"], "--message", "go",
+        "--request-id", "req-m8-crash-1", "--consumer", "orch-m8r5", "--wait", "--timeout", "15",
+    ]
+    asyncio.run(cli.run(cli.parser().parse_args(send_m8_argv)))
+    # Simulate process crash right before writing the consumer cursor anchor: delete all cursor files!
+    for cfile in (bus_m8 / "cursors").rglob("*.json"):
+        cfile.unlink()
+    # Replay same idempotent send: MUST backfill anchor at original preSeq (0)!
+    asyncio.run(cli.run(cli.parser().parse_args(send_m8_argv)))
+    w_m8 = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8), "--state-dir", str(st_m8), "--bus-dir", str(bus_m8),
+        "wait", "--session", f"claude:{cr_m8['sessionId']}", "--consumer", "orch-m8r5", "--timeout", "3",
+    ])))
+    assert w_m8["status"] == "events"
+    assert any(ev["kind"] == "session_turn_completed" for ev in w_m8["events"])
+
+    # 5. M9b: In `substring` mode, streamed partial prefix (`READY, pre`) followed by `turn_completed.text`
+    #    (`READY, prepared`) MUST emit ONLY ONE `session_marker` for `READY` (zero duplicate wakes)!
+    st_sub = SessionOverlayStore(tmp_path / "m9b-sub")
+    s_sub = st_sub.create_session("claude", title="sub-dedup", cwd=str(tmp_path))
+    sid_sub = s_sub["sessionId"]
+    st_sub.append_event("claude", sid_sub, {"kind": "assistant_delta", "turnId": "t1", "text": "READY, pre"})
+    w_sub: dict = {}
+    em_sub1, _ = drv_wait.evaluate_driver_sessions(
+        st_sub,
+        [{"harness": "claude", "sessionId": sid_sub}],
+        node_id="local",
+        working_sessions=w_sub,
+        markers=["READY"],
+        marker_mode="substring",
+    )
+    assert [e["marker"] for e in em_sub1 if e["kind"] == "session_marker"] == ["READY"]
+    st_sub.append_event("claude", sid_sub, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "READY, prepared"})
+    em_sub2, _ = drv_wait.evaluate_driver_sessions(
+        st_sub,
+        [{"harness": "claude", "sessionId": sid_sub}],
+        node_id="local",
+        working_sessions=w_sub,
+        markers=["READY"],
+        marker_mode="substring",
+    )
+    assert [e for e in em_sub2 if e["kind"] == "session_marker"] == [], f"Duplicate substring marker emitted: {em_sub2}"
+    assert w_sub[f"local:claude:{sid_sub}"].get("ackedTurnId") == "t1"

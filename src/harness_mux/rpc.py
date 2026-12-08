@@ -93,10 +93,19 @@ class DeliveryUnknownError(RuntimeError):
 class RemoteRpcError(RuntimeFailure):
     """Structured error returned from a remote CPR node."""
 
-    def __init__(self, message: str, *, exit_code: int = 1, error_type: str = "RemoteRpcError", node: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int = 1,
+        error_type: str = "RemoteRpcError",
+        error_code: str | None = None,
+        node: str | None = None,
+    ):
         super().__init__(message)
         self.exit_code = exit_code
         self.error_type = error_type
+        self.error_code = error_code
         self.node = node
 
 
@@ -224,6 +233,7 @@ class SshTransport:
                         err_msg,
                         exit_code=int(payload.get("exitCode") or 1),
                         error_type=str(payload.get("errorType") or "RemoteRpcError"),
+                        error_code=payload.get("errorCode"),
                         node=self.spec.name,
                     )
         if returncode == 255:
@@ -643,12 +653,19 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
+        anchor_seq = pre_seq
+        anchor_gen = pre_gen
+        if (was_replay or res.get("idempotent")) and harness != "codex" and request_id:
+            rec_meta = read_json(registry.store.receipt_path(request_id))
+            if isinstance(rec_meta, dict) and rec_meta.get("preSeq") is not None:
+                anchor_seq = int(rec_meta["preSeq"])
+                anchor_gen = int(rec_meta.get("preLogGeneration") or pre_gen)
         await _anchor_remote_consumer(
             harness,
             str(sid),
-            last_seq=pre_seq,
-            log_gen=pre_gen,
-            only_if_missing=was_replay,
+            last_seq=anchor_seq,
+            log_gen=anchor_gen,
+            only_if_missing=bool(was_replay or res.get("idempotent")),
         )
     elif op == "driver.fork":
         res = await drv.fork(
@@ -744,6 +761,10 @@ async def dispatch_rpc_request(
             name=str(args.get("name") or ""),
             registration_token=str(args.get("registrationToken") or args.get("token") or ""),
             fingerprint=args.get("fingerprint"),
+            request_id=args.get("recoveryRequestId"),
+            epoch=int(args["epoch"]) if args.get("epoch") is not None else None,
+            recovery_secret=args.get("recoverySecret"),
+            origin_node=envelope.get("originNode"),
         )
     if op.startswith("driver."):
         return await _dispatch_driver_rpc(
@@ -1202,8 +1223,15 @@ async def run_rpc_stdio(*, defaults: dict[str, Any] | None = None) -> int:
         HarnessNotInstalledError,
         UnsupportedCapabilityError,
     ) as error:
-        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 2}, ensure_ascii=True),
-              file=error_stream, flush=True)
+        err_payload = {
+            "ok": False,
+            "error": str(error),
+            "errorType": type(error).__name__,
+            "exitCode": 2,
+        }
+        if getattr(error, "error_code", None):
+            err_payload["errorCode"] = error.error_code
+        print(json.dumps(err_payload, ensure_ascii=True), file=error_stream, flush=True)
         return 2
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 1}, ensure_ascii=True),

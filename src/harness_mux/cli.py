@@ -59,7 +59,7 @@ from .rpc import (
     wait_across_nodes,
 )
 from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
-from .state import private_dir
+from .state import private_dir, read_json
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
 from .tunnel import (
@@ -1008,13 +1008,20 @@ async def _run_local_driver_command(
             request_id=request_id,
             actor=actor,
         )
-        # Preserve existing anchor on idempotent replay so replaying `send --request-id --consumer`
-        # before the first `wait` never advances the cursor past unconsumed events.
+        # Preserve existing anchor on idempotent replay; if anchor was missing because the first send
+        # crashed before anchoring, backfill using the original pre-send watermark persisted in the receipt.
+        anchor_seq = pre_seq
+        anchor_gen = pre_gen
+        if (was_replay or res.get("idempotent")) and canonical != "codex" and request_id:
+            rec_meta = read_json(drv_registry.store.receipt_path(request_id))
+            if isinstance(rec_meta, dict) and rec_meta.get("preSeq") is not None:
+                anchor_seq = int(rec_meta["preSeq"])
+                anchor_gen = int(rec_meta.get("preLogGeneration") or pre_gen)
         await _maybe_anchor_driver_consumer(
             str(resolved_sid),
-            last_seq=pre_seq,
-            log_gen=pre_gen,
-            only_if_missing=was_replay,
+            last_seq=anchor_seq,
+            log_gen=anchor_gen,
+            only_if_missing=bool(was_replay or res.get("idempotent")),
         )
         return res
     if command == "fork":
