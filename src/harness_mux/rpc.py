@@ -27,6 +27,7 @@ from .drivers import (
     UnsupportedCapabilityError,
     wait_driver_sessions,
 )
+from .drivers.wait import session_cursor_key
 from .inbox import ConsumerBusyError, CursorStore, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
@@ -521,6 +522,7 @@ async def _dispatch_driver_rpc(
             no_advance=bool(args.get("noAdvance")),
             peek_only=bool(args.get("peek", True)),
             lease_epoch=args.get("leaseEpoch"),
+            fanout_group=args.get("fanoutGroup"),
             cancel_event=cancel_event,
             timeout=float(args.get("timeout", 3600)),
             idle_timeout=float(args.get("idleTimeout", 0)),
@@ -547,6 +549,23 @@ async def _dispatch_driver_rpc(
         if external and body is not None:
             body = external_message(sender, body)
 
+    consumer_anchor = args.get("consumer")
+
+    async def _anchor_remote_consumer(hname: str, session_id: str, *, last_seq: int, log_gen: int = 1) -> None:
+        if not consumer_anchor or hname == "codex":
+            return
+        cursors = CursorStore(bus_dir, doorbell_base(), shared_fs=shared_bus, node_id=node_id)
+        skey = session_cursor_key(node_id, hname, session_id)
+        await cursors.anchor_session(
+            str(consumer_anchor),
+            skey,
+            node=node_id,
+            harness=hname,
+            session_id=session_id,
+            last_seq=last_seq,
+            log_generation=log_gen,
+        )
+
     if op == "driver.create":
         if not harness:
             raise ConfigUsageError("driver.create requires 'harness'")
@@ -564,6 +583,8 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
+        if res.get("sessionId"):
+            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1)
         res["node"] = node_id
         return res
 
@@ -589,6 +610,16 @@ async def _dispatch_driver_rpc(
     if op == "driver.send":
         if body is None:
             raise ConfigUsageError("driver.send requires 'message'")
+        send_mode = args.get("mode")
+        if harness != "codex" and send_mode not in (None, "", "followup"):
+            raise UnsupportedCapabilityError(
+                harness,
+                f"send_mode:{send_mode}",
+                f"Harness '{harness}' does not support --mode {send_mode}; use default followup delivery",
+            )
+        pre_rec = registry.store.read_session(harness, str(sid)) if harness != "codex" else None
+        pre_seq = int((pre_rec or {}).get("lastSeq") or 0)
+        pre_gen = int((pre_rec or {}).get("logGeneration") or 1)
         res = await drv.send(
             str(sid),
             str(body),
@@ -601,6 +632,7 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
+        await _anchor_remote_consumer(harness, str(sid), last_seq=pre_seq, log_gen=pre_gen)
     elif op == "driver.fork":
         res = await drv.fork(
             str(sid),
@@ -616,6 +648,8 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
+        if res.get("sessionId"):
+            await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1)
     elif op == "driver.read":
         res = await drv.read(str(sid), limit=args.get("limit"))
     elif op == "driver.status":
@@ -678,6 +712,7 @@ async def dispatch_rpc_request(
             epoch=int(args.get("epoch") or 1),
             origin_node=envelope.get("originNode"),
             registration_token=args.get("registrationToken"),
+            recovery_secret=args.get("recoverySecret"),
         )
     if op == "tunnel.deregister":
         resolved = resolve_state_dir(
@@ -944,6 +979,7 @@ async def dispatch_rpc_request(
             no_advance=bool(args.get("noAdvance")),
             peek_only=bool(args.get("peek", True)),
             lease_epoch=args.get("leaseEpoch"),
+            fanout_group=args.get("fanoutGroup"),
             cancel_event=cancel_event,
             actor=sender,
             timeout=float(args.get("timeout", 3600)),
@@ -1187,6 +1223,7 @@ async def wait_across_nodes(
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
     lease_epoch = _next_lease_epoch() if consumer else None
+    fanout_group = f"fan-{uuid.uuid4().hex[:12]}" if consumer else None
     remote_consumer = registry.qualify_sender(consumer) if consumer else None
     qualified_sender = registry.qualify_sender(sender) if sender else None
     drv_local = list(local_driver_sessions or [])
@@ -1210,6 +1247,7 @@ async def wait_across_nodes(
                 no_advance=no_advance,
                 peek_only=peek,
                 lease_epoch=lease_epoch if consumer else None,
+                fanout_group=fanout_group,
                 cancel_event=cancel_event,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
@@ -1230,6 +1268,7 @@ async def wait_across_nodes(
             no_advance=no_advance,
             peek_only=peek,
             lease_epoch=lease_epoch if consumer else None,
+            fanout_group=fanout_group,
             cancel_event=cancel_event,
             actor=sender,
             timeout=timeout,
@@ -1244,6 +1283,8 @@ async def wait_across_nodes(
         transport = SshTransport(spec)
         remote_sessions = list(buckets.get("sessions") or [])
         driver_only = bool(remote_sessions) and not (buckets.get("threads") or buckets.get("names") or buckets.get("inboxes"))
+        # On a shared bus, sibling branches use the same unqualified consumer + fanoutGroup so they share one lease.
+        branch_consumer = consumer if registry.is_same_bus(spec) else remote_consumer
         if driver_only:
             wait_op = "driver.wait_peek"
             commit_op = "driver.wait_commit"
@@ -1251,10 +1292,11 @@ async def wait_across_nodes(
                 "sessions": remote_sessions,
                 "wakeOnMarker": markers,
                 "markerMatch": marker_mode,
-                "consumer": remote_consumer,
+                "consumer": branch_consumer,
                 "noAdvance": no_advance,
                 "peek": True,
-                "leaseEpoch": lease_epoch if remote_consumer else None,
+                "leaseEpoch": lease_epoch if branch_consumer else None,
+                "fanoutGroup": fanout_group if branch_consumer else None,
                 "timeout": timeout,
                 "idleTimeout": idle_timeout,
             }
@@ -1270,10 +1312,11 @@ async def wait_across_nodes(
                 "inboxKind": inbox_kinds,
                 "wakeOnMarker": markers,
                 "markerMatch": marker_mode,
-                "consumer": remote_consumer,
+                "consumer": branch_consumer,
                 "noAdvance": no_advance,
                 "peek": True,
-                "leaseEpoch": lease_epoch if remote_consumer else None,
+                "leaseEpoch": lease_epoch if branch_consumer else None,
+                "fanoutGroup": fanout_group if branch_consumer else None,
                 "timeout": timeout,
                 "idleTimeout": idle_timeout,
                 **({"doorbell": doorbell_mode} if doorbell_mode is not None else {}),
@@ -1321,6 +1364,8 @@ async def wait_across_nodes(
     winner: tuple[str, dict[str, Any], list, list] | None = None
     pending: set[asyncio.Task] = set(coro_tasks)
     errors: list[dict[str, Any]] = []
+    merged_threads: dict[str, Any] = {}
+    merged_sessions: dict[str, Any] = {}
     try:
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -1330,7 +1375,12 @@ async def wait_across_nodes(
                     errors.append({"task": task.get_name(), "error": str(exc)})
                     continue
                 branch = task.result()
-                if winner is None and branch[1].get("status") == "events" and branch[1].get("events"):
+                b_node, b_res = branch[0], branch[1]
+                for tk, tv in (b_res.get("threads") or {}).items():
+                    merged_threads[tk] = tv
+                for sk, sv in (b_res.get("sessions") or {}).items():
+                    merged_sessions[sk] = sv
+                if winner is None and b_res.get("status") == "events" and b_res.get("events"):
                     winner = branch
             if winner is not None:
                 break
@@ -1384,8 +1434,8 @@ async def wait_across_nodes(
         "status": "timeout",
         "worst": "info",
         "events": [],
-        "threads": {},
-        "sessions": {},
+        "threads": merged_threads,
+        "sessions": merged_sessions,
         "cursor": {"consumer": consumer, "advanced": False, **({"peek": True} if peek else {})},
     }
     if errors:

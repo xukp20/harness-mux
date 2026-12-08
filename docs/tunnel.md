@@ -74,10 +74,11 @@ By default, `hmux tunnel` stays strictly on-demand (zero background OS services)
 - **Linux**: user-level `systemd --user` service (`~/.config/systemd/user/hmux-tunnel-<name>.service`)
 
 ```bash
-# Always preview the generated plist / .reg / systemd unit and planHash first
-hmux tunnel autostart install win-laptop --dry-run --format text
+# Always preview the generated plist / .reg / systemd unit and planHash with the exact same options first
+hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
+  --dry-run --format text
 
-# Install & start immediately (supports --register-as, --isolated-ssh-config, etc.)
+# Install & start immediately using the matching planHash
 hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
   --yes --accept-plan-hash <PLAN_HASH>
 

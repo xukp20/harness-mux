@@ -74,10 +74,11 @@ hmux tunnel down --all
 - **Linux**：用户级 `systemd --user` 服务（`~/.config/systemd/user/hmux-tunnel-<name>.service`）
 
 ```bash
-# 先执行只读预览，检查生成的 plist / .reg / systemd 单元及 planHash
-hmux tunnel autostart install win-laptop --dry-run --format text
+# 先使用相同规格参数执行只读预览，检查生成的 plist / .reg / systemd 单元及 planHash
+hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
+  --dry-run --format text
 
-# 显式确认安装并立即启动（同样支持 --register-as、--isolated-ssh-config 等参数）
+# 使用对应的 planHash 显式确认安装并立即启动
 hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
   --yes --accept-plan-hash <PLAN_HASH>
 

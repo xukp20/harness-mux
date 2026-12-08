@@ -783,12 +783,20 @@ class CursorStore:
             return {"token": cleaned, "consumer": consumer, "committed": True, "alreadyCommitted": False}
 
     @asynccontextmanager
-    async def lease(self, consumer: str, *, epoch: int | None = None, stale_after: float = 3600.0):
+    async def lease(
+        self,
+        consumer: str,
+        *,
+        epoch: int | None = None,
+        fanout_group: str | None = None,
+        stale_after: float = 3600.0,
+    ):
         consumer = validate_name(consumer, "consumer")
         import psutil
 
         meta_path = self.lease_meta_path(consumer)
         lock_path = self.lock_path(consumer)
+        holder_id = uuid.uuid4().hex
         lease_id = uuid.uuid4().hex
         now = time.time()
         my_epoch = int(epoch) if epoch is not None else int(now * 1000)
@@ -800,51 +808,72 @@ class CursorStore:
 
         async with locked(lock_path, timeout=15, shared_fs=self.shared_fs):
             existing = read_json(meta_path)
-            last_epoch = None
-            ex_epoch = 0
-            if isinstance(existing, dict):
-                ex_epoch = int(existing.get("epoch") or 0)
-                last_epoch = int(existing.get("lastEpoch", ex_epoch))
-                if _epoch_is_newer(ex_epoch, last_epoch):
-                    last_epoch = ex_epoch
-                if epoch is not None and not _epoch_is_newer(my_epoch, last_epoch):
-                    raise ConsumerBusyError(
-                        f"Consumer '{consumer}' rejected stale epoch {my_epoch}; highest seen is {last_epoch}"
-                    )
-            if isinstance(existing, dict) and existing.get("active"):
-                ex_node = existing.get("node")
-                ex_pid = existing.get("pid")
-                ex_boot = float(existing.get("bootTime") or 0.0)
-                ex_updated = float(existing.get("updatedAt") or 0.0)
-                same_node = ex_node == self.node_id
-                alive = True
-                same_namespace = namespace and existing.get("pidNamespace") == namespace
-                if same_node and (same_namespace or sys.platform != "linux"):
-                    same_boot = my_boot == 0.0 or ex_boot == 0.0 or abs(my_boot - ex_boot) < 5.0
-                    alive = same_boot and isinstance(ex_pid, int) and ex_pid > 0 and psutil.pid_exists(ex_pid)
-                else:
-                    alive = (now - ex_updated) < stale_after
-                if alive:
-                    # Strictly higher explicit epoch from the same consumer cleanly preempts
-                    # stale/orphaned leases after half-open network partitions.
-                    can_preempt = epoch is not None and _epoch_is_newer(my_epoch, ex_epoch)
-                    if not can_preempt:
+            joined_fanout = False
+            if (
+                fanout_group
+                and isinstance(existing, dict)
+                and existing.get("active")
+                and existing.get("fanoutGroup") == fanout_group
+                and int(existing.get("epoch") or 0) == my_epoch
+            ):
+                # Sibling branch of the same coordinated multi-node fan-out on a shared bus:
+                # share the active leaseId instead of rejecting each other with stale epoch.
+                lease_id = str(existing.get("leaseId") or lease_id)
+                holders = list(existing.get("holders") or [])
+                holders.append(holder_id)
+                existing["holders"] = holders
+                existing["updatedAt"] = now
+                atomic_json(meta_path, existing)
+                joined_fanout = True
+
+            if not joined_fanout:
+                last_epoch = None
+                ex_epoch = 0
+                if isinstance(existing, dict):
+                    ex_epoch = int(existing.get("epoch") or 0)
+                    last_epoch = int(existing.get("lastEpoch", ex_epoch))
+                    if _epoch_is_newer(ex_epoch, last_epoch):
+                        last_epoch = ex_epoch
+                    if epoch is not None and not _epoch_is_newer(my_epoch, last_epoch):
                         raise ConsumerBusyError(
-                            f"Consumer '{consumer}' is already locked by another wait process "
-                            f"(node={ex_node}, epoch={ex_epoch})"
+                            f"Consumer '{consumer}' rejected stale epoch {my_epoch}; highest seen is {last_epoch}"
                         )
-            atomic_json(meta_path, {
-                "consumer": consumer,
-                "leaseId": lease_id,
-                "epoch": my_epoch,
-                "lastEpoch": my_epoch if last_epoch is None or _epoch_is_newer(my_epoch, last_epoch) else last_epoch,
-                "node": self.node_id,
-                "pid": os.getpid(),
-                "bootTime": my_boot,
-                "pidNamespace": namespace,
-                "updatedAt": now,
-                "active": True,
-            })
+                if isinstance(existing, dict) and existing.get("active"):
+                    ex_node = existing.get("node")
+                    ex_pid = existing.get("pid")
+                    ex_boot = float(existing.get("bootTime") or 0.0)
+                    ex_updated = float(existing.get("updatedAt") or 0.0)
+                    same_node = ex_node == self.node_id
+                    alive = True
+                    same_namespace = namespace and existing.get("pidNamespace") == namespace
+                    if same_node and (same_namespace or sys.platform != "linux"):
+                        same_boot = my_boot == 0.0 or ex_boot == 0.0 or abs(my_boot - ex_boot) < 5.0
+                        alive = same_boot and isinstance(ex_pid, int) and ex_pid > 0 and psutil.pid_exists(ex_pid)
+                    else:
+                        alive = (now - ex_updated) < stale_after
+                    if alive:
+                        # Strictly higher explicit epoch from the same consumer cleanly preempts
+                        # stale/orphaned leases after half-open network partitions.
+                        can_preempt = epoch is not None and _epoch_is_newer(my_epoch, ex_epoch)
+                        if not can_preempt:
+                            raise ConsumerBusyError(
+                                f"Consumer '{consumer}' is already locked by another wait process "
+                                f"(node={ex_node}, epoch={ex_epoch})"
+                            )
+                atomic_json(meta_path, {
+                    "consumer": consumer,
+                    "leaseId": lease_id,
+                    "epoch": my_epoch,
+                    "lastEpoch": my_epoch if last_epoch is None or _epoch_is_newer(my_epoch, last_epoch) else last_epoch,
+                    "fanoutGroup": fanout_group,
+                    "holders": [holder_id],
+                    "node": self.node_id,
+                    "pid": os.getpid(),
+                    "bootTime": my_boot,
+                    "pidNamespace": namespace,
+                    "updatedAt": now,
+                    "active": True,
+                })
         try:
             yield lease_id
         finally:
@@ -852,6 +881,9 @@ class CursorStore:
                 async with locked(lock_path, timeout=5, shared_fs=self.shared_fs):
                     current = read_json(meta_path)
                     if isinstance(current, dict) and current.get("leaseId") == lease_id:
-                        current["active"] = False
-                        current["releasedAt"] = time.time()
+                        holders = [h for h in (current.get("holders") or []) if h != holder_id]
+                        current["holders"] = holders
+                        if not holders:
+                            current["active"] = False
+                            current["releasedAt"] = time.time()
                         atomic_json(meta_path, current)

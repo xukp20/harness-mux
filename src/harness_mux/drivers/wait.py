@@ -98,14 +98,21 @@ def evaluate_driver_sessions(
             working_sessions[skey] = state
 
         after_seq = int(state.get("lastSeq") or 0)
-        raw_events, high_seq, gen, cursor_gap = store.read_events_with_gap(
+        raw_events, high_seq, gen, cursor_gaps = store.read_events_with_gaps(
             harness, session_id, after_seq=after_seq
         )
         max_contiguous_seq = after_seq
 
-        if cursor_gap is not None:
-            gap_key = f"{cursor_gap['fromSeq']}:{cursor_gap['toSeq']}"
-            if state.get("ackedGap") != gap_key:
+        acked_gaps_list: list[str] = list(state.get("ackedGaps") or [])
+        if state.get("ackedGap") and state["ackedGap"] not in acked_gaps_list:
+            acked_gaps_list.append(str(state["ackedGap"]))
+        acked_gaps_set = set(acked_gaps_list)
+
+        for gap in cursor_gaps:
+            gap_key = f"{gap['fromSeq']}:{gap['toSeq']}"
+            if gap_key not in acked_gaps_set:
+                acked_gaps_set.add(gap_key)
+                acked_gaps_list.append(gap_key)
                 emitted.append({
                     "id": f"drv:{harness}:{session_id}:gap:{gap_key}",
                     "source": "session",
@@ -115,19 +122,24 @@ def evaluate_driver_sessions(
                     "kind": "session_cursor_gap",
                     "severity": "warning",
                     "ts": time.time(),
-                    "fromSeq": cursor_gap["fromSeq"],
-                    "toSeq": cursor_gap["toSeq"],
+                    "fromSeq": gap["fromSeq"],
+                    "toSeq": gap["toSeq"],
                     "summary": (
-                        f"Session {harness}:{session_id} skipped pruned event sequences "
-                        f"{cursor_gap['fromSeq']}..{cursor_gap['toSeq']}"
+                        f"Session {harness}:{session_id} skipped missing/pruned event sequences "
+                        f"{gap['fromSeq']}..{gap['toSeq']}"
                     ),
                 })
-                state["ackedGap"] = gap_key
 
-        # Track per-turn concatenated text for cross-frame marker matching and deduplication.
-        turn_text: dict[str, str] = {}
+        if acked_gaps_list:
+            state["ackedGaps"] = acked_gaps_list[-32:]
+            state["ackedGap"] = acked_gaps_list[-1]
+
+        # Bounded O(delta) incremental marker matcher with persisted partial-line prefix across commits.
+        pending_turn: str | None = state.get("pendingMarkerTurnId")
+        pending_line: str = str(state.get("pendingMarkerLine") or "")[-4096:]
         seen_marker_keys: set[str] = set(state.get("matchedMarkers") or [])
         marker_keys_order: list[str] = list(state.get("matchedMarkers") or [])
+        had_stream_text_turns: set[str] = set()
 
         for ev in raw_events:
             seq = int(ev.get("seq") or 0)
@@ -136,28 +148,36 @@ def evaluate_driver_sessions(
             turn_key = str(ev.get("turnId") or "_default")
             ev_id = ev.get("id") or f"drv:{harness}:{session_id}:{gen}:{seq}"
 
-            # 1. Cross-frame marker wake check on accumulated per-turn assistant text
+            # 1. Bounded incremental marker check on assistant text/deltas
             if marker_list and isinstance(text, str) and text and kind in {
                 "assistant_delta",
                 "assistant_message",
                 "turn_completed",
             }:
-                prev_buf = turn_text.get(turn_key, "")
                 if kind == "assistant_delta":
-                    cur_buf = prev_buf + text
+                    had_stream_text_turns.add(turn_key)
+                    prefix = pending_line if pending_turn == turn_key else ""
+                    chunk = prefix + text
+                    scan_text = chunk
+                    pending_turn = turn_key
+                    pending_line = (chunk.rsplit("\n", 1)[1] if "\n" in chunk else chunk)[-4096:]
                 elif kind == "assistant_message":
-                    cur_buf = f"{prev_buf}\n{text}" if prev_buf and not prev_buf.endswith("\n") else (prev_buf + text)
+                    had_stream_text_turns.add(turn_key)
+                    prefix = pending_line if pending_turn == turn_key else ""
+                    scan_text = f"{prefix}\n{text}" if prefix and not prefix.endswith("\n") else (prefix + text)
+                    pending_turn = turn_key
+                    pending_line = ""
                 else:
-                    # Terminal summary text: only append if it wasn't already streamed via deltas/messages.
-                    if not prev_buf:
-                        cur_buf = text
-                    elif text.strip() and text.strip() not in prev_buf:
-                        cur_buf = f"{prev_buf}\n{text}"
+                    # Terminal summary text: flush any trailing partial line and check summary text (deduped).
+                    prefix = pending_line if pending_turn == turn_key else ""
+                    if turn_key in had_stream_text_turns:
+                        scan_text = f"{prefix}\n{text}" if prefix else text
                     else:
-                        cur_buf = prev_buf
-                turn_text[turn_key] = cur_buf
+                        scan_text = text
+                    pending_turn = None
+                    pending_line = ""
 
-                matches = match_markers(cur_buf, marker_list, mode=marker_mode)
+                matches = match_markers(scan_text, marker_list, mode=marker_mode)
                 for idx, (matched_marker, matched_line) in enumerate(matches):
                     dedup_key = f"{turn_key}:{matched_marker}:{matched_line}"
                     if dedup_key in seen_marker_keys:
@@ -178,7 +198,8 @@ def evaluate_driver_sessions(
                         "seq": seq,
                         "summary": matched_line[:200],
                     })
-                    max_contiguous_seq = max(max_contiguous_seq, seq)
+                # Advance watermark safely because any incomplete line tail is persisted in `pendingMarkerLine`.
+                max_contiguous_seq = max(max_contiguous_seq, seq)
 
             # 2. Terminal / actionable turn events
             if kind in _TERMINAL_EVENT_KINDS:
@@ -207,13 +228,20 @@ def evaluate_driver_sessions(
                     })
                 max_contiguous_seq = max(max_contiguous_seq, seq)
                 state["ackedTurnId"] = ev.get("turnId")
-                turn_text.pop(turn_key, None)
+                if pending_turn == turn_key:
+                    pending_turn = None
+                    pending_line = ""
             elif not marker_list:
-                # Without marker matching, non-wake intermediate events can advance watermark safely.
                 max_contiguous_seq = max(max_contiguous_seq, seq)
 
         if marker_keys_order:
             state["matchedMarkers"] = marker_keys_order[-64:]
+        if pending_line:
+            state["pendingMarkerTurnId"] = pending_turn
+            state["pendingMarkerLine"] = pending_line
+        else:
+            state.pop("pendingMarkerTurnId", None)
+            state.pop("pendingMarkerLine", None)
 
         if max_contiguous_seq > after_seq or state.get("logGeneration") != gen:
             state["lastSeq"] = max_contiguous_seq
@@ -260,6 +288,7 @@ async def wait_driver_sessions(
     no_advance: bool = False,
     peek_only: bool = False,
     lease_epoch: int | None = None,
+    fanout_group: str | None = None,
     cancel_event: asyncio.Event | None = None,
     timeout: float = 3600.0,
     idle_timeout: float = 0.0,
@@ -275,7 +304,7 @@ async def wait_driver_sessions(
     @asynccontextmanager
     async def maybe_lease():
         if consumer:
-            async with cursors.lease(consumer, epoch=lease_epoch) as lease_id:
+            async with cursors.lease(consumer, epoch=lease_epoch, fanout_group=fanout_group) as lease_id:
                 yield lease_id
         else:
             yield None

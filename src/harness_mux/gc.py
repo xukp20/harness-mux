@@ -276,7 +276,7 @@ def run_gc(
                     continue
                 base = m_log.group("base")
                 state_path = tdir / f"{base}.json"
-                runtime_path = tdir / f"{base}.runtime.json"
+                runtime_candidates = [tdir / "runtime" / f"{base}.json", tdir / f"{base}.runtime.json"]
                 lock_path = tdir / f"{base}.lock"
                 with _cleanup_lock(lock_path, dry_run=dry_run) as free:
                     if not free:
@@ -298,13 +298,16 @@ def run_gc(
                             )
                         ):
                             is_active_tunnel = True
-                    if not is_active_tunnel and runtime_path.exists():
-                        rdata, rok = _safe_read_json(runtime_path)
-                        if not rok or (
-                            isinstance(rdata, dict)
-                            and _pid_alive(rdata.get("servicePid"), rdata.get("serviceCreated"))
-                        ):
-                            is_active_tunnel = True
+                    if not is_active_tunnel:
+                        for runtime_path in runtime_candidates:
+                            if runtime_path.exists():
+                                rdata, rok = _safe_read_json(runtime_path)
+                                if not rok or (
+                                    isinstance(rdata, dict)
+                                    and _pid_alive(rdata.get("servicePid"), rdata.get("serviceCreated"))
+                                ):
+                                    is_active_tunnel = True
+                                    break
                     if is_active_tunnel:
                         skipped_active += 1
                         continue

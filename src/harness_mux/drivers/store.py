@@ -311,31 +311,37 @@ class SessionOverlayStore:
 
     @staticmethod
     def _scan_tail_highest_seq_and_newline(path: Path) -> tuple[int, bool]:
-        """Inspect the tail of an active event log to recover durable seq and detect incomplete trailing lines."""
+        """Inspect the tail of an event log using doubling window back-scan to recover durable seq even for >64 KiB events."""
         try:
             size = path.stat().st_size
             if size <= 0:
                 return 0, False
-            read_len = min(size, 65536)
+            needs_newline = False
             with path.open("rb") as fh:
-                fh.seek(size - read_len)
-                tail = fh.read(read_len)
+                fh.seek(size - 1)
+                needs_newline = fh.read(1) != b"\n"
+                window = 65536
+                while True:
+                    read_len = min(size, window)
+                    fh.seek(size - read_len)
+                    tail = fh.read(read_len)
+                    max_seq = 0
+                    for raw_line in tail.splitlines():
+                        if not raw_line.strip():
+                            continue
+                        try:
+                            obj = json.loads(raw_line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(obj, dict):
+                            seq = int(obj.get("seq") or 0)
+                            if seq > max_seq:
+                                max_seq = seq
+                    if max_seq > 0 or read_len >= size:
+                        return max_seq, needs_newline
+                    window *= 4
         except OSError:
             return 0, False
-        needs_newline = bool(tail) and not tail.endswith(b"\n")
-        max_seq = 0
-        for raw_line in tail.splitlines():
-            if not raw_line.strip():
-                continue
-            try:
-                obj = json.loads(raw_line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(obj, dict):
-                seq = int(obj.get("seq") or 0)
-                if seq > max_seq:
-                    max_seq = seq
-        return max_seq, needs_newline
 
     def append_event(
         self,
@@ -359,6 +365,18 @@ class SessionOverlayStore:
                 tail_seq, needs_newline = self._scan_tail_highest_seq_and_newline(ev_path)
                 if tail_seq > durable_seq:
                     durable_seq = tail_seq
+            # Also check latest rotated segment if active log is missing/empty after a crash mid-rotation.
+            if not ev_path.exists() or durable_seq == 0:
+                segs = self._event_segment_paths(canonical, sid)
+                for seg in reversed(segs):
+                    if seg == ev_path:
+                        continue
+                    seg_seq, _ = self._scan_tail_highest_seq_and_newline(seg)
+                    if seg_seq > durable_seq:
+                        durable_seq = seg_seq
+                    if seg_seq > 0:
+                        break
+            if ev_path.exists():
                 try:
                     if ev_path.stat().st_size >= self.max_events_bytes:
                         rotated = ev_path.with_name(f"events.jsonl.{gen}")
@@ -396,19 +414,19 @@ class SessionOverlayStore:
             atomic_json(self.meta_path(canonical, sid), current)
             return record
 
-    def read_events_with_gap(
+    def read_events_with_gaps(
         self,
         harness: str,
         session_id: str,
         *,
         after_seq: int = 0,
         limit: int | None = None,
-    ) -> tuple[list[dict[str, Any]], int, int, dict[str, int] | None]:
-        """Streaming NDJSON event reader across all retained rotated generations + gap detection.
+    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, int]]]:
+        """Streaming NDJSON event reader across all retained rotated generations + full gap detection.
 
-        Returns `(events, highest_seq, log_generation, cursor_gap)`.
-        `cursor_gap` is `{"fromSeq": ..., "toSeq": ...}` when `after_seq > 0` and earlier
-        unconsumed sequences were pruned from disk by GC.
+        Detects prefix gaps (including from `after_seq == 0` when earliest retained seq > 1) AND
+        interior missing sequence intervals (e.g. retained 1 and 3 with 2 missing).
+        Returns `(events, highest_seq, log_generation, gaps)`.
         """
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
@@ -417,13 +435,15 @@ class SessionOverlayStore:
         high_seq = int((meta or {}).get("lastSeq") or 0)
         segments = self._event_segment_paths(canonical, sid)
         if not segments:
-            gap = {"fromSeq": after_seq + 1, "toSeq": high_seq} if after_seq > 0 and high_seq > after_seq else None
-            return ([], high_seq, gen, gap)
+            gaps = [{"fromSeq": after_seq + 1, "toSeq": high_seq}] if high_seq > after_seq else []
+            return ([], high_seq, gen, gaps)
 
         use_window = limit is not None and limit > 0
         window: deque[dict[str, Any]] | list[dict[str, Any]] = deque(maxlen=limit) if use_window else []
         min_retained_seq: int | None = None
         last_seen_seq = 0
+        expected_next = after_seq + 1
+        gaps: list[dict[str, int]] = []
 
         for seg_path in segments:
             try:
@@ -434,7 +454,6 @@ class SessionOverlayStore:
                         try:
                             obj = json.loads(raw_line.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError):
-                            # Tolerate partial trailing line mid-write.
                             continue
                         if not isinstance(obj, dict):
                             continue
@@ -446,18 +465,31 @@ class SessionOverlayStore:
                         if seq > high_seq:
                             high_seq = seq
                         if seq > after_seq and seq > last_seen_seq:
+                            if seq > expected_next:
+                                gaps.append({"fromSeq": expected_next, "toSeq": seq - 1})
                             last_seen_seq = seq
+                            expected_next = seq + 1
                             window.append(obj)
             except OSError:
                 continue
 
-        events = list(window)
-        cursor_gap: dict[str, int] | None = None
-        if after_seq > 0 and min_retained_seq is not None and min_retained_seq > after_seq + 1:
-            cursor_gap = {"fromSeq": after_seq + 1, "toSeq": min_retained_seq - 1}
-        elif after_seq > 0 and min_retained_seq is None and high_seq > after_seq:
-            cursor_gap = {"fromSeq": after_seq + 1, "toSeq": high_seq}
-        return (events, high_seq, gen, cursor_gap)
+        if min_retained_seq is None and high_seq > after_seq:
+            gaps.append({"fromSeq": after_seq + 1, "toSeq": high_seq})
+        return (list(window), high_seq, gen, gaps)
+
+    def read_events_with_gap(
+        self,
+        harness: str,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int, dict[str, int] | None]:
+        """Backwards-compatible single-gap wrapper returning the first gap if any."""
+        events, high_seq, gen, gaps = self.read_events_with_gaps(
+            harness, session_id, after_seq=after_seq, limit=limit
+        )
+        return (events, high_seq, gen, gaps[0] if gaps else None)
 
     def read_events(
         self,

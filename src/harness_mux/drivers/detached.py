@@ -562,8 +562,11 @@ class DetachedCliDriver:
         err_path = self.store.stderr_path(self.name, session_id)
         if err_path.exists():
             with suppress(OSError):
-                raw = err_path.read_bytes()
-                stderr_tail = raw[-4096:].decode("utf-8", errors="replace")
+                size = err_path.stat().st_size
+                with err_path.open("rb") as fh:
+                    if size > 4096:
+                        fh.seek(size - 4096)
+                    stderr_tail = fh.read(4096).decode("utf-8", errors="replace")
         return {
             "session": rec,
             "lastSeq": high_seq,

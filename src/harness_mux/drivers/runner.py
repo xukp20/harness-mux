@@ -309,12 +309,15 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
             return fresh
         new_status = "failed" if fresh.get("runnerPid") is not None else "delivery_unknown"
         reason = "Runner process exited unexpectedly before recording turn completion"
+        active_tid = fresh.get("activeTurnId")
+        active_req_id = fresh.get("activeRequestId")
         updated = store.update_session(
             harness,
             session_id,
             {
                 "status": new_status,
                 "activeTurnId": None,
+                "activeRequestId": None,
                 "runnerPid": None,
                 "runnerPidCreated": None,
                 "childPid": None,
@@ -324,13 +327,27 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
             },
             _locked=True,
         )
+    if active_req_id:
+        store.update_receipt(
+            str(active_req_id),
+            state="delivery_unknown" if new_status == "delivery_unknown" else "finished",
+            session_id=session_id,
+            result={
+                "harness": harness,
+                "sessionId": session_id,
+                "turnId": active_tid,
+                "status": new_status,
+                "accepted": True,
+            },
+            error=reason,
+        )
     store.append_event(
         harness,
         session_id,
         {
             "kind": "turn_failed" if new_status == "failed" else "delivery_unknown",
             "severity": "error",
-            "turnId": rec.get("activeTurnId"),
+            "turnId": active_tid,
             "status": new_status,
             "summary": reason,
         },
@@ -373,12 +390,14 @@ def interrupt_session_process(
         runner_killed = _terminate_pid_tree(fresh.get("runnerPid"), fresh.get("runnerPidCreated"))
         was_active = fresh.get("status") in ACTIVE_SESSION_STATUSES or child_killed or runner_killed
         eff_turn_id = active_turn or fresh.get("lastTurnId")
+        active_req_id = fresh.get("activeRequestId")
         updated = store.update_session(
             harness,
             session_id,
             {
                 "status": "interrupted" if was_active else fresh.get("status", "idle"),
                 "activeTurnId": None,
+                "activeRequestId": None,
                 "runnerPid": None,
                 "runnerPidCreated": None,
                 "childPid": None,
@@ -388,6 +407,20 @@ def interrupt_session_process(
             _locked=True,
         )
     if was_active:
+        if active_req_id:
+            store.update_receipt(
+                str(active_req_id),
+                state="interrupted",
+                session_id=session_id,
+                result={
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "turnId": eff_turn_id,
+                    "status": "interrupted",
+                    "accepted": True,
+                },
+                error="Session interrupted by user",
+            )
         store.append_event(
             harness,
             session_id,
@@ -486,6 +519,7 @@ def spawn_detached_turn(
             {
                 "status": "starting",
                 "activeTurnId": turn_id,
+                "activeRequestId": request_id,
                 "lastTurnId": turn_id,
                 "turnCount": int(current.get("turnCount") or 0) + 1,
                 "runnerPid": None,
@@ -747,7 +781,21 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
         },
     )
     if owned_rec is None:
-        # Turn was already interrupted or superseded before this worker even started.
+        # Turn was already interrupted or superseded before this worker even started; ensure receipt converges cleanly.
+        if request_id:
+            store.update_receipt(
+                request_id,
+                state="interrupted",
+                session_id=session_id,
+                result={
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "status": "interrupted",
+                    "accepted": True,
+                },
+                error="Turn interrupted or superseded before worker started",
+            )
         return {
             "ok": False,
             "harness": harness,
@@ -830,13 +878,22 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             if not isinstance(cur, dict) or cur.get("activeTurnId") != turn_id:
                 return
             existing_id = cur.get("nativeSessionId")
-            if existing_id and (from_fallback or not native_id_from_fallback):
+            existing_src = cur.get("nativeSessionIdSource") or ("native" if existing_id else None)
+            if existing_id and (from_fallback or existing_src == "native"):
                 discovered_native_id = str(existing_id)
-                native_id_from_fallback = False
+                native_id_from_fallback = existing_src == "fallback"
                 return
             discovered_native_id = candidate
             native_id_from_fallback = from_fallback
-            store.update_session(harness, session_id, {"nativeSessionId": discovered_native_id}, _locked=True)
+            store.update_session(
+                harness,
+                session_id,
+                {
+                    "nativeSessionId": discovered_native_id,
+                    "nativeSessionIdSource": "fallback" if from_fallback else "native",
+                },
+                _locked=True,
+            )
 
     try:
         argv = resolve_executable_argv(spec["binary"], cli_args)
@@ -861,7 +918,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             else:
                 job.assign(child.pid)
 
-            _update_session_if_turn_owned(
+            owned_after_spawn = _update_session_if_turn_owned(
                 store,
                 harness,
                 session_id,
@@ -872,6 +929,20 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                     "childPgid": child_pgid,
                 },
             )
+            if owned_after_spawn is None:
+                # Interrupted during the narrow Popen -> childPid handoff window: terminate child immediately.
+                _terminate_pid_tree(child.pid, child_created, pgid=child_pgid)
+                final_status = "interrupted"
+                final_error = "Turn interrupted during child startup handoff"
+                _finish_receipt("interrupted", final_error)
+                return {
+                    "ok": False,
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "status": "interrupted",
+                    "exitCode": None,
+                }
             if request_id:
                 store.update_receipt(
                     request_id,
@@ -1044,7 +1115,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 {
                     "status": final_status,
                     "nativeSessionId": final_native_id,
+                    **({"nativeSessionIdSource": cur.get("nativeSessionIdSource") or ("fallback" if native_id_from_fallback else "native")} if final_native_id else {}),
                     "activeTurnId": None,
+                    "activeRequestId": None,
                     "runnerPid": None,
                     "runnerPidCreated": None,
                     "childPid": None,
@@ -1108,26 +1181,52 @@ async def wait_for_turn_completion(
     timeout: float = 3600.0,
     poll_interval: float = 0.15,
 ) -> dict[str, Any]:
-    """Wait locally for a specific detached driver turn to reach a terminal status."""
+    """Wait locally for a specific detached driver turn and return that exact turn's persisted result."""
+    terminal_kinds = {
+        "turn_completed",
+        "turn_failed",
+        "turn_interrupted",
+        "permission_denied",
+        "waiting_for_input",
+        "delivery_unknown",
+    }
     deadline = time.monotonic() + timeout if timeout else None
     while True:
         rec = reconcile_session_liveness(store, harness, session_id)
         if rec is None:
             return {"harness": harness, "sessionId": session_id, "turnId": turn_id, "status": "failed"}
-        if rec.get("activeTurnId") != turn_id and rec.get("status") in TERMINAL_SESSION_STATUSES:
+        if rec.get("activeTurnId") != turn_id:
             events, _, _ = store.read_events(harness, session_id)
             turn_events = [e for e in events if e.get("turnId") == turn_id]
-            return {
-                "harness": harness,
-                "sessionId": session_id,
-                "nativeSessionId": rec.get("nativeSessionId"),
-                "turnId": turn_id,
-                "status": rec["status"],
-                "exitCode": rec.get("lastExitCode"),
-                "error": rec.get("lastError"),
-                "lastAssistantPreview": rec.get("lastAssistantPreview"),
-                "events": turn_events[-20:],
-            }
+            term_ev = next((e for e in reversed(turn_events) if e.get("kind") in terminal_kinds), None)
+            if term_ev is not None:
+                ev_text = term_ev.get("text")
+                preview = str(ev_text)[-2000:] if ev_text else (
+                    rec.get("lastAssistantPreview") if rec.get("lastTurnId") == turn_id else None
+                )
+                return {
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "nativeSessionId": rec.get("nativeSessionId"),
+                    "turnId": turn_id,
+                    "status": term_ev.get("status") or ("completed" if term_ev.get("kind") == "turn_completed" else "failed"),
+                    "exitCode": term_ev.get("exitCode") if "exitCode" in term_ev else (rec.get("lastExitCode") if rec.get("lastTurnId") == turn_id else None),
+                    "error": term_ev.get("error"),
+                    "lastAssistantPreview": preview,
+                    "events": turn_events[-20:],
+                }
+            if rec.get("status") in TERMINAL_SESSION_STATUSES and rec.get("lastTurnId") == turn_id:
+                return {
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "nativeSessionId": rec.get("nativeSessionId"),
+                    "turnId": turn_id,
+                    "status": rec["status"],
+                    "exitCode": rec.get("lastExitCode"),
+                    "error": rec.get("lastError"),
+                    "lastAssistantPreview": rec.get("lastAssistantPreview"),
+                    "events": turn_events[-20:],
+                }
         if deadline is not None and time.monotonic() >= deadline:
             return {
                 "harness": harness,

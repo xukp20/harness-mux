@@ -1,4 +1,5 @@
 include README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md CONTRIBUTING.md CONTRIBUTING.zh-CN.md LICENSE pyproject.toml
+include experiments/mock_responses.py
 recursive-include docs *.md
 recursive-include assets *.png
 recursive-include scripts *.py

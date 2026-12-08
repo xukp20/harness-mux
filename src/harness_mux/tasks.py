@@ -465,6 +465,7 @@ class Tasks:
         disconnect_grace: float = 15.0,
         poll_interval: float = 0.5,
         doorbell_mode: str | None = None,
+        fanout_group: str | None = None,
         commit_callbacks: list | None = None,
         delivery_checks: list | None = None,
     ) -> dict:
@@ -482,7 +483,7 @@ class Tasks:
         @asynccontextmanager
         async def maybe_lease():
             if consumer:
-                async with cursors.lease(consumer, epoch=lease_epoch) as lease_id:
+                async with cursors.lease(consumer, epoch=lease_epoch, fanout_group=fanout_group) as lease_id:
                     yield lease_id
             else:
                 yield

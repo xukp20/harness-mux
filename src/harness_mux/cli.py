@@ -749,6 +749,11 @@ async def _run_tunnel_command(args) -> dict:
     )
     state_dir = resolved["effectiveStateDir"]
     local_node_id = resolved["effectiveNodeId"]
+    node_arg = getattr(args, "node", None)
+    if node_arg not in (None, "", "local", local_node_id):
+        raise UsageFailure(
+            f"`hmux tunnel` manages reverse tunnels on the local host only; --node '{node_arg}' is not supported"
+        )
     cfg_path = Path(args.config_file).expanduser().resolve() if args.config_file else None
     tcmd = args.tunnel_command
 
@@ -919,10 +924,9 @@ async def _run_local_driver_command(
             "use `hmux wait --session <id>` or Layer 2 inbox/mail for non-Codex harnesses"
         )
 
-    async def _maybe_anchor_driver_consumer(sid: str) -> None:
+    async def _maybe_anchor_driver_consumer(sid: str, *, last_seq: int, log_gen: int = 1) -> None:
         if not consumer_anchor or canonical == "codex":
             return
-        rec = drv_registry.store.read_session(canonical, sid) or {}
         cursors = CursorStore(
             resolved["effectiveBusDir"],
             doorbell_base(),
@@ -936,8 +940,8 @@ async def _run_local_driver_command(
             node=resolved["effectiveNodeId"],
             harness=canonical,
             session_id=sid,
-            last_seq=int(rec.get("lastSeq") or 0),
-            log_generation=int(rec.get("logGeneration") or 1),
+            last_seq=last_seq,
+            log_generation=log_gen,
         )
 
     if command == "create":
@@ -955,7 +959,8 @@ async def _run_local_driver_command(
             actor=actor,
         )
         if res.get("sessionId"):
-            await _maybe_anchor_driver_consumer(str(res["sessionId"]))
+            # Anchor at 0 so consumer sees turn 1 events even when --wait was passed.
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1)
         return res
 
     if not resolved_sid and getattr(args, "name", None) and canonical != "codex":
@@ -970,8 +975,17 @@ async def _run_local_driver_command(
 
     if command == "send":
         assert body is not None
-        await _maybe_anchor_driver_consumer(str(resolved_sid))
-        return await driver.send(
+        send_mode = getattr(args, "mode", "followup")
+        if canonical != "codex" and send_mode not in (None, "", "followup"):
+            raise UnsupportedCapabilityError(
+                canonical,
+                f"send_mode:{send_mode}",
+                f"Harness '{canonical}' does not support --mode {send_mode}; use default followup delivery",
+            )
+        pre_rec = drv_registry.store.read_session(canonical, str(resolved_sid)) if canonical != "codex" else None
+        pre_seq = int((pre_rec or {}).get("lastSeq") or 0)
+        pre_gen = int((pre_rec or {}).get("logGeneration") or 1)
+        res = await driver.send(
             str(resolved_sid),
             body,
             provider=getattr(args, "provider", None),
@@ -983,6 +997,8 @@ async def _run_local_driver_command(
             request_id=request_id,
             actor=actor,
         )
+        await _maybe_anchor_driver_consumer(str(resolved_sid), last_seq=pre_seq, log_gen=pre_gen)
+        return res
     if command == "fork":
         res = await driver.fork(
             str(resolved_sid),
@@ -999,7 +1015,7 @@ async def _run_local_driver_command(
             actor=actor,
         )
         if res.get("sessionId"):
-            await _maybe_anchor_driver_consumer(str(res["sessionId"]))
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1)
         return res
     if command == "read":
         return await driver.read(str(resolved_sid), limit=getattr(args, "limit", None))
@@ -1039,6 +1055,16 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
                 "Cross-node --reply-to is disabled by asymmetric safety rules; "
                 "use cross-node `wait` or have the remote task write to its own/shared bus"
             )
+        send_mode = getattr(args, "mode", None)
+        if command == "send" and canonical_harness != "codex" and send_mode not in (None, "", "followup"):
+            raise UnsupportedCapabilityError(
+                canonical_harness or "driver",
+                f"send_mode:{send_mode}",
+                f"Non-Codex driver does not support --mode {send_mode}; use default followup delivery",
+            )
+        remote_drv_consumer = getattr(args, "consumer", None)
+        if remote_drv_consumer and not registry.is_same_bus(spec):
+            remote_drv_consumer = registry.qualify_sender(remote_drv_consumer)
         drv_args: dict = {
             "harness": canonical_harness,
             "sessionId": getattr(args, "session", None) or getattr(args, "thread", None),
@@ -1050,6 +1076,8 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             "model": getattr(args, "model", None),
             "effort": getattr(args, "effort", None),
             "permissionMode": getattr(args, "permission_mode", None),
+            "mode": send_mode,
+            "consumer": remote_drv_consumer,
             "message": body,
             "wait": bool(getattr(args, "wait", False)),
             "timeout": float(getattr(args, "timeout", 3600)),
@@ -1266,7 +1294,12 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             bus_only=False,
         )
         cfg_path = Path(args.config_file).expanduser().resolve() if args.config_file else None
-        return await run_tunnel_service_foreground(resolved["effectiveStateDir"], args.name, config_path=cfg_path)
+        return await run_tunnel_service_foreground(
+            resolved["effectiveStateDir"],
+            args.name,
+            config_path=cfg_path,
+            local_node_id=resolved["effectiveNodeId"],
+        )
     if command == "_driver-run":
         return run_driver_worker(args.path)
     if command == "rpc":

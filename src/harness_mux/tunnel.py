@@ -574,17 +574,53 @@ def parse_macos_netstat_listeners(text: str, port: int) -> list[dict[str, Any]]:
     return listeners
 
 
+def parse_windows_powershell_tcp_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    """Parse JSON output of `Get-NetTCPConnection -LocalPort <port> -State Listen | Select-Object LocalAddress,LocalPort | ConvertTo-Json`."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return []
+    rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    listeners: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        addr = str(row.get("LocalAddress") or "").strip()
+        try:
+            rport = int(row.get("LocalPort") or 0)
+        except (TypeError, ValueError):
+            continue
+        if addr and rport == int(port):
+            listeners.append({
+                "address": addr,
+                "port": port,
+                "loopback": _is_loopback_addr(addr),
+                "source": "Get-NetTCPConnection",
+            })
+    return listeners
+
+
 def parse_windows_netstat_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    """Locale-tolerant parser for `netstat -ano` TCP listeners on `port`."""
     listeners: list[dict[str, Any]] = []
     suffix = f":{port}"
     for line in text.splitlines():
         parts = line.split()
         if len(parts) < 4 or parts[0].upper() != "TCP":
             continue
-        if parts[3].upper() != "LISTENING":
-            continue
         ep = parts[1]
         if not ep.endswith(suffix):
+            continue
+        remote_ep = parts[2]
+        state_tok = parts[3].upper()
+        # Accept English LISTENING as well as localized Windows states when remote endpoint is unbound (:0).
+        is_listen = state_tok == "LISTENING" or (
+            remote_ep in {"0.0.0.0:0", "[::]:0", "*:0"} and not state_tok.isdigit()
+        )
+        if not is_listen:
             continue
         addr = ep[: -len(suffix)]
         listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "netstat-win"})
@@ -678,9 +714,11 @@ def verify_bridge_loopback_listeners(
     *,
     ssh_options: list[str] | None = None,
     isolated_config_path: Path | None = None,
+    timeout: float = 12.0,
 ) -> dict[str, Any]:
     """Verify post-bind listening sockets on bridge across IPv4 and IPv6 with Linux/macOS/Windows multi-tool fallback."""
     port = validate_port(remote_port, label="remotePort")
+    probe_timeout = max(1.0, float(timeout))
     script = f"""
 OS=$(uname -s 2>/dev/null || echo unknown)
 echo "__OS__=$OS"
@@ -706,37 +744,63 @@ fi
             script,
             ssh_options=ssh_options,
             isolated_config_path=isolated_config_path,
+            timeout=probe_timeout,
         )
     except Exception as exc:
         return {"ok": False, "verified": False, "listeners": [], "nonLoopback": [], "error": str(exc)}
 
-    # Fallback for Windows OpenSSH bridges where `sh` is unavailable or returns non-POSIX output.
+    # Fallback for Windows OpenSSH bridges: prefer locale-independent PowerShell Get-NetTCPConnection, then netstat -ano.
     if rc != 0 or "__OS__=" not in out:
-        try:
-            w_rc, w_out, w_err = _run_bridge_probe(
+        ps_cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort | ConvertTo-Json -Compress",
+        ]
+        listeners: list[dict[str, Any]] = []
+        ps_ok = False
+        with suppress(Exception):
+            p_rc, p_out, _ = _run_bridge_probe(
                 bridge,
                 "",
                 ssh_options=ssh_options,
                 isolated_config_path=isolated_config_path,
-                remote_cmd=["netstat", "-ano"],
+                remote_cmd=ps_cmd,
+                timeout=probe_timeout,
             )
-        except Exception as exc:
-            return {
-                "ok": False,
-                "verified": False,
-                "listeners": [],
-                "nonLoopback": [],
-                "error": f"POSIX probe failed ({err.strip() or f'rc={rc}'}); Windows netstat fallback failed ({exc})",
-            }
-        if w_rc != 0:
-            return {
-                "ok": False,
-                "verified": False,
-                "listeners": [],
-                "nonLoopback": [],
-                "error": w_err.strip() or err.strip() or f"ssh rc={rc}",
-            }
-        listeners = parse_windows_netstat_listeners(w_out, port)
+            if p_rc == 0:
+                ps_ok = True
+                listeners = parse_windows_powershell_tcp_listeners(p_out, port)
+        if not listeners:
+            try:
+                w_rc, w_out, w_err = _run_bridge_probe(
+                    bridge,
+                    "",
+                    ssh_options=ssh_options,
+                    isolated_config_path=isolated_config_path,
+                    remote_cmd=["netstat", "-ano"],
+                    timeout=probe_timeout,
+                )
+            except Exception as exc:
+                if ps_ok:
+                    return {"ok": True, "bridgeOs": "windows", "verified": False, "listeners": [], "nonLoopback": []}
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "listeners": [],
+                    "nonLoopback": [],
+                    "error": f"POSIX probe failed ({err.strip() or f'rc={rc}'}); Windows fallback failed ({exc})",
+                }
+            if w_rc != 0 and not ps_ok:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "listeners": [],
+                    "nonLoopback": [],
+                    "error": w_err.strip() or err.strip() or f"ssh rc={rc}",
+                }
+            if w_rc == 0:
+                listeners = parse_windows_netstat_listeners(w_out, port)
         non_loopback = [item for item in listeners if not item.get("loopback")]
         return {
             "ok": True,
@@ -760,11 +824,15 @@ fi
             continue
         sections.setdefault(current, []).append(line)
 
-    listeners: list[dict[str, Any]] = []
+    listeners = []
     if bridge_os == "macos":
+        # Merge lsof + netstat so both IPv4 and IPv6 bindings are always visible.
         listeners = parse_macos_lsof_listeners("\n".join(sections.get("__LSOF__", [])), port)
-        if not listeners:
-            listeners = parse_macos_netstat_listeners("\n".join(sections.get("__NETSTAT_MAC__", [])), port)
+        seen_mac = {(x["address"], x["port"]) for x in listeners}
+        for item in parse_macos_netstat_listeners("\n".join(sections.get("__NETSTAT_MAC__", [])), port):
+            if (item["address"], item["port"]) not in seen_mac:
+                seen_mac.add((item["address"], item["port"]))
+                listeners.append(item)
     else:
         listeners = parse_linux_ss_listeners("\n".join(sections.get("__SS__", [])), port)
         if not listeners:
@@ -1160,16 +1228,30 @@ def build_tunnel_setup_plan(
     remote_actions.append({
         "kind": "bridge_host_block",
         "host": bridge_clean,
+        "alias": alias,
         "path": "~/.ssh/hmux-tunnels.conf",
         "content": bridge_host_block + "\n",
         "backupPolicy": "timestamped_bak",
     })
     if local_host_keys:
         pinned_lines = []
+        _key_type_re = re.compile(r"^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-[^\s]+)$")
+        _b64_re = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
         for hk in sorted(set(x.strip() for x in local_host_keys if x.strip())):
+            if hk.startswith("#"):
+                continue
             parts = hk.split()
-            if len(parts) >= 3:
+            if len(parts) >= 2 and _key_type_re.match(parts[0]) and _b64_re.match(parts[1]):
+                # Standard ssh_host_*_key.pub format: `<type> <base64> [comment]`
+                pinned_lines.append(f"{alias} {parts[0]} {parts[1]}")
+            elif len(parts) >= 3 and _key_type_re.match(parts[1]) and _b64_re.match(parts[2]):
+                # ssh-keyscan / known_hosts format: `<host> <type> <base64>`
                 pinned_lines.append(f"{alias} {parts[1]} {parts[2]}")
+            else:
+                raise TunnelUsageError(
+                    f"Invalid SSH host public key line: {hk[:80]!r}; expected '<type> <base64> [comment]' or '<host> <type> <base64>'.",
+                    error_code="invalid_host_key",
+                )
         if pinned_lines:
             remote_actions.append({
                 "kind": "pin_bridge_known_hosts",
@@ -1466,7 +1548,7 @@ def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan
     """Fixed stdin-fed helper for --allow-remote-mutations on POSIX bridges."""
     payload_json = json.dumps({"planHash": plan_hash, "actions": actions}, ensure_ascii=True)
     helper = (
-        "import json, os, pathlib, shutil, sys, time\n"
+        "import json, os, pathlib, re, shutil, sys, time\n"
         "data = json.loads(sys.stdin.read())\n"
         "ssh_dir = pathlib.Path.home() / '.ssh'\n"
         "ssh_dir.mkdir(parents=True, exist_ok=True, mode=0o700)\n"
@@ -1479,12 +1561,22 @@ def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan
         "        shutil.copy2(p, bak)\n"
         "    if act['kind'] == 'bridge_host_block':\n"
         "        cur = p.read_text(encoding='utf-8', errors='replace') if p.is_file() else ''\n"
-        "        if act['content'] not in cur:\n"
-        "            p.write_text((cur.rstrip() + '\\n\\n' if cur.strip() else '') + act['content'], encoding='utf-8')\n"
-        "            os.chmod(p, 0o600)\n"
-        "            results.append({'kind': act['kind'], 'path': str(p), 'changed': True, 'backupPath': bak})\n"
+        "        alias = act.get('alias') or ''\n"
+        "        block = act['content'].rstrip() + '\\n'\n"
+        "        if alias:\n"
+        "            # Replace existing Host <alias> block in-place so updated port/user takes precedence.\n"
+        "            pat = re.compile(r'(?ms)^Host\\s+' + re.escape(alias) + r'\\s*$\\n(?:^[ \\t]+.*\\n?)*')\n"
+        "            if pat.search(cur):\n"
+        "                updated = pat.sub(block, cur, count=1)\n"
+        "            else:\n"
+        "                updated = (cur.rstrip() + '\\n\\n' if cur.strip() else '') + block\n"
         "        else:\n"
-        "            results.append({'kind': act['kind'], 'path': str(p), 'changed': False, 'backupPath': bak})\n"
+        "            updated = cur if block in cur else ((cur.rstrip() + '\\n\\n' if cur.strip() else '') + block)\n"
+        "        changed = updated != cur\n"
+        "        if changed:\n"
+        "            p.write_text(updated, encoding='utf-8')\n"
+        "            os.chmod(p, 0o600)\n"
+        "        results.append({'kind': act['kind'], 'path': str(p), 'changed': changed, 'backupPath': bak})\n"
         "        cfg = ssh_dir / 'config'\n"
         "        cfg_cur = cfg.read_text(encoding='utf-8', errors='replace') if cfg.is_file() else ''\n"
         "        inc = 'Include ~/.ssh/hmux-tunnels.conf'\n"
@@ -1573,6 +1665,7 @@ def register_ephemeral_tunnel(
     epoch: int = 1,
     origin_node: str | None = None,
     registration_token: str | None = None,
+    recovery_secret: str | None = None,
     ssh_config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Bridge-side handler for narrow `tunnel.register` RPC.
@@ -1659,6 +1752,7 @@ def register_ephemeral_tunnel(
     fingerprint = _spec_fingerprint(node_spec)
     caller_origin = (origin_node or "").strip() or None
     provided_token = (registration_token or "").strip() or None
+    provided_recovery = (recovery_secret or "").strip() or None
     reg_path = _registry_path(state_dir)
     with FileLock(_registry_lock(state_dir), timeout=15):
         raw = read_json(reg_path)
@@ -1669,14 +1763,22 @@ def register_ephemeral_tunnel(
         existing_meta = meta.get(node_name)
         if isinstance(existing_meta, dict):
             existing_origin = existing_meta.get("originNode")
+            existing_rec_hash = existing_meta.get("recoverySecretHash")
             token_matches = bool(
                 provided_token
                 and existing_meta.get("tokenHash")
                 and hmac.compare_digest(existing_meta["tokenHash"], _hash_token(provided_token))
             )
-            # Case 1: Idempotent lost-response recovery strictly bound to (requestId, epoch, fingerprint, originNode).
+            recovery_secret_ok = (
+                bool(provided_recovery and hmac.compare_digest(existing_rec_hash, _hash_token(provided_recovery)))
+                if existing_rec_hash
+                else True
+            )
+            # Case 1: Idempotent lost-response recovery strictly bound to random recoverySecret (when issued)
+            # + (requestId, epoch, fingerprint, originNode).
             if (
                 not token_matches
+                and recovery_secret_ok
                 and request_id
                 and existing_meta.get("requestId") == request_id
                 and existing_meta.get("epoch") == int(epoch)
@@ -1697,7 +1799,7 @@ def register_ephemeral_tunnel(
                     "fingerprint": existing_meta["fingerprint"],
                     "spec": nodes[node_name],
                 }
-            # Case 2: Existing registration without valid ownership proof (neither matching token nor exact retry).
+            # Case 2: Existing registration without valid ownership proof.
             if not token_matches:
                 if existing_meta.get("fingerprint") != fingerprint:
                     raise TunnelUsageError(
@@ -1715,6 +1817,7 @@ def register_ephemeral_tunnel(
         nodes[node_name] = node_spec
         meta[node_name] = {
             "tokenHash": _hash_token(token),
+            "recoverySecretHash": _hash_token(provided_recovery) if provided_recovery else None,
             "fingerprint": fingerprint,
             "requestId": request_id,
             "epoch": int(epoch),
@@ -1805,6 +1908,7 @@ def _write_isolated_ssh_config(
         "    ServerAliveCountMax 3",
         "    ControlMaster no",
         "    ControlPath none",
+        "    LogLevel VERBOSE",
     ]
     if connect_timeout is not None:
         lines.append(f"    ConnectTimeout {max(1, int(round(connect_timeout)))}")
@@ -1844,7 +1948,7 @@ def build_tunnel_ssh_argv(
             "-o", "ServerAliveCountMax=3",
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
-            "-o", "LogLevel=ERROR",
+            "-o", "LogLevel=VERBOSE",
         ])
         if connect_timeout is not None:
             argv.extend(["-o", f"ConnectTimeout={max(1, int(round(connect_timeout)))}"])
@@ -1929,6 +2033,18 @@ def _pid_still_running(pid: int) -> bool:
         return False
 
 
+def _read_log_since(path: Path, offset: int, max_bytes: int = 8192) -> str:
+    try:
+        size = path.stat().st_size
+        start = max(0, min(offset, size))
+        with path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 async def _wait_and_verify_tunnel_ready(
     *,
     pid: int,
@@ -1939,12 +2055,13 @@ async def _wait_and_verify_tunnel_ready(
     ssh_options: list[str],
     isolated_config_path: Path | None,
     log_path: Path,
+    log_offset: int = 0,
     connect_timeout: float,
     skip_bridge_checks: bool,
     allow_non_loopback: bool,
     verify_loopback_fn,
 ) -> dict[str, Any] | None:
-    """Confirm SSH process stays alive AND verify post-bind loopback listener within connect_timeout."""
+    """Confirm SSH process stays alive, check verbose forwarding confirmation when present, and verify loopback listener."""
     eff_timeout = max(float(connect_timeout), 0.5)
     deadline = time.monotonic() + eff_timeout
     last_bind_check: dict[str, Any] | None = None
@@ -1976,12 +2093,34 @@ async def _wait_and_verify_tunnel_ready(
                 remediation="Verify `ssh -o BatchMode=yes <bridge> true` works and remote port is free.",
                 error_code="tunnel_start_failed",
             )
+        fresh_log = _read_log_since(log_path, log_offset).lower()
+        if any(marker in fresh_log for marker in _PERMANENT_SSH_ERRORS):
+            _terminate_pid_tree(pid, created, remote_port=remote_port, local_port=local_port)
+            raise TunnelUsageError(
+                f"SSH reverse tunnel reported forwarding/auth error (bridge={bridge}, port={remote_port}): {fresh_log[-400:].strip()}",
+                remediation="Verify `ssh -o BatchMode=yes <bridge> true` works and remote port is free.",
+                error_code="tunnel_start_failed",
+            )
+
+        # If OpenSSH verbose handshake has started (debug1: output present) but hasn't logged
+        # `remote forward success` yet, keep waiting inside connect_timeout so an existing listener
+        # from another process cannot spoof readiness while our SSH is still handshaking.
+        has_verbose_handshake = "debug1:" in fresh_log or "openssh_" in fresh_log
+        forward_confirmed = "remote forward success" in fresh_log
+        if has_verbose_handshake and not forward_confirmed:
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+            continue
+
+        remaining = max(1.0, deadline - time.monotonic())
         last_bind_check = _call_with_optional_kwargs(
             verify_loopback_fn,
             bridge,
             remote_port,
             ssh_options=ssh_options,
             isolated_config_path=isolated_config_path,
+            timeout=remaining,
         )
         if last_bind_check.get("nonLoopback") and not allow_non_loopback:
             _terminate_pid_tree(pid, created, remote_port=remote_port, local_port=local_port)
@@ -1996,7 +2135,6 @@ async def _wait_and_verify_tunnel_ready(
             allow_non_loopback and bool(last_bind_check.get("listeners"))
         )
         if listener_ready:
-            # Re-verify our own SSH process is still alive so another process's listener cannot spoof readiness.
             if not _pid_still_running(pid):
                 tail = _tail_log(log_path)
                 raise TunnelUsageError(
@@ -2011,10 +2149,10 @@ async def _wait_and_verify_tunnel_ready(
         await asyncio.sleep(min(0.35, max(0.05, deadline - time.monotonic())))
 
     _terminate_pid_tree(pid, created, remote_port=remote_port, local_port=local_port)
-    err_detail = (last_bind_check or {}).get("error") or "no listener observed on bridge"
+    err_detail = (last_bind_check or {}).get("error") or "forward confirmation or loopback listener not observed before timeout"
     raise TunnelUsageError(
         f"Could not verify loopback forwarding on bridge '{bridge}' port {remote_port} within {eff_timeout:.1f}s ({err_detail}); tunnel torn down.",
-        remediation="Verify SSH connectivity, bridge forwarding permissions, and listener tools (`ss`/`netstat`/`lsof`/`/proc/net/tcp`).",
+        remediation="Verify SSH connectivity, bridge forwarding permissions, and listener tools (`ss`/`netstat`/`lsof`/`Get-NetTCPConnection`).",
         override_flag="--skip-bridge-checks",
         error_code="loopback_unverified",
     )
@@ -2117,6 +2255,18 @@ async def tunnel_up(
             remote_port=int(existing.get("remotePort") or eff_rport),
             local_port=int(existing.get("localPort") or eff_lport),
         ):
+            same_spec = (
+                existing.get("bridge") == eff_bridge
+                and int(existing.get("remotePort") or 0) == eff_rport
+                and int(existing.get("localPort") or 0) == eff_lport
+            )
+            if not same_spec:
+                raise TunnelUsageError(
+                    f"Active tunnel '{eff_name}' is already running with a different spec "
+                    f"({existing.get('bridge')}:{existing.get('remotePort')} -> {existing.get('localPort')}).",
+                    remediation=f"Stop it first with `hmux tunnel down {eff_name}` or choose a different --name.",
+                    error_code="tunnel_name_conflict",
+                )
             pub = _public_tunnel_record(existing, warnings=warnings)
             pub["status"] = "already_running"
             return pub
@@ -2171,8 +2321,11 @@ async def tunnel_up(
         epoch = int((existing or {}).get("epoch") or 0) + 1
         pid: int | None = None
         created: float | None = None
+        sup_pid: int | None = None
+        sup_created: float | None = None
         argv: list[str] = []
         committed = False
+        log_offset = log_path.stat().st_size if log_path.is_file() else 0
         try:
             pid, created, argv = _call_with_optional_kwargs(
                 spawn_fn,
@@ -2197,6 +2350,7 @@ async def tunnel_up(
                 ssh_options=validated_opts,
                 isolated_config_path=iso_path,
                 log_path=log_path,
+                log_offset=log_offset,
                 connect_timeout=connect_timeout,
                 skip_bridge_checks=skip_bridge_checks,
                 allow_non_loopback=allow_non_loopback,
@@ -2236,8 +2390,19 @@ async def tunnel_up(
 
             # 4. Optional bridge registration via narrow `tunnel.register` RPC.
             if register_as:
-                reg_req_id = f"treg-{eff_name}-{epoch}"
-                prev_tok = existing.get("registrationToken") if isinstance(existing, dict) and existing.get("registeredAs") == register_as else None
+                reg_req_id = f"treg-{eff_name}-{epoch}-{uuid.uuid4().hex[:8]}"
+                recovery_secret = f"hrec-{uuid.uuid4().hex}"
+                # Reuse prior token ONLY when targeting the exact same bridge, registeredAs, and remotePort.
+                prev_tok = (
+                    existing.get("registrationToken")
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("bridge") == eff_bridge
+                        and existing.get("registeredAs") == register_as
+                        and int(existing.get("remotePort") or 0) == eff_rport
+                    )
+                    else None
+                )
                 try:
                     reg_res = await _call_bridge_register(
                         bridge=eff_bridge,
@@ -2252,6 +2417,7 @@ async def tunnel_up(
                         epoch=epoch,
                         origin_node=local_node_id or default_local_node_id(),
                         registration_token=prev_tok,
+                        recovery_secret=recovery_secret,
                         bridge_rpc_fn=bridge_rpc_fn,
                     )
                     record["registeredAs"] = register_as
@@ -2267,7 +2433,6 @@ async def tunnel_up(
                     warnings.append(f"Bridge registration skipped/failed ({exc}); tunnel remains running unregistered.")
 
             atomic_json(state_path, record)
-            committed = True
 
             if reconnect:
                 watch_argv = _build_watcher_argv(state_dir, eff_name, config_path)
@@ -2275,11 +2440,16 @@ async def tunnel_up(
                 record["supervisorPid"] = sup_pid
                 record["supervisorCreated"] = sup_created
                 atomic_json(state_path, record)
+            committed = True
         except BaseException as exc:
-            if not committed and pid is not None:
-                _terminate_pid_tree(pid, created, remote_port=eff_rport, local_port=eff_lport)
-                if _process_matches_tunnel(pid, created, remote_port=eff_rport, local_port=eff_lport):
-                    # Preserve retryable cleanup record if the spawned SSH process could not be confirmed dead.
+            if not committed:
+                if sup_pid is not None:
+                    _terminate_pid_tree(sup_pid, sup_created, remote_port=eff_rport, local_port=eff_lport, is_supervisor=True)
+                if pid is not None:
+                    _terminate_pid_tree(pid, created, remote_port=eff_rport, local_port=eff_lport)
+                ssh_still = pid is not None and _process_matches_tunnel(pid, created, remote_port=eff_rport, local_port=eff_lport)
+                sup_still = sup_pid is not None and _process_matches_tunnel(sup_pid, sup_created, remote_port=eff_rport, local_port=eff_lport, is_supervisor=True)
+                if ssh_still or sup_still:
                     with suppress(OSError):
                         atomic_json(
                             state_path,
@@ -2289,10 +2459,10 @@ async def tunnel_up(
                                 "bridge": eff_bridge,
                                 "remotePort": eff_rport,
                                 "localPort": eff_lport,
-                                "pid": pid,
-                                "created": created,
-                                "supervisorPid": None,
-                                "supervisorCreated": None,
+                                "pid": pid if ssh_still else None,
+                                "created": created if ssh_still else None,
+                                "supervisorPid": sup_pid if sup_still else None,
+                                "supervisorCreated": sup_created if sup_still else None,
                                 "epoch": epoch,
                                 "desired": "stopped",
                                 "sshOptions": validated_opts,
@@ -2306,9 +2476,6 @@ async def tunnel_up(
                 elif iso_path is not None:
                     with suppress(OSError):
                         iso_path.unlink(missing_ok=True)
-            elif not committed and iso_path is not None:
-                with suppress(OSError):
-                    iso_path.unlink(missing_ok=True)
             raise
 
     return _public_tunnel_record(record, warnings=warnings, bind_check=bind_check)
@@ -2327,6 +2494,7 @@ async def _call_bridge_register(
     epoch: int,
     origin_node: str,
     registration_token: str | None = None,
+    recovery_secret: str | None = None,
     isolated_config_path: Path | None = None,
     bridge_rpc_fn=None,
 ) -> dict[str, Any]:
@@ -2340,6 +2508,8 @@ async def _call_bridge_register(
     }
     if registration_token:
         payload["registrationToken"] = registration_token
+    if recovery_secret:
+        payload["recoverySecret"] = recovery_secret
 
     if bridge_rpc_fn is not None:
         ping = await bridge_rpc_fn("ping", {})
@@ -2708,6 +2878,8 @@ async def run_tunnel_watcher(
 
             pid: int | None = None
             created: float | None = None
+            reconnected_ok = False
+            log_offset = log_path.stat().st_size if log_path.is_file() else 0
             try:
                 pid, created, argv = _call_with_optional_kwargs(
                     spawn_fn,
@@ -2730,39 +2902,49 @@ async def run_tunnel_watcher(
                     ssh_options=ssh_opts,
                     isolated_config_path=iso_path,
                     log_path=log_path,
+                    log_offset=log_offset,
                     connect_timeout=connect_timeout,
                     skip_bridge_checks=skip_checks,
                     allow_non_loopback=allow_non_loopback,
                     verify_loopback_fn=verify_loopback_fn,
                 )
+                cur["pid"] = pid
+                cur["created"] = created
+                cur["argv"] = argv
+                cur["isolatedSshConfigPath"] = str(iso_path) if iso_path is not None else None
+                cur["status"] = "running"
+                cur["lastError"] = None
+                atomic_json(state_path, cur)
+                reconnected_ok = True
+                backoff = backoff_initial
             except TunnelUsageError as exc:
-                if pid is not None:
-                    _terminate_pid_tree(pid, created, remote_port=rport, local_port=lport)
                 cur["lastError"] = str(exc)
                 if exc.error_code == "non_loopback_bind":
                     cur["status"] = "failed"
                     cur["desired"] = "stopped"
-                    atomic_json(state_path, cur)
+                    with suppress(OSError):
+                        atomic_json(state_path, cur)
                     return {"name": name, "status": "failed", "error": str(exc)}
                 cur["status"] = "reconnecting"
-                atomic_json(state_path, cur)
+                with suppress(OSError):
+                    atomic_json(state_path, cur)
                 continue
             except Exception as exc:
-                if pid is not None:
-                    _terminate_pid_tree(pid, created, remote_port=rport, local_port=lport)
                 cur["status"] = "reconnecting"
                 cur["lastError"] = str(exc)
-                atomic_json(state_path, cur)
+                with suppress(OSError):
+                    atomic_json(state_path, cur)
                 continue
-
-            cur["pid"] = pid
-            cur["created"] = created
-            cur["argv"] = argv
-            cur["isolatedSshConfigPath"] = str(iso_path) if iso_path is not None else None
-            cur["status"] = "running"
-            cur["lastError"] = None
-            atomic_json(state_path, cur)
-            backoff = backoff_initial
+            finally:
+                if not reconnected_ok and pid is not None:
+                    _terminate_pid_tree(pid, created, remote_port=rport, local_port=lport)
+                    if _process_matches_tunnel(pid, created, remote_port=rport, local_port=lport):
+                        cur["pid"] = pid
+                        cur["created"] = created
+                        cur["status"] = "cleanup_pending"
+                        cur["desired"] = "stopped"
+                        with suppress(OSError):
+                            atomic_json(state_path, cur)
 
 
 # ---------------------------------------------------------------------------
