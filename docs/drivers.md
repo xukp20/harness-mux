@@ -38,8 +38,10 @@ hmux create --harness claude --title "audit-pr" --cwd /path/to/repo \
   --permission-mode accept-edits \
   --message "Review the authentication changes and summarize risks." --wait
 
-# Follow up on an existing session (--harness is auto-detected from --session)
-hmux send --session <SESSION_ID> --message "Add unit tests for the edge case."
+# Follow up on an existing session idempotently (--harness is auto-detected from --session;
+# passing --request-id + --consumer anchors pre-send state so replays never skip unconsumed turns)
+hmux send --session <SESSION_ID> --message "Add unit tests for the edge case." \
+  --request-id req-followup-1 --consumer lead
 
 # Multi-provider Pi session with --provider, --model, and --effort (--thinking)
 hmux create --harness pi --provider openai --model gpt-5 --effort high \
@@ -53,9 +55,10 @@ hmux status --session <SESSION_ID>
 hmux read --session <SESSION_ID> --limit 50
 hmux interrupt --session <SESSION_ID>
 
-# Lease-safe multiplexed wait across sessions, Codex threads, and inboxes (with marker wake)
+# Lease-safe multiplexed wait across sessions, Codex threads, and inboxes
+# (--marker-match supports `line` and `substring`, deduplicating streaming deltas vs completed messages)
 hmux wait --session <SESSION_ID> --inbox coord --wake-on-marker READY_FOR_REVIEW \
-  --consumer lead --timeout 1800
+  --marker-match substring --consumer lead --timeout 1800
 
 # Cross-node execution over SSH (uses `driver.*` RPCs)
 hmux --node mac-mini create --harness agy --message "Run macOS build checks" --wait

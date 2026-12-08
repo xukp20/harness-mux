@@ -4,6 +4,10 @@
 
 `harness-mux`（`hmux`）由「多 provider 隔离的 Codex 任务运行时（第 1 层）」与「文件型通用协作总线（第 2 层）」组成。总线目录默认复用 `stateDir`；独立配置 `busDir` 后，沙盒化 Agent 仅需对该单个目录拥有写权限即可完成消息收发。
 
+<p align="center">
+  <img src="../../assets/diagrams/zh-CN/multi-provider-isolation.png" alt="突破 Codex 单 Provider 绑定：官方订阅前台与第三方后台隔离互通" width="100%" />
+</p>
+
 ```text
 +-----------------------------------------------------------------------+
 |  第 2 层：通用本地 Agent 协作总线（零 Codex 依赖）                      |

@@ -8,6 +8,10 @@
 2. **对象归属 + 自动路由**：无需手工判断该走 SSH 还是共享文件系统。
 3. **Windows / macOS / Linux 异构互通**：通信采用固定引导命令加 `stdin`/`stdout` 单行 UTF-8 JSON-RPC 封包，彻底规避不同 Shell 引号转义与 Windows 旧控制台编码坑。
 
+<p align="center">
+  <img src="../../assets/diagrams/zh-CN/multi-node-topology.png" alt="多机与三端异构拓扑：四层对象模型、零守护进程 SSH JSON-RPC 与可选共享 Bus" width="100%" />
+</p>
+
 ## 1. 四层实体模型
 
 | 层级 | 标识 | 作用域与归属 |

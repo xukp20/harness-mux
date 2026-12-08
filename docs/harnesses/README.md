@@ -6,6 +6,10 @@
 
 All supported harnesses share the same CLI, the same neutral bus directory, and the same non-destructive `hmux harness` helper.
 
+<p align="center">
+  <img src="../../assets/diagrams/en/supported-harnesses.png" alt="Supported Agent Harnesses: Codex, Claude Code, Gemini/AGY, DSH, Pi, and Shell/CI" width="100%" />
+</p>
+
 ## Supported Harnesses at a Glance
 
 | Harness | Default Home / Override | Offline Mail & Live Doorbell | Async Wakeup Mechanism | Guide |

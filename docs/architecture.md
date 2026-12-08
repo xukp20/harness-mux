@@ -4,6 +4,10 @@
 
 `harness-mux` (`hmux`) has a provider-isolated Codex task runtime and a file-backed collaboration bus. The bus defaults to `stateDir`. A separate `busDir` lets messaging run in a sandbox that can write only to that directory.
 
+<p align="center">
+  <img src="../assets/diagrams/en/multi-provider-isolation.png" alt="Breaking Codex Single-Provider Lock-In: Official App + Isolated Third-Party" width="100%" />
+</p>
+
 ```text
 +-----------------------------------------------------------------------+
 |  Layer 2: Universal Local Agent Collaboration Bus (Zero Codex Dep)    |

@@ -13,6 +13,18 @@
 
 > 实时唤醒完全由接收方自己挂载的后台 `wait --inbox` 进程完成，`harness-mux` 绝不向 Claude、Gemini/AGY、Pi 或 DSH 内部服务注入消息。
 
+<p align="center">
+  <img src="../../assets/diagrams/zh-CN/wakeup-and-messaging.png" alt="底层通信流程：实时门铃唤醒与零打扰离线邮箱" width="100%" />
+</p>
+
+## 内置 3 个核心 Skill 分工
+
+| Skill | 安装端 | 定位与核心能力 | 与其他 Skill 的区别 |
+| --- | --- | --- | --- |
+| **`agent-mailbox`** | Codex、Claude、Gemini/AGY、DSH、Pi | **Layer 2 通用本地协作总线**：离线 `mail`、在线门铃 `inbox` + `wait --inbox`、`gc --bus-only` | **零 Codex 依赖**，严格限定在 `busDir` 内（沙箱安全） |
+| **`codex-provider-external`** | Claude、Gemini/AGY、DSH、Pi | **Layer 1 外部直驱 Codex**：带 `--external --as <身份>` 查询、创建、分叉、发送、打断与多路监听 Codex 线程 | 专供**非 Codex 宿主调度 Codex**，写操作强制附带来源归属头 |
+| **`codex-provider-tasks`** | Codex | **Layer 1 Codex 多 Provider 编排**：隔离额外 Provider 服务、单任务模型/推理强度/上下文窗口覆盖、`--reply-to` | 仅在需要显式 Provider 路由或单任务参数覆盖时使用；普通默认任务仍用 Codex 内置工具 |
+
 ## 对等身份、Scope 与总线目录
 
 - **身份**：通过 `--as NAME` 或环境变量 `HMUX_AGENT=NAME` 指定（`--sender` 保持兼容，优先级 `--as` > `--sender` > `HMUX_AGENT` > `CPR_AGENT`，显式冲突退出 `2`）。

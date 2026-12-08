@@ -63,7 +63,7 @@ hmux tunnel down win-laptop
 hmux tunnel down --all
 ```
 
-If the bridge is unreachable during `tunnel down`, `hmux` stops the local tunnel immediately and writes a `deregister_pending` tombstone (exit code `1`) so you can clean up the stale bridge entry once reachable.
+If the bridge is unreachable during `tunnel down`, `hmux` stops the local tunnel immediately and writes a `deregister_pending` tombstone (exit code `1`) so you can clean up the stale bridge entry once reachable. Lost registration replies are also tracked per binding in `pending-register/<name>.json`; `hmux tunnel down <name>` and `hmux tunnel down --all` clean them up directly via recovery credentials even if the tunnel name was restarted on another bridge/port or the bridge later disabled new registrations.
 
 ### 4. Optional Persistent Auto-Start on Login (`hmux tunnel autostart`)
 
@@ -72,6 +72,8 @@ By default, `hmux tunnel` stays strictly on-demand (zero background OS services)
 - **macOS**: user-level `launchd` LaunchAgent (`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`)
 - **Windows**: user-level `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry (`HarnessMuxTunnel-<name>`, zero Administrator rights required, `pythonw.exe` zero-popup)
 - **Linux**: user-level `systemd --user` service (`~/.config/systemd/user/hmux-tunnel-<name>.service`)
+
+> **Cross-`stateDir` safety**: `hmux tunnel autostart install` and `uninstall` verify ownership across `--state-dir` roots for the current user so two different state directories cannot silently overwrite or uninstall each other's OS autostart service.
 
 ```bash
 # Always preview the generated plist / .reg / systemd unit and planHash with the exact same options first

@@ -8,6 +8,10 @@
 2. **Object ownership + automatic routing**: you never have to guess whether to route via SSH or a shared filesystem.
 3. **Heterogeneous Windows / macOS / Linux support**: wire traffic uses a fixed bootstrap command plus a UTF-8 JSON-RPC envelope on `stdin`/`stdout`, avoiding shell quoting divergence and legacy console encoding issues across platforms.
 
+<p align="center">
+  <img src="../assets/diagrams/en/multi-node-topology.png" alt="Multi-Node & Cross-OS Topology: 4-Layer Entity Model, Zero-Daemon SSH JSON-RPC, and Optional Shared Bus" width="100%" />
+</p>
+
 ---
 
 ## 1. Four-Layer Entity Model

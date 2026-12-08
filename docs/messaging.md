@@ -13,6 +13,18 @@ It provides two orthogonal primitives:
 
 > Online wakeups come from the receiver's own background `wait --inbox` process. Harness Mux does not inject messages into Claude, Gemini/AGY, Pi, or DSH servers.
 
+<p align="center">
+  <img src="../assets/diagrams/en/wakeup-and-messaging.png" alt="Messaging Flows: Live Doorbell Wakeups vs Pull-Only Offline Mail" width="100%" />
+</p>
+
+## The 3 Bundled Skills & Their Roles
+
+| Skill | Installed On | Layer & Core Capabilities | Distinction & Handoff |
+| --- | --- | --- | --- |
+| **`agent-mailbox`** | Codex, Claude, Gemini/AGY, DSH, Pi | **Layer 2 universal collaboration bus**: pull-only `mail`, live `inbox` + `wait --inbox`, `gc --bus-only` | **Zero Codex dependency**; strictly isolated to `busDir` (sandbox-safe) |
+| **`codex-provider-external`** | Claude, Gemini/AGY, DSH, Pi | **Layer 1 external Codex control**: inspect, create, fork, send, interrupt, and multiplex-wait Codex threads with `--external --as <NAME>` | Built for **non-Codex harnesses driving Codex** with mandatory origin attribution |
+| **`codex-provider-tasks`** | Codex | **Layer 1 Codex multi-provider orchestration**: isolated extra-provider servers, per-task model/effort/context-window overrides, `--reply-to` | Use when explicit provider routing or per-task overrides are needed; ordinary default tasks stay on built-in Codex tools |
+
 ## Symmetric Identity & Scope
 
 - **Identity**: pass `--as NAME` (globally or after `mail`/`inbox push`), or set `HMUX_AGENT=NAME`. `--sender NAME` remains a backward-compatible alias. Precedence is `--as` > `--sender` > `HMUX_AGENT` > `CPR_AGENT`; conflicting explicit flags exit `2`.

@@ -38,8 +38,10 @@ hmux create --harness claude --title "audit-pr" --cwd /path/to/repo \
   --permission-mode accept-edits \
   --message "审查鉴权改动并列出风险点。" --wait
 
-# 向已有会话追问（传 --session 时可自动反查所属 harness）
-hmux send --session <SESSION_ID> --message "为边界情况补充单元测试。"
+# 幂等追问已有会话（传 --session 时可自动反查所属 harness；
+# 同时传 --request-id 与 --consumer 会锚定发送前水位，重放不漏消费）
+hmux send --session <SESSION_ID> --message "为边界情况补充单元测试。" \
+  --request-id req-followup-1 --consumer lead
 
 # 多 provider Pi 会话（支持 --provider / --model / --effort）
 hmux create --harness pi --provider openai --model gpt-5 --effort high \
@@ -53,9 +55,10 @@ hmux status --session <SESSION_ID>
 hmux read --session <SESSION_ID> --limit 50
 hmux interrupt --session <SESSION_ID>
 
-# 单租约混合等待（同时监听 driver 会话、Codex 线程、inbox 通道与文本标记唤醒）
+# 单租约混合等待（同时监听 driver 会话、Codex 线程、inbox 通道与文本标记唤醒；
+# --marker-match 支持 line / substring，并对流式增量与终态消息自动去重）
 hmux wait --session <SESSION_ID> --inbox coord --wake-on-marker READY_FOR_REVIEW \
-  --consumer lead --timeout 1800
+  --marker-match substring --consumer lead --timeout 1800
 
 # 跨节点远程驱动（自动走 `driver.*` RPC）
 hmux --node mac-mini create --harness agy --message "运行 macOS 构建检查" --wait

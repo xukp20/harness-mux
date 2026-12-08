@@ -6,6 +6,10 @@
 
 所有已接入的 harness 共用同一套 CLI、同一个中立总线目录，以及同一套无破坏性的 `hmux harness` 诊断与配置助手。
 
+<p align="center">
+  <img src="../../../assets/diagrams/zh-CN/supported-harnesses.png" alt="已接入的 Agent Harness 列表：Codex、Claude Code、Gemini/AGY、DSH、Pi 与本地脚本" width="100%" />
+</p>
+
 ## 已支持 Harness 一览
 
 | Harness | 默认目录 / 覆盖变量 | 离线邮件与实时门铃 | 异步唤醒机制 | 详细指南 |

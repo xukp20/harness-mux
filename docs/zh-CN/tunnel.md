@@ -63,7 +63,7 @@ hmux tunnel down win-laptop
 hmux tunnel down --all
 ```
 
-若执行 `tunnel down` 时桥接端暂时不可达，`hmux` 会立即终止本地隧道进程并记录 `deregister_pending` 墓碑（退出码 `1`），待网络恢复后可再次清理。
+若执行 `tunnel down` 时桥接端暂时不可达，`hmux` 会立即终止本地隧道进程并记录 `deregister_pending` 墓碑（退出码 `1`），待网络恢复后可再次清理。对于注册阶段丢响应的记录，`hmux` 会按每个绑定独立保留在 `pending-register/<name>.json` 中；即使同名隧道已切换到其他桥接机/端口或桥接端后续关闭了新注册，仍可直接执行 `hmux tunnel down <name>` 或 `hmux tunnel down --all` 凭恢复凭证干净注销远端残留。
 
 ### 4. 可选：开机/登录长期自动重连（`hmux tunnel autostart`）
 
@@ -72,6 +72,8 @@ hmux tunnel down --all
 - **macOS**：用户级 `launchd` LaunchAgent（`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`）
 - **Windows**：用户级注册表自启项（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HarnessMuxTunnel-<name>`，无需管理员权限、`pythonw.exe` 零弹窗）
 - **Linux**：用户级 `systemd --user` 服务（`~/.config/systemd/user/hmux-tunnel-<name>.service`）
+
+> **跨 `stateDir` 冲突保护**：`hmux tunnel autostart install` 与 `uninstall` 会在当前用户范围内核验服务归属，避免两个不同 `--state-dir` 目录静默覆盖或误卸载彼此的操作系统自启服务。
 
 ```bash
 # 先使用相同规格参数执行只读预览，检查生成的 plist / .reg / systemd 单元及 planHash
