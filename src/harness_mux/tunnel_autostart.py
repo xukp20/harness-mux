@@ -1256,10 +1256,12 @@ def autostart_status(
         ad = _autostart_dir_path(state_dir)
         if ad.is_dir():
             for path in sorted(ad.glob("*.json")):
-                if path.name.endswith(".runtime.json"):
-                    continue
                 data = read_json(path)
-                if isinstance(data, dict) and data.get("name"):
+                if path.name.endswith(".runtime.json") and _is_legacy_runtime_record(
+                    data, path.name.removesuffix(".runtime.json")
+                ):
+                    continue
+                if isinstance(data, dict) and data.get("name") and "bridge" in data:
                     seen_names.add(str(data["name"]))
                     specs.append(data)
         # Backwards-compatible scan of legacy root autostart-*.json files.
@@ -1410,6 +1412,7 @@ async def run_tunnel_service_foreground(
     cycles = 0
     eff_node_id = local_node_id or default_local_node_id()
     owned_pid: int | None = None
+    owned_created: float | None = None
     owned_epoch: int | None = None
     try:
         while not stop_event.is_set():
@@ -1445,6 +1448,7 @@ async def run_tunnel_service_foreground(
                 )
                 if up_res.get("status") == "running":
                     owned_pid = up_res.get("pid")
+                    owned_created = up_res.get("created")
                     owned_epoch = up_res.get("epoch")
                 elif up_res.get("status") == "already_running":
                     if up_res.get("pid") != owned_pid or (
@@ -1452,6 +1456,7 @@ async def run_tunnel_service_foreground(
                     ):
                         # Another process (e.g. manual `hmux tunnel up`) replaced this tunnel; do not claim ownership.
                         owned_pid = None
+                        owned_created = None
                         owned_epoch = None
             except Exception:
                 # Back off and retry when bridge/network is temporarily offline (e.g. during logon/wake)
@@ -1469,12 +1474,14 @@ async def run_tunnel_service_foreground(
                 st = tunnel_status(state_dir, name=eff_name)
                 if not st.get("running"):
                     owned_pid = None
+                    owned_created = None
                     owned_epoch = None
                     break
                 if owned_pid is not None and (
                     st.get("pid") != owned_pid or (owned_epoch is not None and st.get("epoch") != owned_epoch)
                 ):
                     owned_pid = None
+                    owned_created = None
                     owned_epoch = None
                 if time.monotonic() - started_at >= 60.0:
                     backoff = backoff_initial
@@ -1487,26 +1494,23 @@ async def run_tunnel_service_foreground(
                 backoff = min(backoff * 2.0, backoff_max)
     finally:
         if owned_pid is not None:
-            cur_st = tunnel_status(state_dir, name=eff_name)
-            still_owns = (
-                cur_st.get("running")
-                and cur_st.get("pid") == owned_pid
-                and (owned_epoch is None or cur_st.get("epoch") == owned_epoch)
+            final_spec = read_json(_autostart_spec_path_readonly(state_dir, eff_name))
+            should_unreg = (
+                bool(final_spec.get("unregisterOnStop", True))
+                if isinstance(final_spec, dict)
+                else True
             )
-            if still_owns:
-                final_spec = read_json(_autostart_spec_path_readonly(state_dir, eff_name))
-                should_unreg = (
-                    bool(final_spec.get("unregisterOnStop", True))
-                    if isinstance(final_spec, dict)
-                    else True
+            # Atomic ownership verification inside tunnel_down's lock prevents racing with manual replacement.
+            with suppress(Exception):
+                await tunnel_down(
+                    state_dir=state_dir,
+                    name=eff_name,
+                    unregister=should_unreg,
+                    local_node_id=eff_node_id,
+                    expected_pid=owned_pid,
+                    expected_created=owned_created,
+                    expected_epoch=owned_epoch,
                 )
-                with suppress(Exception):
-                    await tunnel_down(
-                        state_dir=state_dir,
-                        name=eff_name,
-                        unregister=should_unreg,
-                        local_node_id=eff_node_id,
-                    )
         with suppress(OSError):
             rt_cur = read_json(runtime_path)
             if isinstance(rt_cur, dict) and rt_cur.get("servicePid") == my_pid:

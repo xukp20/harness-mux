@@ -142,12 +142,13 @@ def evaluate_driver_sessions(
             working_sessions[skey] = state
 
         after_seq = int(state.get("lastSeq") or 0)
-        raw_events, high_seq, gen, cursor_gaps, next_seg, next_off = store.read_events_incremental(
+        raw_events, high_seq, gen, cursor_gaps, next_seg, next_off, next_seg_gen = store.read_events_incremental(
             harness,
             session_id,
             after_seq=after_seq,
             start_segment=state.get("readSegment"),
             start_offset=int(state.get("readOffset") or 0),
+            start_generation=state.get("readGeneration"),
             max_events=512,
         )
         max_contiguous_seq = after_seq
@@ -245,7 +246,9 @@ def evaluate_driver_sessions(
                     )
                     matches = prefix_matches + msg_matches
                 else:
-                    # Terminal summary text: flush any trailing partial delta line, then scan summary text if not already streamed.
+                    # Terminal summary text: flush any trailing partial delta line, AND scan summary text
+                    # (deduplicated against `seen_marker_keys` so streamed markers never fire twice, while
+                    # markers appearing only in `turn_completed.text` are still delivered).
                     matches = []
                     if pending_line:
                         tail_matches, _, pending_fence = _scan_incremental_lines(
@@ -257,16 +260,15 @@ def evaluate_driver_sessions(
                             flush=True,
                         )
                         matches.extend(tail_matches)
-                    if turn_key not in had_stream_text_turns:
-                        summary_matches, _, _ = _scan_incremental_lines(
-                            text,
-                            marker_list,
-                            mode=marker_mode,
-                            pending_line="",
-                            pending_fence=None,
-                            flush=True,
-                        )
-                        matches.extend(summary_matches)
+                    summary_matches, _, _ = _scan_incremental_lines(
+                        text,
+                        marker_list,
+                        mode=marker_mode,
+                        pending_line="",
+                        pending_fence=None,
+                        flush=True,
+                    )
+                    matches.extend(summary_matches)
                     pending_turn = None
                     pending_line = ""
                     pending_fence = None
@@ -348,6 +350,8 @@ def evaluate_driver_sessions(
         if next_seg is not None:
             state["readSegment"] = next_seg
             state["readOffset"] = next_off
+            if next_seg_gen is not None:
+                state["readGeneration"] = next_seg_gen
 
         # 3. Idle timeout check
         is_active = status in ACTIVE_SESSION_STATUSES

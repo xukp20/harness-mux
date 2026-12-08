@@ -1599,19 +1599,19 @@ def test_round3_b7_b8_m5_m6_m8_m9_drivers_and_cursors(tmp_path: Path, monkeypatc
     sid_m6 = s_m6["sessionId"]
     for idx in range(5):
         store.append_event("claude", sid_m6, {"kind": "assistant_delta", "turnId": "t1", "text": f"line{idx}\n"})
-    evs1, _, _, _, seg1, off1 = store.read_events_incremental("claude", sid_m6, after_seq=0, max_events=2)
+    evs1, _, _, _, seg1, off1, gen1 = store.read_events_incremental("claude", sid_m6, after_seq=0, max_events=2)
     assert [e["seq"] for e in evs1] == [1, 2]
-    evs2, _, _, _, seg2, off2 = store.read_events_incremental(
-        "claude", sid_m6, after_seq=2, start_segment=seg1, start_offset=off1, max_events=2
+    evs2, _, _, _, seg2, off2, gen2 = store.read_events_incremental(
+        "claude", sid_m6, after_seq=2, start_segment=seg1, start_offset=off1, start_generation=gen1, max_events=2
     )
     assert [e["seq"] for e in evs2] == [3, 4]
-    evs3, _, _, _, seg3, off3 = store.read_events_incremental(
-        "claude", sid_m6, after_seq=4, start_segment=seg2, start_offset=off2, max_events=2
+    evs3, _, _, _, seg3, off3, gen3 = store.read_events_incremental(
+        "claude", sid_m6, after_seq=4, start_segment=seg2, start_offset=off2, start_generation=gen2, max_events=2
     )
     assert [e["seq"] for e in evs3] == [5]
     # Idle poll at EOF returns empty immediately
-    evs_idle, _, _, gaps_idle, _, _ = store.read_events_incremental(
-        "claude", sid_m6, after_seq=5, start_segment=seg3, start_offset=off3, max_events=2
+    evs_idle, _, _, gaps_idle, _, _, _ = store.read_events_incremental(
+        "claude", sid_m6, after_seq=5, start_segment=seg3, start_offset=off3, start_generation=gen3, max_events=2
     )
     assert evs_idle == [] and gaps_idle == []
 
@@ -1692,3 +1692,232 @@ def test_round3_b7_b8_m5_m6_m8_m9_drivers_and_cursors(tmp_path: Path, monkeypatc
         store, [{"harness": "claude", "sessionId": sid_m9b}], node_id="local", working_sessions=w_m9b, markers=["READY"]
     )
     assert [e["marker"] for e in e_f4 if e["kind"] == "session_marker"] == ["READY"]
+
+
+def test_round4_all_8_final_fixes(tmp_path: Path, monkeypatch):
+    # 1. B1: >12 KiB DEBUG1 log + rotated offset (> size) + same-line port matching
+    log_p = tmp_path / "big_debug1.log"
+    # Line mentions :22951 in an unrelated debug line, then `remote forward success` for a DIFFERENT port :22999
+    filler = ("debug1: unrelated handshake padding 22951 " + "x" * 100 + "\n") * 120  # >16 KiB
+    log_p.write_text(
+        filler + "debug1: remote forward success for: listen 127.0.0.1:22999, connect 127.0.0.1:22\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+    with pytest.raises(tunnel.TunnelUsageError) as exc_b1_bad:
+        asyncio.run(
+            tunnel._wait_and_verify_tunnel_ready(
+                pid=99992,
+                created=1.0,
+                bridge="b1",
+                remote_port=22951,
+                local_port=22,
+                ssh_options=[],
+                isolated_config_path=None,
+                log_path=log_p,
+                log_offset=9999999,  # larger than file size -> must treat as rotated & start from 0!
+                connect_timeout=0.5,
+                skip_bridge_checks=False,
+                allow_non_loopback=False,
+                verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22951"], "nonLoopback": []},
+            )
+        )
+    assert exc_b1_bad.value.error_code == "loopback_unverified"
+    # Append matching port on the SAME line past >16 KiB -> MUST succeed!
+    with log_p.open("a", encoding="utf-8") as fh:
+        fh.write("debug1: remote forward success for: listen 127.0.0.1:22951, connect 127.0.0.1:22\n")
+    ok_b1 = asyncio.run(
+        tunnel._wait_and_verify_tunnel_ready(
+            pid=99992,
+            created=1.0,
+            bridge="b1",
+            remote_port=22951,
+            local_port=22,
+            ssh_options=[],
+            isolated_config_path=None,
+            log_path=log_p,
+            log_offset=9999999,
+            connect_timeout=1.0,
+            skip_bridge_checks=False,
+            allow_non_loopback=False,
+            verify_loopback_fn=lambda *a, **kw: {"ok": True, "verified": True, "listeners": ["127.0.0.1:22951"], "nonLoopback": []},
+        )
+    )
+    assert ok_b1 is not None and ok_b1["verified"] is True
+
+    # 2. B3: Optional registration loses response -> `tunnel_down` recovers token and cleanly deregisters from bridge!
+    st_cli = tmp_path / "b3-cli"
+    st_br = tmp_path / "b3-br"
+    drop_once = {"dropped": False}
+
+    async def _bridge_rpc_b3(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            res = tunnel.register_ephemeral_tunnel(
+                state_dir=st_br,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-1",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            if not drop_once["dropped"]:
+                drop_once["dropped"] = True
+                raise RuntimeError("response dropped after commit")
+            return res
+        if op == "tunnel.deregister":
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_br,
+                name=payload["name"],
+                registration_token=payload["registrationToken"],
+                fingerprint=payload.get("fingerprint"),
+            )
+        return {}
+
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    up_opt = asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_cli,
+            bridge="b1",
+            name="opt-loss",
+            remote_port=22952,
+            register_as="win-opt",
+            require_register=False,
+            local_node_id="cli-1",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (55501, 10.0, ["ssh"]),
+            bridge_rpc_fn=_bridge_rpc_b3,
+        )
+    )
+    assert up_opt["status"] == "running" and up_opt["registeredAs"] is None
+    assert "win-opt" in (state.read_json(tunnel._registry_path(st_br)) or {}).get("nodes", {})
+    # Now `tunnel_down` recovers the pending registration and deregisters `win-opt` from the bridge!
+    down_opt = asyncio.run(
+        tunnel.tunnel_down(state_dir=st_cli, name="opt-loss", local_node_id="cli-1", bridge_rpc_fn=_bridge_rpc_b3)
+    )
+    assert down_opt["status"] == "stopped" and down_opt["deregistered"] is True
+    assert "win-opt" not in (state.read_json(tunnel._registry_path(st_br)) or {}).get("nodes", {})
+
+    # 3. M6: Cross-rotation incremental read delivers ALL events (2, 3, 4) with ZERO false gaps!
+    rot_store = SessionOverlayStore(tmp_path / "m6-rot", max_events_bytes=120)
+    rot_s = rot_store.create_session("claude", title="rot-m6", cwd=str(tmp_path))
+    rot_sid = rot_s["sessionId"]
+    rot_store.append_event("claude", rot_sid, {"kind": "assistant_delta", "turnId": "t1", "text": "ev1-" + "a" * 30})
+    w_rot: dict = {}
+    em_r1, _ = drv_wait.evaluate_driver_sessions(
+        rot_store, [{"harness": "claude", "sessionId": rot_sid}], node_id="local", working_sessions=w_rot
+    )
+    # Cursor is now at seq=1 with cached (readSegment="events.jsonl", readOffset>0, readGeneration=1)
+    assert w_rot[f"local:claude:{rot_sid}"]["lastSeq"] == 1
+    # Append 3 more events, triggering real file rotation (`events.jsonl` -> `events.jsonl.1`, new `events.jsonl`)
+    rot_store.append_event("claude", rot_sid, {"kind": "assistant_delta", "turnId": "t1", "text": "ev2-" + "b" * 30})
+    rot_store.append_event("claude", rot_sid, {"kind": "assistant_delta", "turnId": "t1", "text": "ev3-" + "c" * 30})
+    rot_store.append_event("claude", rot_sid, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "ev4"})
+    st_before = w_rot[f"local:claude:{rot_sid}"]
+    evs_after, _, _, gaps_after, _, _, _ = rot_store.read_events_incremental(
+        "claude",
+        rot_sid,
+        after_seq=st_before["lastSeq"],
+        start_segment=st_before.get("readSegment"),
+        start_offset=int(st_before.get("readOffset") or 0),
+        start_generation=st_before.get("readGeneration"),
+    )
+    assert [e["seq"] for e in evs_after] == [2, 3, 4], f"Rotation skipped events! got {[e['seq'] for e in evs_after]}"
+    assert gaps_after == [], f"False gaps across rotation: {gaps_after}"
+
+    # 4. M1: Indented adjacent `Host` block preserved when updating previous `Host` block
+    indented_cfg = (
+        "Host win-a\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 22901\n"
+        "    Host indented-b\n"
+        "        HostName 127.0.0.1\n"
+        "        Port 21200\n"
+    )
+    up_ind = tunnel._upsert_ssh_host_block(indented_cfg, "win-a", "Host win-a\n    HostName 127.0.0.1\n    Port 22988\n")
+    assert "Port 22988" in up_ind and "Host indented-b" in up_ind and "Port 21200" in up_ind
+
+    # 5. M4: Atomic `tunnel_down(..., expected_pid, expected_epoch)` refuses to stop replaced tunnel
+    st_m4 = tmp_path / "m4-lock"
+    tp_m4 = tunnel._tunnel_state_path(st_m4, "m4-atomic")
+    state.atomic_json(
+        tp_m4,
+        {"name": "m4-atomic", "bridge": "b1", "remotePort": 22953, "localPort": 22, "pid": 2002, "created": 20.0, "epoch": 2, "status": "running"},
+    )
+    res_m4 = asyncio.run(tunnel.tunnel_down(state_dir=st_m4, name="m4-atomic", expected_pid=1001, expected_epoch=1))
+    assert res_m4["status"] == "ownership_mismatch" and res_m4["stopped"] is False
+    assert state.read_json(tp_m4)["pid"] == 2002
+
+    # 6. M8: Idempotent `send --request-id --consumer` replay BEFORE first `wait` does NOT skip unconsumed turn!
+    mock_m8s = tmp_path / "mock_m8s.py"
+    mock_m8s.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'m8s-1'}), flush=True)\n"
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'m8s-1','result':'SEND_OK'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    st_m8s, bus_m8s, cfg_m8s = tmp_path / "st-m8s", tmp_path / "bus-m8s", tmp_path / "cfg-m8s.json"
+    cfg_m8s.write_text(json.dumps({"drivers": {"claude": {"binary": str(mock_m8s)}}}), encoding="utf-8")
+    cr_s = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8s), "--state-dir", str(st_m8s), "--bus-dir", str(bus_m8s),
+        "create", "--harness", "claude", "--cwd", str(tmp_path),
+    ])))
+    send_argv = [
+        "--config-file", str(cfg_m8s), "--state-dir", str(st_m8s), "--bus-dir", str(bus_m8s),
+        "send", "--session", cr_s["sessionId"], "--message", "go",
+        "--request-id", "req-send-idem-1", "--consumer", "orch-s", "--wait", "--timeout", "15",
+    ]
+    asyncio.run(cli.run(cli.parser().parse_args(send_argv)))
+    # Replay BEFORE calling wait!
+    asyncio.run(cli.run(cli.parser().parse_args(send_argv)))
+    w_after_replay = asyncio.run(cli.run(cli.parser().parse_args([
+        "--config-file", str(cfg_m8s), "--state-dir", str(st_m8s), "--bus-dir", str(bus_m8s),
+        "wait", "--session", f"claude:{cr_s['sessionId']}", "--consumer", "orch-s", "--timeout", "3",
+    ])))
+    assert w_after_replay["status"] == "events"
+
+    # 7. M9b: Progress delta + marker appearing ONLY in `turn_completed.text` MUST wake!
+    s_m9 = rot_store.create_session("claude", title="m9-final-only", cwd=str(tmp_path))
+    sid_m9 = s_m9["sessionId"]
+    rot_store.append_event("claude", sid_m9, {"kind": "assistant_delta", "turnId": "t1", "text": "Working...\n"})
+    rot_store.append_event("claude", sid_m9, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "READY"})
+    em_m9, _ = drv_wait.evaluate_driver_sessions(
+        rot_store, [{"harness": "claude", "sessionId": sid_m9}], node_id="local", working_sessions={}, markers=["READY"]
+    )
+    assert [e["marker"] for e in em_m9 if e["kind"] == "session_marker"] == ["READY"]
+
+    # 8. Minor B6: `audit.runtime` service appears in `autostart_status` list!
+    st_list = tmp_path / "st-list"
+    fake_home = tmp_path / "home-list"
+    fake_home.mkdir()
+    reg_list: dict[str, str] = {}
+    ta.install_tunnel_autostart(
+        state_dir=st_list,
+        bridge="k8s-gpu",
+        name="audit.runtime",
+        remote_port=22954,
+        yes=True,
+        start_now=False,
+        platform_override="windows",
+        home=fake_home,
+        winreg_set_fn=lambda k, v: reg_list.__setitem__(k, v),
+        winreg_get_fn=lambda k: reg_list.get(k),
+    )
+    listed = ta.autostart_status(
+        state_dir=st_list,
+        platform_override="windows",
+        home=fake_home,
+        winreg_get_fn=lambda k: reg_list.get(k),
+    )
+    assert any(row["name"] == "audit.runtime" for row in listed["autostart"])

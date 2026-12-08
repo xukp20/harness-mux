@@ -1565,7 +1565,7 @@ def run_tunnel_setup(
 
 
 def _upsert_ssh_host_block(cur: str, alias: str, block: str) -> str:
-    """Replace an existing `Host <alias>` block line-by-line without touching subsequent Host/Match blocks."""
+    """Replace an existing `Host <alias>` block line-by-line without touching subsequent Host/Match blocks (even indented)."""
     norm_block = block.rstrip() + "\n"
     if not alias:
         return cur if norm_block in cur else ((cur.rstrip() + "\n\n" if cur.strip() else "") + norm_block)
@@ -1574,13 +1574,13 @@ def _upsert_ssh_host_block(cur: str, alias: str, block: str) -> str:
     i = 0
     replaced = False
     while i < len(lines):
-        m = re.match(r"^[Hh][Oo][Ss][Tt]\s+(.+?)\s*$", lines[i].rstrip("\r\n"))
+        m = re.match(r"^\s*[Hh][Oo][Ss][Tt]\s+(.+?)\s*$", lines[i].rstrip("\r\n"))
         if m and m.group(1).strip() == alias:
             if not replaced:
                 out_lines.append(norm_block)
                 replaced = True
             i += 1
-            while i < len(lines) and not re.match(r"^(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\s+", lines[i]):
+            while i < len(lines) and not re.match(r"^\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\s+", lines[i]):
                 i += 1
             if i < len(lines) and out_lines and not out_lines[-1].endswith("\n\n"):
                 out_lines.append("\n")
@@ -1613,13 +1613,13 @@ def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan
         "    i = 0\n"
         "    replaced = False\n"
         "    while i < len(lines):\n"
-        "        m = re.match(r'^[Hh][Oo][Ss][Tt]\\s+(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
+        "        m = re.match(r'^\\s*[Hh][Oo][Ss][Tt]\\s+(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
         "        if m and m.group(1).strip() == alias:\n"
         "            if not replaced:\n"
         "                out_lines.append(norm_block)\n"
         "                replaced = True\n"
         "            i += 1\n"
-        "            while i < len(lines) and not re.match(r'^(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\\s+', lines[i]):\n"
+        "            while i < len(lines) and not re.match(r'^\\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])\\s+', lines[i]):\n"
         "                i += 1\n"
         "            if i < len(lines) and out_lines and not out_lines[-1].endswith('\\n\\n'):\n"
         "                out_lines.append('\\n')\n"
@@ -2105,16 +2105,32 @@ def _pid_still_running(pid: int) -> bool:
         return False
 
 
-def _read_log_since(path: Path, offset: int, max_bytes: int = 8192) -> str:
+def _read_log_since(path: Path, offset: int, max_bytes: int = 262144) -> str:
     try:
         size = path.stat().st_size
-        start = max(0, min(offset, size))
+        # If the log rotated since `offset` was captured, read from the start of the new file.
+        start = 0 if offset > size else max(0, offset)
         with path.open("rb") as fh:
             fh.seek(start)
             data = fh.read(max_bytes)
         return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _read_log_incremental(path: Path, offset: int, max_bytes: int = 65536) -> tuple[str, int]:
+    try:
+        size = path.stat().st_size
+        start = 0 if offset > size else max(0, offset)
+        if start == size:
+            return ("", size)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read(max_bytes)
+            new_offset = fh.tell()
+        return (data.decode("utf-8", errors="replace"), new_offset)
+    except OSError:
+        return ("", offset)
 
 
 async def _wait_and_verify_tunnel_ready(
@@ -2133,7 +2149,7 @@ async def _wait_and_verify_tunnel_ready(
     allow_non_loopback: bool,
     verify_loopback_fn,
 ) -> dict[str, Any] | None:
-    """Confirm SSH process stays alive, check verbose forwarding confirmation when present, and verify loopback listener."""
+    """Confirm SSH process stays alive, check DEBUG1 port-specific forwarding confirmation when present, and verify loopback listener."""
     eff_timeout = max(float(connect_timeout), 0.5)
     deadline = time.monotonic() + eff_timeout
     last_bind_check: dict[str, Any] | None = None
@@ -2160,6 +2176,16 @@ async def _wait_and_verify_tunnel_ready(
     # Give OpenSSH a brief moment on the very first iteration to flush its initial `debug1:` banner
     # before trusting any pre-existing listener on the bridge port.
     banner_wait_until = min(deadline, time.monotonic() + 0.25)
+    scan_offset = max(0, int(log_offset))
+    pending_fragment = ""
+    saw_any_log = False
+    has_verbose_handshake = False
+    forward_confirmed = False
+    recent_tail = ""
+    # Match `remote forward success` and exact target port on the SAME log line (e.g.
+    # `debug1: remote forward success for: listen 127.0.0.1:22901, connect 127.0.0.1:22` or `listen :22901`).
+    same_line_port_re = re.compile(rf"remote forward success.*(?::{remote_port}(?!\d)|\blisten\s+{remote_port}(?!\d))")
+
     while True:
         if not _pid_still_running(pid):
             tail = _tail_log(log_path)
@@ -2168,27 +2194,49 @@ async def _wait_and_verify_tunnel_ready(
                 remediation="Verify `ssh -o BatchMode=yes <bridge> true` works and remote port is free.",
                 error_code="tunnel_start_failed",
             )
-        fresh_log = _read_log_since(log_path, log_offset).lower()
-        if any(marker in fresh_log for marker in _PERMANENT_SSH_ERRORS):
+
+        # Drain all newly appended log bytes incrementally (handles >8 KiB DEBUG1 logs and log rotation).
+        while True:
+            chunk, next_off = _read_log_incremental(log_path, scan_offset)
+            if not chunk and next_off == scan_offset:
+                break
+            scan_offset = next_off
+            if not chunk:
+                break
+            saw_any_log = True
+            low_chunk = chunk.lower()
+            recent_tail = (recent_tail + low_chunk)[-2048:]
+            combined = pending_fragment + low_chunk
+            if "\n" in combined:
+                head, pending_fragment = combined.rsplit("\n", 1)
+                lines_to_check = head.splitlines()
+            else:
+                lines_to_check = []
+                pending_fragment = combined[-4096:]
+            # Also inspect trailing incomplete line for handshake/confirmation markers that may lack trailing \n in tests.
+            check_pool = lines_to_check + ([pending_fragment] if pending_fragment else [])
+            for ln in check_pool:
+                if "debug1:" in ln or "openssh_" in ln:
+                    has_verbose_handshake = True
+                if "remote forward success" in ln:
+                    if same_line_port_re.search(ln) or "listen " not in ln:
+                        forward_confirmed = True
+
+        if any(marker in recent_tail for marker in _PERMANENT_SSH_ERRORS):
             _terminate_pid_tree(pid, created, remote_port=remote_port, local_port=local_port)
             raise TunnelUsageError(
-                f"SSH reverse tunnel reported forwarding/auth error (bridge={bridge}, port={remote_port}): {fresh_log[-400:].strip()}",
+                f"SSH reverse tunnel reported forwarding/auth error (bridge={bridge}, port={remote_port}): {recent_tail[-400:].strip()}",
                 remediation="Verify `ssh -o BatchMode=yes <bridge> true` works and remote port is free.",
                 error_code="tunnel_start_failed",
             )
 
-        if not fresh_log and time.monotonic() < banner_wait_until:
+        if not saw_any_log and time.monotonic() < banner_wait_until:
             await asyncio.sleep(0.05)
             continue
 
         # If OpenSSH debug1 handshake has started (`debug1:` or `openssh_` present) but hasn't logged
-        # `remote forward success` for this remote_port yet, keep waiting inside connect_timeout so a
-        # pre-existing listener from another process cannot spoof readiness while our SSH is still handshaking.
-        has_verbose_handshake = "debug1:" in fresh_log or "openssh_" in fresh_log
-        forward_confirmed = (
-            "remote forward success" in fresh_log
-            and (f":{remote_port}" in fresh_log or "listen " not in fresh_log)
-        )
+        # `remote forward success` for this remote_port on the same line yet, keep waiting inside connect_timeout
+        # so a pre-existing listener from another process cannot spoof readiness while our SSH is still handshaking.
         if has_verbose_handshake and not forward_confirmed:
             if time.monotonic() >= deadline:
                 break
@@ -2361,7 +2409,7 @@ async def tunnel_up(
                     iso_str = existing.get("isolatedSshConfigPath")
                     iso_existing = Path(iso_str) if iso_str and Path(iso_str).is_file() else None
                     try:
-                        reg_res = await _register_with_pending_recovery(
+                        reg_res, pending_reg_path = await _register_with_pending_recovery(
                             state_dir=state_dir,
                             tunnel_name=eff_name,
                             bridge=eff_bridge,
@@ -2382,6 +2430,8 @@ async def tunnel_up(
                         existing["registrationToken"] = reg_res.get("registrationToken")
                         existing["registrationFingerprint"] = reg_res.get("fingerprint")
                         atomic_json(state_path, existing)
+                        with suppress(OSError):
+                            pending_reg_path.unlink(missing_ok=True)
                     except Exception as exc:
                         if require_register:
                             raise TunnelUsageError(
@@ -2448,7 +2498,9 @@ async def tunnel_up(
         sup_created: float | None = None
         argv: list[str] = []
         committed = False
+        _rotate_log_if_large(log_path)
         log_offset = log_path.stat().st_size if log_path.is_file() else 0
+        pending_reg_to_clear: Path | None = None
         try:
             pid, created, argv = _call_with_optional_kwargs(
                 spawn_fn,
@@ -2526,7 +2578,7 @@ async def tunnel_up(
                     else None
                 )
                 try:
-                    reg_res = await _register_with_pending_recovery(
+                    reg_res, pending_reg_to_clear = await _register_with_pending_recovery(
                         state_dir=state_dir,
                         tunnel_name=eff_name,
                         bridge=eff_bridge,
@@ -2556,6 +2608,10 @@ async def tunnel_up(
                     warnings.append(f"Bridge registration skipped/failed ({exc}); tunnel remains running unregistered.")
 
             atomic_json(state_path, record)
+            # Only clear pending-register recovery file AFTER active state durably persisted the token!
+            if pending_reg_to_clear is not None:
+                with suppress(OSError):
+                    pending_reg_to_clear.unlink(missing_ok=True)
 
             if reconnect:
                 watch_argv = _build_watcher_argv(state_dir, eff_name, config_path)
@@ -2696,9 +2752,8 @@ async def _register_with_pending_recovery(
             with suppress(OSError):
                 pending_path.unlink(missing_ok=True)
         raise
-    with suppress(OSError):
-        pending_path.unlink(missing_ok=True)
-    return res
+    # Caller unlinks `pending_path` ONLY after durably persisting the registrationToken to active state.
+    return res, pending_path
 
 
 async def _call_bridge_register(
@@ -2900,6 +2955,9 @@ async def tunnel_down(
     all_tunnels: bool = False,
     unregister: bool = True,
     local_node_id: str | None = None,
+    expected_pid: int | None = None,
+    expected_created: float | None = None,
+    expected_epoch: int | None = None,
     bridge_rpc_fn=None,
 ) -> dict[str, Any]:
     if not all_tunnels and not name:
@@ -2911,10 +2969,25 @@ async def tunnel_down(
     for tname in names:
         state_path = _tunnel_state_path(state_dir, tname)
         read_path = _tunnel_state_path_readonly(state_dir, tname)
+        pending_reg_path = tunnels_dir_path(state_dir) / "pending-register" / f"{tname}.json"
         with FileLock(_tunnel_lock_path(state_dir, tname), timeout=15):
             rec = read_json(read_path)
             if not isinstance(rec, dict):
                 results.append({"name": tname, "stopped": False, "status": "not_found"})
+                continue
+            # Atomic ownership check under the tunnel lock (prevents autostart stop from racing with manual replacement).
+            if expected_pid is not None and rec.get("pid") != expected_pid:
+                results.append({"name": tname, "stopped": False, "status": "ownership_mismatch"})
+                continue
+            if expected_epoch is not None and rec.get("epoch") != expected_epoch:
+                results.append({"name": tname, "stopped": False, "status": "ownership_mismatch"})
+                continue
+            if (
+                expected_created is not None
+                and rec.get("created") is not None
+                and abs(float(rec["created"]) - float(expected_created)) > 1.0
+            ):
+                results.append({"name": tname, "stopped": False, "status": "ownership_mismatch"})
                 continue
             rport = int(rec.get("remotePort") or 0)
             lport = int(rec.get("localPort") or 22)
@@ -2936,6 +3009,7 @@ async def tunnel_down(
 
             dereg_ok = True
             dereg_err: str | None = None
+            clear_pending_reg = False
             if unregister and rec.get("registeredAs") and rec.get("registrationToken"):
                 try:
                     await _call_bridge_deregister(
@@ -2948,9 +3022,61 @@ async def tunnel_down(
                         origin_node=local_node_id or default_local_node_id(),
                         bridge_rpc_fn=bridge_rpc_fn,
                     )
+                    clear_pending_reg = True
                 except Exception as exc:
                     dereg_ok = False
                     dereg_err = str(exc)
+            elif unregister and pending_reg_path.is_file():
+                # An earlier optional registration may have committed on the bridge even though the response was lost:
+                # recover its token using the persisted recoverySecret and deregister cleanly before deleting pending_reg.
+                preg = read_json(pending_reg_path)
+                binding = preg.get("binding") if isinstance(preg, dict) else None
+                if (
+                    isinstance(binding, dict)
+                    and binding.get("bridge") == rec.get("bridge")
+                    and binding.get("registeredAs")
+                    and preg.get("requestId")
+                    and preg.get("recoverySecret")
+                ):
+                    try:
+                        rec_res = await _call_bridge_register(
+                            bridge=binding["bridge"],
+                            ssh_options=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
+                            isolated_config_path=iso_cfg_path,
+                            name=binding["registeredAs"],
+                            remote_port=int(binding.get("remotePort") or rport),
+                            remote_user=str(binding.get("remoteUser") or rec.get("remoteUser") or getpass.getuser()),
+                            remote_os=str(binding.get("remoteOs") or rec.get("remoteOs") or "auto"),
+                            bridge_ssh_alias=binding.get("bridgeSshAlias"),
+                            request_id=str(preg["requestId"]),
+                            epoch=int(preg.get("epoch") or 1),
+                            origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
+                            registration_token=None,
+                            recovery_secret=str(preg["recoverySecret"]),
+                            bridge_rpc_fn=bridge_rpc_fn,
+                        )
+                        rec_tok = rec_res.get("registrationToken")
+                        if rec_tok:
+                            await _call_bridge_deregister(
+                                bridge=binding["bridge"],
+                                ssh_options=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
+                                isolated_config_path=iso_cfg_path,
+                                name=binding["registeredAs"],
+                                registration_token=rec_tok,
+                                fingerprint=rec_res.get("fingerprint"),
+                                origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
+                                bridge_rpc_fn=bridge_rpc_fn,
+                            )
+                        clear_pending_reg = True
+                    except TunnelUsageError as exc:
+                        if exc.error_code in _PRE_COMMIT_REGISTER_ERRORS:
+                            clear_pending_reg = True
+                        else:
+                            dereg_ok = False
+                            dereg_err = str(exc)
+                    except Exception as exc:
+                        dereg_ok = False
+                        dereg_err = str(exc)
 
             if dereg_ok and not still_alive:
                 for p in {state_path, read_path}:
@@ -2959,14 +3085,15 @@ async def tunnel_down(
                 for iso in {_tunnel_iso_config_path(state_dir, tname), tunnels_dir_path(state_dir) / f"{tname}.ssh_config"}:
                     with suppress(OSError):
                         iso.unlink(missing_ok=True)
-                with suppress(OSError):
-                    (tunnels_dir_path(state_dir) / "pending-register" / f"{tname}.json").unlink(missing_ok=True)
+                if clear_pending_reg:
+                    with suppress(OSError):
+                        pending_reg_path.unlink(missing_ok=True)
                 results.append({
                     "name": tname,
                     "stopped": True,
                     "sshKilled": ssh_killed,
                     "supervisorKilled": sup_killed,
-                    "deregistered": bool(unregister and rec.get("registeredAs")),
+                    "deregistered": bool(unregister and (rec.get("registeredAs") or clear_pending_reg)),
                     "status": "stopped",
                 })
             else:
@@ -3103,6 +3230,7 @@ async def run_tunnel_watcher(
             reconnected_ok = False
             cannot_confirm_exit = False
             fatal_result: dict[str, Any] | None = None
+            _rotate_log_if_large(log_path)
             log_offset = log_path.stat().st_size if log_path.is_file() else 0
             try:
                 pid, created, argv = _call_with_optional_kwargs(

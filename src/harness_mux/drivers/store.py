@@ -430,11 +430,12 @@ class SessionOverlayStore:
         after_seq: int = 0,
         start_segment: str | None = None,
         start_offset: int = 0,
+        start_generation: int | None = None,
         max_events: int | None = None,
-    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, int]], str | None, int]:
-        """Bounded incremental NDJSON event reader with O(1) idle fast path, segment skipping, and full gap detection.
+    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, int]], str | None, int, int | None]:
+        """Bounded incremental NDJSON event reader with generation-bound O(1) idle fast path and rotation safety.
 
-        Returns `(events, highest_seq, log_generation, gaps, next_segment, next_offset)`.
+        Returns `(events, highest_seq, log_generation, gaps, next_segment, next_offset, next_segment_generation)`.
         """
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
@@ -444,40 +445,66 @@ class SessionOverlayStore:
         segments = self._event_segment_paths(canonical, sid)
         if not segments:
             gaps = [{"fromSeq": after_seq + 1, "toSeq": high_seq}] if high_seq > after_seq else []
-            return ([], high_seq, gen, gaps, None, 0)
+            return ([], high_seq, gen, gaps, None, 0, None)
 
-        # O(1) idle fast-path: if cursor already points at EOF of the current last segment and metadata has no newer seq.
+        def _seg_generation(seg_name: str) -> int:
+            if seg_name == "events.jsonl":
+                return gen
+            try:
+                return int(seg_name.rsplit(".", 1)[1])
+            except (ValueError, IndexError):
+                return gen
+
+        # O(1) idle fast-path: only valid when active segment's generation still matches `start_generation`.
         last_seg = segments[-1]
-        if start_segment and start_segment == last_seg.name and after_seq > 0 and high_seq <= after_seq:
+        if (
+            start_segment
+            and start_segment == last_seg.name
+            and start_generation is not None
+            and _seg_generation(last_seg.name) == start_generation
+            and after_seq > 0
+            and high_seq <= after_seq
+        ):
             try:
                 cur_size = last_seg.stat().st_size
                 if cur_size == start_offset:
-                    return ([], high_seq, gen, [], start_segment, start_offset)
+                    return ([], high_seq, gen, [], start_segment, start_offset, start_generation)
             except OSError:
                 pass
 
-        # Determine starting segment & byte offset cleanly.
+        # Resolve physical starting segment cleanly across rotations using (start_segment, start_generation).
         seg_start_idx = 0
         initial_offset = 0
-        if start_segment and start_offset > 0 and after_seq > 0:
-            for idx, sp in enumerate(segments):
-                if sp.name == start_segment:
-                    try:
-                        sp_size = sp.stat().st_size
-                        if start_offset <= sp_size:
-                            valid_boundary = False
-                            if start_offset == sp_size:
-                                valid_boundary = True
-                            else:
-                                with sp.open("rb") as chk:
-                                    chk.seek(start_offset - 1)
-                                    valid_boundary = chk.read(1) == b"\n"
-                            if valid_boundary:
-                                seg_start_idx = idx
-                                initial_offset = start_offset
-                    except OSError:
-                        pass
-                    break
+        if start_segment and start_offset > 0 and after_seq > 0 and start_generation is not None:
+            target_seg_name: str | None = None
+            if start_segment == "events.jsonl":
+                if start_generation == gen:
+                    target_seg_name = "events.jsonl"
+                elif start_generation < gen:
+                    # Active file rotated from `start_generation` -> `events.jsonl.<start_generation>`!
+                    target_seg_name = f"events.jsonl.{start_generation}"
+            else:
+                target_seg_name = start_segment
+
+            if target_seg_name is not None:
+                for idx, sp in enumerate(segments):
+                    if sp.name == target_seg_name and _seg_generation(sp.name) == start_generation:
+                        try:
+                            sp_size = sp.stat().st_size
+                            if start_offset <= sp_size:
+                                valid_boundary = False
+                                if start_offset == sp_size:
+                                    valid_boundary = True
+                                else:
+                                    with sp.open("rb") as chk:
+                                        chk.seek(start_offset - 1)
+                                        valid_boundary = chk.read(1) == b"\n"
+                                if valid_boundary:
+                                    seg_start_idx = idx
+                                    initial_offset = start_offset
+                        except OSError:
+                            pass
+                        break
 
         events: list[dict[str, Any]] = []
         min_retained_seq: int | None = None
@@ -487,11 +514,13 @@ class SessionOverlayStore:
         gaps: list[dict[str, int]] = []
         next_segment: str | None = start_segment
         next_offset: int = start_offset
+        next_seg_gen: int | None = start_generation
         capped = False
         used_fast_seek = initial_offset > 0
 
         for idx in range(seg_start_idx, len(segments)):
             seg_path = segments[idx]
+            seg_gen = _seg_generation(seg_path.name)
             seek_pos = initial_offset if idx == seg_start_idx else 0
             # Skip rotated segments whose highest seq is already <= after_seq without parsing every line.
             if seek_pos == 0 and after_seq > 0 and seg_path != segments[-1]:
@@ -511,31 +540,37 @@ class SessionOverlayStore:
                         if not raw_line:
                             next_segment = seg_path.name
                             next_offset = fh.tell()
+                            next_seg_gen = seg_gen
                             break
                         if not raw_line.endswith(b"\n"):
                             # Partial trailing line still being written; stop before it without advancing offset past it.
                             next_segment = seg_path.name
                             next_offset = fh.tell() - len(raw_line)
+                            next_seg_gen = seg_gen
                             break
                         stripped = raw_line.strip()
                         if not stripped:
                             next_segment = seg_path.name
                             next_offset = fh.tell()
+                            next_seg_gen = seg_gen
                             continue
                         try:
                             obj = json.loads(stripped.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError):
                             next_segment = seg_path.name
                             next_offset = fh.tell()
+                            next_seg_gen = seg_gen
                             continue
                         if not isinstance(obj, dict):
                             next_segment = seg_path.name
                             next_offset = fh.tell()
+                            next_seg_gen = seg_gen
                             continue
                         seq = int(obj.get("seq") or 0)
                         if seq <= 0:
                             next_segment = seg_path.name
                             next_offset = fh.tell()
+                            next_seg_gen = seg_gen
                             continue
                         if min_retained_seq is None or seq < min_retained_seq:
                             min_retained_seq = seq
@@ -545,6 +580,7 @@ class SessionOverlayStore:
                             high_seq = seq
                         next_segment = seg_path.name
                         next_offset = fh.tell()
+                        next_seg_gen = seg_gen
                         if seq > after_seq and seq > last_seen_seq:
                             if seq > expected_next:
                                 gaps.append({"fromSeq": expected_next, "toSeq": seq - 1})
@@ -559,25 +595,28 @@ class SessionOverlayStore:
             if capped:
                 break
 
-        if not capped:
-            if not used_fast_seek and min_retained_seq is None and max_retained_seq == 0 and high_seq > after_seq:
+        # Safety net: NEVER report a gap or miss events based solely on a fast-seek offset;
+        # always confirm against a full retained-segment scan first!
+        if used_fast_seek and (gaps or (not capped and not events and high_seq > after_seq)):
+            return self.read_events_incremental(
+                harness,
+                session_id,
+                after_seq=after_seq,
+                start_segment=None,
+                start_offset=0,
+                start_generation=None,
+                max_events=max_events,
+            )
+
+        if not capped and not used_fast_seek:
+            if min_retained_seq is None and max_retained_seq == 0 and high_seq > after_seq:
                 gaps.append({"fromSeq": after_seq + 1, "toSeq": high_seq})
-            elif not used_fast_seek and high_seq > max_retained_seq and high_seq > after_seq:
+            elif high_seq > max_retained_seq and high_seq > after_seq:
                 tail_from = max(expected_next, max_retained_seq + 1)
                 if tail_from <= high_seq:
                     gaps.append({"fromSeq": tail_from, "toSeq": high_seq})
-            elif used_fast_seek and not events and high_seq > after_seq:
-                # Metadata reports newer seq than fast-seek saw; fall back to full scan to catch any gap/rotation.
-                return self.read_events_incremental(
-                    harness,
-                    session_id,
-                    after_seq=after_seq,
-                    start_segment=None,
-                    start_offset=0,
-                    max_events=max_events,
-                )
 
-        return (events, high_seq, gen, gaps, next_segment, next_offset)
+        return (events, high_seq, gen, gaps, next_segment, next_offset, next_seg_gen)
 
     def read_events_with_gaps(
         self,
@@ -594,7 +633,7 @@ class SessionOverlayStore:
         tail gaps when retained segments stop below durable metadata `lastSeq`.
         Returns `(events, highest_seq, log_generation, gaps)`.
         """
-        events, high_seq, gen, gaps, _, _ = self.read_events_incremental(
+        events, high_seq, gen, gaps, _, _, _ = self.read_events_incremental(
             harness,
             session_id,
             after_seq=after_seq,

@@ -628,6 +628,9 @@ async def _dispatch_driver_rpc(
         pre_rec = registry.store.read_session(harness, str(sid)) if harness != "codex" else None
         pre_seq = int((pre_rec or {}).get("lastSeq") or 0)
         pre_gen = int((pre_rec or {}).get("logGeneration") or 1)
+        was_replay = bool(
+            harness != "codex" and request_id and registry.store.receipt_path(request_id).exists()
+        )
         res = await drv.send(
             str(sid),
             str(body),
@@ -640,7 +643,13 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
-        await _anchor_remote_consumer(harness, str(sid), last_seq=pre_seq, log_gen=pre_gen)
+        await _anchor_remote_consumer(
+            harness,
+            str(sid),
+            last_seq=pre_seq,
+            log_gen=pre_gen,
+            only_if_missing=was_replay,
+        )
     elif op == "driver.fork":
         res = await drv.fork(
             str(sid),

@@ -993,6 +993,9 @@ async def _run_local_driver_command(
         pre_rec = drv_registry.store.read_session(canonical, str(resolved_sid)) if canonical != "codex" else None
         pre_seq = int((pre_rec or {}).get("lastSeq") or 0)
         pre_gen = int((pre_rec or {}).get("logGeneration") or 1)
+        was_replay = bool(
+            canonical != "codex" and request_id and drv_registry.store.receipt_path(request_id).exists()
+        )
         res = await driver.send(
             str(resolved_sid),
             body,
@@ -1005,7 +1008,14 @@ async def _run_local_driver_command(
             request_id=request_id,
             actor=actor,
         )
-        await _maybe_anchor_driver_consumer(str(resolved_sid), last_seq=pre_seq, log_gen=pre_gen)
+        # Preserve existing anchor on idempotent replay so replaying `send --request-id --consumer`
+        # before the first `wait` never advances the cursor past unconsumed events.
+        await _maybe_anchor_driver_consumer(
+            str(resolved_sid),
+            last_seq=pre_seq,
+            log_gen=pre_gen,
+            only_if_missing=was_replay,
+        )
         return res
     if command == "fork":
         res = await driver.fork(
