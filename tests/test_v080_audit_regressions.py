@@ -366,6 +366,7 @@ def test_blocker6_windows_autostart_stops_old_pid_on_reinstall_and_checks_260_li
         yes=True,
         platform_override="windows",
         winreg_set_fn=_set_reg,
+        winreg_get_fn=reg_store.get,
         win_spawn_fn=_spawn,
         win_stop_fn=_stop,
     )
@@ -382,6 +383,7 @@ def test_blocker6_windows_autostart_stops_old_pid_on_reinstall_and_checks_260_li
         start_now=False,
         platform_override="windows",
         winreg_set_fn=_set_reg,
+        winreg_get_fn=reg_store.get,
         win_spawn_fn=_spawn,
         win_stop_fn=_stop,
     )

@@ -902,6 +902,11 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     try:
         argv = resolve_executable_argv(spec["binary"], cli_args)
         with store.lock_native_session(harness, native_root, native_sid, timeout=0.0):
+            if os.name == "nt":
+                # Ensure Python-based CLI drivers/scripts decode our binary UTF-8 LF stdin as UTF-8
+                # even on legacy ANSI codepage Windows hosts (e.g. cp1252).
+                env.setdefault("PYTHONUTF8", "1")
+                env.setdefault("PYTHONIOENCODING", "utf-8")
             popen_kwargs: dict[str, Any] = {
                 "cwd": cwd,
                 "env": env,

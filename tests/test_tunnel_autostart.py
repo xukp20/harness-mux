@@ -206,6 +206,7 @@ def test_autostart_install_status_uninstall_macos_windows_linux_mocked(tmp_path:
         platform_override="windows",
         home=fake_home,
         winreg_set_fn=_win_set,
+        winreg_get_fn=_win_get,
         win_spawn_fn=lambda argv, log_path: (99999999, 1.0),
     )
     assert w_inst["installed"] is True and w_inst["started"] is True
@@ -222,6 +223,7 @@ def test_autostart_install_status_uninstall_macos_windows_linux_mocked(tmp_path:
             name="win-auto",
             platform_override="windows",
             home=fake_home,
+            winreg_get_fn=_win_get,
             winreg_delete_fn=_win_del,
         )
     )

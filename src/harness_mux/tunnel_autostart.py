@@ -271,7 +271,10 @@ def _winreg_set_run_value(value_name: str, command: str) -> None:
 
 
 def _winreg_get_run_value(value_name: str) -> str | None:
-    import winreg
+    try:
+        import winreg
+    except ImportError:
+        return None
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH, 0, winreg.KEY_READ) as key:
