@@ -14,6 +14,7 @@ import time
 import pytest
 
 from harness_mux import cli, inbox, presence, rpc, runtime
+from harness_mux.harnesses import base as harness_base
 from harness_mux.inbox import InboxDoorbell, InboxStore, doorbell_prefix, poke_doorbells
 from harness_mux.state import FileLock, atomic_json, key
 from harness_mux.tasks import Tasks
@@ -121,7 +122,13 @@ def test_gc_bus_only_keeps_task_records_when_roots_share_a_directory(isolated_bu
     state = bus
     if symlink:
         state = tmp_path / "state-alias"
-        state.symlink_to(bus, target_is_directory=True)
+        try:
+            state.symlink_to(bus, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                harness_base.create_skill_link(state, bus)
+            else:
+                raise
     atomic_json(bus / "receipts/task.json", {"state": "succeeded"})
     atomic_json(bus / "receipts/bus.json", {"state": "succeeded", "storage": "bus"})
     atomic_json(bus / "commits/cmt-task.json", {"committed": True})
@@ -136,7 +143,20 @@ def test_gc_bus_only_keeps_task_records_when_roots_share_a_directory(isolated_bu
 def test_explicit_layer2_directory_never_resolves_codex_home(isolated_bus, tmp_path, capsys, monkeypatch, directory_flag):
     _, _, bus = isolated_bus
     loop = tmp_path / "codex-loop"
-    loop.symlink_to(loop.name, target_is_directory=True)
+    try:
+        loop.symlink_to(loop.name, target_is_directory=True)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            real_resolve = Path.resolve
+
+            def guard_resolve(self, strict=False):
+                if self == loop:
+                    raise RuntimeError("Symlink loop")
+                return real_resolve(self, strict=strict)
+
+            monkeypatch.setattr(Path, "resolve", guard_resolve)
+        else:
+            raise
     monkeypatch.setenv("CODEX_HOME", str(loop))
     if directory_flag == "HMUX_BUS_DIR":
         base = []

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.7.0-blue?style=flat-square" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/version-0.7.1-blue?style=flat-square" alt="Version 0.7.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -242,14 +242,14 @@ hmux gc --bus-only --max-age-days 14 --format text
 
 ### Option 1: Install from GitHub Release Bundles (Recommended, No `git clone` Needed)
 
-Download `harness-mux-v0.7.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.7.1-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 # Install across all 5 harnesses (Codex, Claude, Gemini/AGY, DSH, Pi)
 python scripts/install.py --target all --external-home ~/.gemini/config
 ```
 
-Need only the CLI package? Download the wheel from Releases and run `python -m pip install harness_mux-0.7.0-py3-none-any.whl`.
+Need only the CLI package? Download the wheel from Releases and run `python -m pip install harness_mux-0.7.1-py3-none-any.whl`.
 
 ### Option 2: Install from Source Checkout
 
@@ -282,7 +282,7 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 
 - **No external server injection**: Never pushes or injects messages into Claude, Gemini/AGY, DSH, or Pi internal servers; online wakeups happen strictly via receiver-armed `wait --inbox`, and offline `mail` is 100% pull-only.
 - **No silent host config edits**: `hmux harness doctor` is strictly read-only, and `hmux harness setup` defaults to preview mode (`--apply` creates a timestamped backup with `--revert` rollback).
-- **Default Codex App preservation**: Connects to your running default Codex App Server and never stops, restarts, or replaces it.
+- **Default Codex App preservation**: Connects to your running default Codex App control socket whenever reachable and never stops, restarts, or replaces it; in the default `managed` mode, starts an isolated managed server only when no control socket is exposed (switch to `app-only` to require an external control socket).
 - **No silent provider switching**: Existing threads always route via their recorded provider; conflicting `--provider` flags abort before delivery.
 - **No auto-approval of unknown native requests**: Unknown server-to-client requests remain unanswered and surface accurately as `waitingForInput`.
 - **Mandatory `--external` attribution**: External mutations require `--as` or `--sender` and prefix outbound Codex messages with origin metadata.
@@ -299,6 +299,7 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 - [docs/messaging.md](docs/messaging.md): Layer 2 reference (`mail`, `inbox`, `wait --inbox`, `gc`, `config`)
 - [docs/usage.md](docs/usage.md): Full Layer 1 + Layer 2 CLI reference (thread lifecycle, send modes, `--reply-to`, multiplexed `wait`)
 - [docs/multi-node.md](docs/multi-node.md): Multi-node SSH, heterogeneous Linux/macOS/Windows interop, and optional shared `busDir` guide
+- [docs/windows.md](docs/windows.md): Windows platform guide (standalone managed server, Desktop `stdio://` behavior, dual-instance coexistence & Layer 2 communication, troubleshooting)
 - [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ### Test Suite & Exit Codes

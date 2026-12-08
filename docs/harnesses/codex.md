@@ -28,7 +28,7 @@ hmux harness setup codex --apply
 
 ## 3. Codex-Specific Notes
 
-- **Default provider routing mode (`v0.7.0`)**: by default (`app-only`), `hmux` connects only to the Codex App control socket and never starts a duplicate default daemon. On headless hosts without Codex App, run `hmux config set --default-provider-mode auto`; on Windows desktop hosts whose Codex App does not expose `app-server-control.sock`, run `hmux config set --default-provider-mode managed` to allow an isolated managed default server. External Codex App processes are still never stopped by `hmux server stop`.
+- **Default provider routing mode**: `defaultProviderMode` supports two modes — `managed` *(default)* (connects to `app-server-control.sock` whenever reachable, otherwise automatically hosts an isolated managed default server, unblocking Windows Desktop `stdio://` and headless hosts) and `app-only` (strictly requires an external control socket; legacy `auto` normalizes to `managed`). External Codex App processes are never stopped by `hmux server stop`. See [Windows Platform Guide](../windows.md) for Windows-specific usage and Desktop coexistence.
 - **Strict provider routing**: existing threads are always routed to the provider recorded in thread metadata; passing a conflicting `--provider` fails fast before delivery.
 - **Standalone `codex-delegation`**: if you also use Codex's native subagent division templates (`$CODEX_HOME/codex-delegation/division.md`), install the standalone skill separately:
   ```bash

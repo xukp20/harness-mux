@@ -280,8 +280,9 @@ def parser():
     cfg_set.add_argument("--doorbell-mode", choices=DOORBELL_MODES)
     cfg_set.add_argument(
         "--default-provider-mode",
-        choices=DEFAULT_PROVIDER_MODES,
-        help="Default Codex provider routing when App control socket is unavailable (app-only, auto, managed)",
+        choices=("managed", "app-only", "auto"),
+        metavar="{managed,app-only}",
+        help="Default Codex provider routing when App control socket is unavailable (managed [default], app-only)",
     )
     cfg_unset = cfg.add_parser("unset")
     cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", help="Remove configured stateDir")
@@ -290,7 +291,7 @@ def parser():
     cfg_unset.add_argument("--node-id", dest="unset_node_id", action="store_true", help="Remove configured nodeId")
     cfg_unset.add_argument("--socket-dir", action="store_true")
     cfg_unset.add_argument("--doorbell-mode", action="store_true")
-    cfg_unset.add_argument("--default-provider-mode", action="store_true", help="Reset defaultProviderMode to app-only")
+    cfg_unset.add_argument("--default-provider-mode", action="store_true", help="Reset defaultProviderMode to managed")
     harness_commands.add_parsers(commands)
 
     q = commands.add_parser("reply")

@@ -40,6 +40,12 @@ FILES = (
     "docs/messaging.md",
     "docs/architecture.md",
     "docs/multi-node.md",
+    "docs/windows.md",
+    "docs/zh-CN/usage.md",
+    "docs/zh-CN/messaging.md",
+    "docs/zh-CN/architecture.md",
+    "docs/zh-CN/multi-node.md",
+    "docs/zh-CN/windows.md",
     "scripts/run.py",
     "scripts/install.py",
 )

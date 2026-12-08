@@ -31,18 +31,17 @@ List, find, read and wait do not start inference. Titles resolve by exact match 
 
 Existing threads route through the provider recorded in their metadata (and, when both the Codex App and an owned managed server exist for the default provider, to the specific instance that currently loads that thread). An explicit conflicting `--provider` fails before delivery. Create and fork may select a target provider. Sending, creating and resuming ensure the selected provider's service automatically.
 
-By default (`defaultProviderMode = app-only`), the default provider connects only to the Codex App control socket and reports an error if it is unavailable. For headless servers or desktop setups whose Codex App does not expose `app-server-control.sock`, configure `defaultProviderMode` (or `HMUX_DEFAULT_PROVIDER_MODE`):
+By default (`defaultProviderMode = managed`), the default provider connects to the Codex App control socket whenever reachable and automatically starts an isolated managed default server when no control socket is exposed (for example on Windows Codex Desktop, which uses a private `stdio://` child, or on headless servers). To require an external control socket and refuse managed fallback, switch to `app-only` (legacy `auto` remains accepted as an alias for `managed` in `v0.x`):
 
 ```bash
-# Auto-start a managed default server only when no external Codex App/app-server process is running
-hmux config set --default-provider-mode auto
+# Require an external App control socket (never start a managed default server)
+hmux config set --default-provider-mode app-only
 
-# Explicitly allow an isolated managed default server alongside a desktop App without a control socket
-hmux config set --default-provider-mode managed
-
-# Return to strict App-only default routing
+# Restore default managed fallback (App-first, managed fallback when no control socket is exposed)
 hmux config unset --default-provider-mode
 ```
+
+See [windows.md](windows.md) for Windows-specific behavior, dual-instance coexistence with Codex Desktop, and troubleshooting.
 
 Other providers have at most one tool-managed service per local provider ID.
 

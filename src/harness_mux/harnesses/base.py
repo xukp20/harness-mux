@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sysconfig
@@ -43,11 +44,46 @@ def executable_paths(name: str) -> list[Path]:
     return paths
 
 
-def package_version(binary: Path, names: tuple[str, ...]) -> str | None:
-    for parent in binary.resolve().parents:
+_SHIM_NODE_MODULES_RE = re.compile(
+    r"""(?:%dp0%|%~dp0|\$basedir)[\\/]+([^\s"'`]*node_modules[\\/]+[^\s"'`]+)""",
+    re.IGNORECASE,
+)
+
+
+def _version_from_parents(path: Path, names: tuple[str, ...]) -> str | None:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    for parent in resolved.parents:
         metadata = read_metadata(parent / "package.json")
         if metadata.get("name") in names and isinstance(metadata.get("version"), str):
             return metadata["version"]
+    return None
+
+
+def package_version(binary: Path, names: tuple[str, ...]) -> str | None:
+    version = _version_from_parents(binary, names)
+    if version is not None:
+        return version
+    # Windows npm/pnpm/yarn global bins are text wrapper shims (.CMD/.ps1/sh), not symlinks.
+    if binary.suffix.lower() in {".cmd", ".bat", ".ps1", ""}:
+        try:
+            st = binary.stat()
+            if st.st_size <= 65536:
+                text = binary.read_bytes()[:8192].decode("utf-8", errors="ignore")
+                for match in _SHIM_NODE_MODULES_RE.finditer(text):
+                    rel = match.group(1).replace("\\", "/")
+                    candidate = binary.parent / Path(rel)
+                    version = _version_from_parents(candidate, names)
+                    if version is not None:
+                        return version
+        except OSError:
+            pass
+        for pkg in names:
+            metadata = read_metadata(binary.parent.joinpath("node_modules", *pkg.split("/"), "package.json"))
+            if metadata.get("name") == pkg and isinstance(metadata.get("version"), str):
+                return metadata["version"]
     return None
 
 
@@ -104,11 +140,12 @@ def create_skill_link(link: Path, target: Path) -> None:
         # environment variables so PowerShell never misparses `&`, spaces, or quotes.
         env = {**os.environ, "HMUX_LINK_SRC": str(link), "HMUX_LINK_DST": str(target.resolve())}
         ps = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+        win_kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if hasattr(subprocess, "CREATE_NO_WINDOW") else {}
         if ps:
             result = subprocess.run(
                 [ps, "-NoProfile", "-NonInteractive", "-Command",
                  "New-Item -ItemType Junction -Path $env:HMUX_LINK_SRC -Target $env:HMUX_LINK_DST | Out-Null"],
-                env=env, capture_output=True, text=True,
+                env=env, capture_output=True, text=True, **win_kwargs,
             )
             if result.returncode == 0:
                 return
@@ -118,7 +155,7 @@ def create_skill_link(link: Path, target: Path) -> None:
                 raise OSError(f"Cannot create Windows junction with cmd.exe metacharacters in path: {link}")
         result = subprocess.run(
             ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, **win_kwargs,
         )
         if result.returncode:
             raise OSError(f"Cannot create skill symlink or junction: {link}")

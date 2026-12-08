@@ -58,6 +58,7 @@ _FILE_ALL_ACCESS = 0x001F01FF
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
+_TOKEN_ELEVATION = 20
 _ERROR_SUCCESS = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -225,6 +226,41 @@ def _sid_ptr_to_string(advapi32, kernel32, sid_ptr: ctypes.c_void_p) -> str:
             kernel32.LocalFree(str_ptr)
 
 
+def windows_is_elevated() -> bool | None:
+    """Return True if running with an elevated (Admin) Windows token, False if standard, None on non-Windows/error."""
+    if not _is_windows():
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _TOKEN_ELEVATION_STRUCT(ctypes.Structure):
+            _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+        advapi32, kernel32 = _win32_apis()
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)
+        ):
+            return None
+        try:
+            elevation = _TOKEN_ELEVATION_STRUCT()
+            returned = wintypes.DWORD(0)
+            ok = advapi32.GetTokenInformation(
+                token,
+                _TOKEN_ELEVATION,
+                ctypes.byref(elevation),
+                ctypes.sizeof(elevation),
+                ctypes.byref(returned),
+            )
+            if not ok or returned.value < ctypes.sizeof(elevation):
+                return None
+            return bool(elevation.TokenIsElevated)
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return None
+
+
 def _windows_current_user_sid() -> str:
     """Return the current Windows user SID via Win32 token API (fallback: whoami)."""
     try:
@@ -256,11 +292,15 @@ def _windows_current_user_sid() -> str:
         finally:
             kernel32.CloseHandle(token)
     except Exception:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         identity = subprocess.run(
             ["whoami", "/user", "/fo", "csv", "/nh"],
             capture_output=True,
             text=True,
             check=True,
+            **kwargs,
         )
         return next(csv.reader(identity.stdout.strip().splitlines()))[-1]
 

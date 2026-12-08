@@ -160,7 +160,7 @@ class Tasks:
             try:
                 await self.catalogs()
             except RuntimeFailure:
-                if provider or getattr(self.runtime, "default_provider_mode", "app-only") != "app-only":
+                if provider or getattr(self.runtime, "default_provider_mode", "managed") != "app-only":
                     await self.runtime.endpoint(provider or None, start=True)
         if name:
             row = select_name(await self.list(), name)
@@ -393,8 +393,11 @@ class Tasks:
         if model or effort:
             raise RuntimeFailure("Native queue uses the thread model; change it in an idle start/resume first")
         command = [ep.binary, "queue", "--remote", "unix://"+ep.socket, "--thread", row["id"], "--message", message]
+        spawn_kwargs = {}
+        if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            spawn_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         process = await asyncio.create_subprocess_exec(*command, env={**os.environ, "CODEX_HOME": str(self.runtime.home)},
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **spawn_kwargs)
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
         except asyncio.TimeoutError:

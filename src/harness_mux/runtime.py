@@ -24,6 +24,7 @@ from .socket_acl import (
     SocketAclError,
     ensure_private_socket_directory,
     inspect_socket_directory,
+    windows_is_elevated,
 )
 from .state import atomic_json, detect_network_fs, key, locked, private_dir, read_json
 from .transport import Rpc, RpcError, TransportError
@@ -100,6 +101,108 @@ def _is_windows_script_wrapper(path: Path) -> bool:
     return path.suffix.lower() in {".cmd", ".bat", ".ps1"}
 
 
+def _parse_package_version_tuple(name: str) -> tuple[int, ...]:
+    match = re.search(r"_(\d+(?:\.\d+)+)_", name)
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _discover_windows_store_codex() -> Path | None:
+    """Locate Microsoft Store MSIX Codex Desktop's bundled codex.exe without listing restricted WindowsApps."""
+    candidates: list[tuple[tuple[int, ...], float, Path]] = []
+    try:
+        import winreg
+
+        reg_path = (
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+            r"\CurrentVersion\AppModel\Repository\Packages"
+        )
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as root_key:
+            index = 0
+            while True:
+                try:
+                    subkey_name = winreg.EnumKey(root_key, index)
+                except OSError:
+                    break
+                index += 1
+                if not subkey_name.casefold().startswith("openai.codex_"):
+                    continue
+                try:
+                    with winreg.OpenKey(root_key, subkey_name) as pkg_key:
+                        root_folder, _ = winreg.QueryValueEx(pkg_key, "PackageRootFolder")
+                except OSError:
+                    continue
+                if not isinstance(root_folder, str) or not root_folder:
+                    continue
+                pkg_root = Path(root_folder)
+                for rel in (("app", "resources", "codex.exe"), ("resources", "codex.exe")):
+                    exe = pkg_root.joinpath(*rel)
+                    try:
+                        if exe.is_file():
+                            candidates.append((_parse_package_version_tuple(subkey_name), exe.stat().st_mtime, exe))
+                            break
+                    except OSError:
+                        continue
+    except (ImportError, OSError):
+        pass
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
+    program_files = os.environ.get("ProgramFiles")
+    if program_files:
+        try:
+            winapps = Path(program_files) / "WindowsApps"
+            hits = sorted(
+                winapps.glob("OpenAI.Codex_*/app/resources/codex.exe"),
+                key=lambda p: (_parse_package_version_tuple(p.parents[2].name), p.stat().st_mtime),
+                reverse=True,
+            )
+            if hits:
+                return hits[0]
+        except OSError:
+            pass
+    return None
+
+
+def _read_file_tail(path: Path, max_bytes: int = 512) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            return handle.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _discover_windows_binary(home: Path | None = None) -> Path | None:
+    codex_home = Path(home) if home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    daemons = sorted(
+        codex_home.glob("packages/app-server-daemon/releases/*/bin/codex.exe"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if daemons:
+        return daemons[0]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        root = Path(local_app_data)
+        desktop_root = root / "OpenAI" / "Codex"
+        found_app = sorted(
+            (
+                p
+                for p in root.glob("OpenAI/Codex/**/codex.exe")
+                if p.parent != desktop_root and not Runtime._is_desktop_app_exe(str(p))
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if found_app:
+            return found_app[0]
+    return _discover_windows_store_codex()
+
+
 def discover_binary(explicit: str | None = None, *, home: Path | None = None) -> str:
     candidate = explicit or env_get("HMUX_CODEX_BINARY")
     if candidate:
@@ -111,18 +214,17 @@ def discover_binary(explicit: str | None = None, *, home: Path | None = None) ->
             native = _resolve_windows_native_codex(found_path.absolute())
             if native is not None:
                 return str(native)
+            if _is_windows_script_wrapper(found_path):
+                raise RuntimeFailure(
+                    f"Configured Codex binary is a Windows script wrapper ({found_path.absolute()}) whose native "
+                    f"codex.exe could not be located; pass --binary or HMUX_CODEX_BINARY pointing to native codex.exe"
+                )
         return str(found_path.absolute())
     # Prefer the App's actual bundled native daemon on Windows over an older PATH CLI.
     if os.name == "nt":
-        codex_home = Path(home) if home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        daemons = sorted(codex_home.glob("packages/app-server-daemon/releases/*/bin/codex.exe"),
-                         key=lambda p: p.stat().st_mtime, reverse=True)
-        if daemons:
-            return str(daemons[0])
-        root = Path(os.environ.get("LOCALAPPDATA", ""))
-        found_app = sorted(root.glob("OpenAI/Codex/**/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if found_app:
-            return str(found_app[0])
+        win_codex = _discover_windows_binary(home=home)
+        if win_codex is not None:
+            return str(win_codex)
     found = shutil.which("codex")
     if not found:
         raise RuntimeFailure("Codex binary unavailable; use --binary or HMUX_CODEX_BINARY")
@@ -191,7 +293,7 @@ class Runtime:
         self.default_provider_mode = (
             validate_default_provider_mode(default_provider_mode)
             if default_provider_mode is not None
-            else resolved.get("defaultProviderMode", "app-only")
+            else resolved.get("defaultProviderMode", "managed")
         )
         # Keep the machine-local path compatible with existing senders and waiters.
         user = str(os.getuid() if hasattr(os, "getuid") else Path.home())
@@ -317,8 +419,25 @@ class Runtime:
         return identities
 
     @staticmethod
-    def _is_app_server_cmdline(cmdline: list[str]) -> bool:
-        """True when argv's actual subcommand is `app-server` (not `app-server proxy` or `exec app-server`)."""
+    def _normalize_unix_socket_path(raw: str) -> str:
+        value = raw[len("unix://"):] if raw.lower().startswith("unix://") else raw
+        if os.name == "nt" and len(value) >= 3 and value[0] == "/" and value[2] == ":":
+            value = value[1:]
+        if not value:
+            return ""
+        try:
+            resolved = os.path.realpath(value)
+        except OSError:
+            resolved = os.path.normpath(value)
+        return os.path.normcase(resolved)
+
+    @classmethod
+    def _classify_app_server_cmdline(cls, cmdline: list[str]) -> tuple[str | None, str | None]:
+        """Classify an `app-server` process as ('unix'|'ws'|'stdio', normalized_socket_or_None).
+
+        Returns ``(None, None)`` when argv is not an actual `app-server` server process
+        (for example `app-server proxy`, `app-server daemon ...`, or `exec app-server`).
+        """
         opts_with_value = {"-c", "--config", "-p", "--profile", "-m", "--model", "-C", "--cd"}
         idx = 1
         while idx < len(cmdline):
@@ -329,11 +448,48 @@ class Runtime:
             if token.startswith("-"):
                 idx += 1
                 continue
-            if token == "app-server":
-                nxt = cmdline[idx + 1] if idx + 1 < len(cmdline) else None
-                return nxt != "proxy"
-            return False
-        return False
+            if token != "app-server":
+                return None, None
+            rest = cmdline[idx + 1:]
+            if rest and rest[0] in {"proxy", "daemon", "generate-ts", "generate-json-schema", "help"}:
+                return None, None
+            transport = "stdio"
+            sock_path: str | None = None
+            j = 0
+            while j < len(rest):
+                arg = rest[j]
+                listen_val: str | None = None
+                if arg == "--listen" and j + 1 < len(rest):
+                    listen_val = rest[j + 1]
+                    j += 2
+                elif arg.startswith("--listen="):
+                    listen_val = arg.split("=", 1)[1]
+                    j += 1
+                elif arg == "--managed-daemon":
+                    transport = "unix"
+                    j += 1
+                else:
+                    j += 1
+                    continue
+                if listen_val is not None:
+                    lower = listen_val.lower()
+                    if lower.startswith("unix://"):
+                        transport = "unix"
+                        suffix = listen_val[len("unix://"):]
+                        sock_path = cls._normalize_unix_socket_path(listen_val) if suffix else None
+                    elif lower.startswith(("ws://", "wss://")):
+                        transport = "ws"
+                        sock_path = None
+                    elif lower.startswith("stdio://"):
+                        transport = "stdio"
+                        sock_path = None
+            return transport, sock_path
+        return None, None
+
+    @classmethod
+    def _is_app_server_cmdline(cls, cmdline: list[str]) -> bool:
+        """True when argv's actual subcommand is `app-server` (not `app-server proxy` or `exec app-server`)."""
+        return cls._classify_app_server_cmdline(cmdline)[0] is not None
 
     @staticmethod
     def _is_desktop_app_exe(exe_path: str) -> bool:
@@ -342,16 +498,23 @@ class Runtime:
             return True
         if norm.endswith("/openai/codex/codex.exe"):
             return True
-        if "/windowsapps/openai.codex" in norm and norm.endswith("/codex.exe"):
-            return True
+        parts = [part for part in norm.split("/") if part]
+        for idx, part in enumerate(parts[:-1]):
+            if part == "windowsapps" and parts[idx + 1].startswith("openai.codex_"):
+                leaf = parts[-1]
+                middle = parts[idx + 2 : -1]
+                if leaf == "chatgpt.exe":
+                    return True
+                if leaf == "codex.exe" and "resources" not in middle and "bin" not in middle:
+                    return True
         return False
 
     def _detect_external_codex_app(self) -> tuple[list[dict], bool]:
         """Detect visible external Codex App / app-server processes for this user & home.
 
-        Returns ``(matches, certain)``. If process enumeration fails or a candidate
-        Codex process cannot be inspected (e.g. AccessDenied on cmdline), ``certain``
-        is ``False`` so ``auto`` mode refuses to silently start a duplicate daemon.
+        Returns ``(matches, certain)``. Each match records ``pid``, ``kind``
+        (``unix-daemon`` | ``stdio-desktop`` | ``ws-server`` | ``desktop-app``),
+        ``name``, and optional normalized ``socket`` path.
         """
         owned = self._owned_managed_identities()
         my_pid = os.getpid()
@@ -398,21 +561,56 @@ class Runtime:
                 if cmdline is None:
                     certain = False
                     continue
-                is_app_server = self._is_app_server_cmdline(cmdline)
+                transport, sock_path = self._classify_app_server_cmdline(cmdline)
+                is_app_server = transport is not None
                 is_desktop = bool(exe and self._is_desktop_app_exe(exe)) and not is_app_server
+                if is_desktop and any(arg.startswith("--type=") for arg in cmdline[1:]):
+                    # Skip Electron renderer/gpu/utility/crashpad child helpers.
+                    continue
                 if not (is_app_server or is_desktop):
                     continue
-                # Skip only when we can affirmatively confirm a different CODEX_HOME.
+                target_sock = self._normalize_unix_socket_path(self.app_socket)
+                proc_env: dict[str, str] | None = None
                 try:
-                    proc_home = proc.environ().get("CODEX_HOME")
-                    if proc_home and Path(proc_home).expanduser().resolve() != self.home:
-                        continue
+                    proc_env = proc.environ()
                 except (psutil.Error, OSError, RuntimeError):
-                    pass
+                    proc_env = None
+                proc_home_raw = proc_env.get("CODEX_HOME") if isinstance(proc_env, dict) else None
+                proc_home_path: Path | None = None
+                if proc_home_raw:
+                    try:
+                        proc_home_path = Path(proc_home_raw).expanduser().resolve()
+                    except OSError:
+                        proc_home_path = None
+                if is_app_server and transport == "unix":
+                    if sock_path is not None:
+                        # Explicit --listen path is authoritative even if CODEX_HOME differs.
+                        if sock_path != target_sock and proc_home_path is not None and proc_home_path != self.home:
+                            continue
+                    elif proc_env is not None:
+                        eff_home = proc_home_path if proc_home_path is not None else (Path.home() / ".codex").resolve()
+                        sock_path = self._normalize_unix_socket_path(
+                            str(eff_home / "app-server-control" / "app-server-control.sock")
+                        )
+                        if eff_home != self.home and sock_path != target_sock:
+                            continue
+                else:
+                    # Skip only when we can affirmatively confirm a different CODEX_HOME.
+                    if proc_home_path is not None and proc_home_path != self.home:
+                        continue
+                if is_app_server:
+                    kind = (
+                        "unix-daemon" if transport == "unix"
+                        else "ws-server" if transport == "ws"
+                        else "stdio-desktop"
+                    )
+                else:
+                    kind = "desktop-app"
                 matches.append({
                     "pid": pid,
-                    "kind": "app-server" if is_app_server else "desktop-app",
+                    "kind": kind,
                     "name": info.get("name") or exe_base or cmd_base,
+                    "socket": sock_path,
                 })
             except psutil.NoSuchProcess:
                 continue
@@ -421,6 +619,22 @@ class Runtime:
             except (psutil.Error, OSError):
                 certain = False
         return matches, certain
+
+    def _conflicting_app_socket_daemons(self) -> list[dict]:
+        """Return external unix-daemon processes bound to `self.app_socket`."""
+        matches, _ = self._detect_external_codex_app()
+        target_sock = self._normalize_unix_socket_path(self.app_socket)
+        os_default_sock = self._normalize_unix_socket_path(
+            str((Path.home() / ".codex").resolve() / "app-server-control" / "app-server-control.sock")
+        )
+        conflicts: list[dict] = []
+        for item in matches:
+            if item.get("kind") != "unix-daemon":
+                continue
+            sock = item.get("socket")
+            if (sock is None and target_sock == os_default_sock) or (sock and sock == target_sock):
+                conflicts.append(item)
+        return conflicts
 
     async def loaded_threads(self, ep: Endpoint) -> set[str]:
         """Return all loaded thread IDs on ``ep``, paging through ``thread/loaded/list``."""
@@ -576,21 +790,28 @@ class Runtime:
                     return previous.endpoint
             if not start:
                 raise RuntimeFailure(f"No running local server for {provider}")
-            if is_default and self.default_provider_mode == "auto":
-                external, certain = self._detect_external_codex_app()
-                if not certain:
-                    raise RuntimeFailure(
-                        f"Default App endpoint unavailable for {provider}, and process inspection was incomplete; "
-                        f"reconnect the App or run 'hmux config set --default-provider-mode managed' to start an isolated managed server"
+            if is_default:
+                conflicts = self._conflicting_app_socket_daemons()
+                if conflicts:
+                    pids = ", ".join(str(item["pid"]) for item in conflicts[:4])
+                    hint = (
+                        " (running in an elevated Administrator terminal; re-run from a standard non-elevated terminal)"
+                        if windows_is_elevated() is True
+                        else " (check socket permissions, non-elevated terminal on Windows, or restart the daemon)"
                     )
-                if external:
-                    pids = ", ".join(str(item["pid"]) for item in external[:4])
                     raise RuntimeFailure(
-                        f"Default App endpoint unavailable for {provider}, and external Codex process(es) (PID {pids}) "
-                        f"are running without exposing {self.app_socket}. Reconnect the App or run "
-                        f"'hmux config set --default-provider-mode managed' to start an isolated managed server"
+                        f"Default App control socket {self.app_socket} is unreachable even though external unix daemon "
+                        f"PID {pids} is running for {provider}{hint}"
                     )
             sock = str(self.run/(key(provider)[:12]+".sock"))
+            same_as_app_socket = (
+                self._normalize_unix_socket_path(sock) == self._normalize_unix_socket_path(self.app_socket)
+            )
+            if same_as_app_socket:
+                raise RuntimeFailure(
+                    f"Refusing to start or overwrite managed socket {sock}: path matches configured App control "
+                    f"socket {self.app_socket}"
+                )
             # A restored/missing record must not make an existing socket our process.
             try:
                 existing = await self._probe(Endpoint(provider, sock, self.binary))
@@ -615,14 +836,23 @@ class Runtime:
                 process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
             try:
                 created = psutil.Process(process.pid).create_time()
-                version = subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+                ver_kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else {}
+                version = subprocess.run(
+                    [self.binary, "--version"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                    **ver_kwargs,
+                ).stdout.strip()
                 ep = Endpoint(provider, sock, self.binary, True, process.pid, version)
                 record = {**asdict(ep), "created": created, "log": str(log_path)}
                 atomic_json(self.record_path(provider), record)
                 deadline = time.monotonic()+30
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
-                        raise RuntimeFailure(f"Native server exited ({process.returncode}); inspect {log_path}")
+                        extra = ""
+                        tail = _read_file_tail(log_path, 512)
+                        if "non-elevated" in tail.lower():
+                            extra = " (re-run from a non-elevated standard user terminal)"
+                        raise RuntimeFailure(f"Native server exited ({process.returncode}); inspect {log_path}{extra}")
                     try:
                         return await self._probe(ep)
                     except (TransportError, RpcError, OSError):
@@ -639,8 +869,48 @@ class Runtime:
                         process.kill()
                     await asyncio.to_thread(process.wait)
                 self.record_path(provider).unlink(missing_ok=True)
-                Path(sock).unlink(missing_ok=True)
+                if not same_as_app_socket:
+                    Path(sock).unlink(missing_ok=True)
                 raise
+
+    def _app_only_unavailable_error(self, provider: str, app_error: Exception | None) -> RuntimeFailure:
+        err_text = str(app_error or "").strip()
+        is_elevated = windows_is_elevated() is True or "non-elevated" in err_text.lower()
+        elev_note = (
+            " Native codex.exe rejects elevated (Administrator) terminals; re-run from a standard non-elevated terminal."
+            if is_elevated
+            else ""
+        )
+        try:
+            sock_exists: bool | None = Path(self.app_socket).exists()
+            inspect_err: OSError | None = None
+        except OSError as exc:
+            sock_exists = None
+            inspect_err = exc
+        if sock_exists is True:
+            detail = f" ({err_text})" if err_text else ""
+            return RuntimeFailure(
+                f"Default App endpoint {self.app_socket} exists on disk but is unreachable for {provider} "
+                f"(defaultProviderMode=app-only){detail}.{elev_note} Check whether the control daemon is running "
+                f"or switch to 'hmux config set --default-provider-mode managed'"
+            )
+        if sock_exists is None:
+            detail = f" ({inspect_err})" if inspect_err else ""
+            return RuntimeFailure(
+                f"Default App endpoint {self.app_socket} could not be inspected for {provider} "
+                f"(defaultProviderMode=app-only){detail}.{elev_note}"
+            )
+        if os.name == "nt":
+            return RuntimeFailure(
+                f"Default App endpoint unavailable for {provider} (defaultProviderMode=app-only). "
+                f"Windows Codex Desktop uses a private stdio:// child and does not expose {self.app_socket}; "
+                f"run 'hmux config set --default-provider-mode managed' (default) or start "
+                f"'codex app-server daemon start'{elev_note}"
+            )
+        return RuntimeFailure(
+            f"Default App endpoint unavailable for {provider} (defaultProviderMode=app-only); "
+            f"connect the App control daemon or run 'hmux config set --default-provider-mode managed'{elev_note}"
+        )
 
     async def endpoint(self, provider: str | None = None, *, start: bool = True) -> Endpoint:
         # Always probe the running App when needed, without clobbering configured_default_provider.
@@ -658,13 +928,15 @@ class Runtime:
             return app_ep
 
         is_default = effective_provider == self.configured_default_provider
-        if is_default and app_ep is None:
+        if is_default:
             if self.default_provider_mode == "app-only":
-                raise RuntimeFailure(
-                    f"Default App endpoint unavailable for {effective_provider}; reconnect the App, "
-                    f"or configure 'hmux config set --default-provider-mode auto' (headless/no App) "
-                    f"or 'managed' (isolated server alongside an App without a control socket)"
-                ) from app_error
+                if app_ep is not None:
+                    raise RuntimeFailure(
+                        f"Default App endpoint is serving provider {app_ep.provider!r}, not configured default "
+                        f"{effective_provider!r} (defaultProviderMode=app-only); switch the App provider or run "
+                        f"'hmux config set --default-provider-mode managed'"
+                    )
+                raise self._app_only_unavailable_error(effective_provider, app_error) from app_error
             return await self._managed_endpoint(effective_provider, start=start, is_default=True)
 
         return await self._managed_endpoint(effective_provider, start=start, is_default=False)
@@ -693,9 +965,15 @@ class Runtime:
 
     async def endpoint_for_thread(self, provider: str, thread_id: str, *, start: bool = True) -> Endpoint:
         """Route an existing thread to the instance that actually holds it when both App and managed exist."""
-        managed_ep = await self._owned_managed_for_provider(provider)
-        if managed_ep is None:
+        if provider == self.configured_default_provider and self.default_provider_mode == "app-only":
             return await self.endpoint(provider, start=start)
+
+        managed_ep: Endpoint | None = None
+        managed_error: RuntimeFailure | None = None
+        try:
+            managed_ep = await self._owned_managed_for_provider(provider)
+        except RuntimeFailure as error:
+            managed_error = error
 
         app_ep: Endpoint | None = None
         try:
@@ -705,6 +983,18 @@ class Runtime:
         except (TransportError, RpcError, OSError):
             self._app_provider = None
             self._app_checked = True
+
+        if managed_error is not None:
+            if app_ep is not None:
+                app_loaded = await self.loaded_threads(app_ep)
+                if thread_id in app_loaded:
+                    return app_ep
+            raise managed_error
+
+        if managed_ep is None:
+            if app_ep is not None:
+                return app_ep
+            return await self.endpoint(provider, start=start)
 
         if app_ep is None:
             return managed_ep
@@ -854,8 +1144,17 @@ async def build_doctor_report(
     }
     if runtime.run_security is not None:
         out["runtimeDirectorySecurity"] = runtime.run_security
+    elevated = windows_is_elevated()
+    if elevated is not None:
+        out["elevated"] = elevated
 
     warnings: list[str] = []
+    if elevated is True:
+        warnings.append(
+            "Current Windows process is running elevated (Administrator). Native codex.exe app-server "
+            "rejects elevated tokens ('daemon connection requires non-elevated current-user tokens'); "
+            "re-run hmux from a standard non-elevated user terminal."
+        )
     if runtime.run_security is not None and not runtime.run_security.get("private", True):
         detail = runtime.run_security.get("error") or (
             f"runtimeDirectory ({runtime.run}) is not private to the current user"
@@ -892,20 +1191,58 @@ async def build_doctor_report(
                 )
         if app_row is not None and not app_row.get("reachable"):
             app_sock = Path(runtime.app_socket)
-            if not app_sock.exists():
-                mode_hint = (
-                    " Set 'hmux config set --default-provider-mode auto' (headless/no App) or 'managed' "
-                    "(isolated managed server alongside a desktop App without a control socket) if needed."
-                    if runtime.default_provider_mode == "app-only"
-                    else f" Current defaultProviderMode is '{runtime.default_provider_mode}'."
+            try:
+                app_sock_exists: bool | None = app_sock.exists()
+                app_sock_err: OSError | None = None
+            except OSError as exc:
+                app_sock_exists = None
+                app_sock_err = exc
+            if app_sock_exists is False:
+                if os.name == "nt":
+                    mode_hint = (
+                        " Switch back to 'hmux config set --default-provider-mode managed' (default) to let hmux "
+                        "host an isolated default server automatically, or start 'codex app-server daemon start'."
+                        if runtime.default_provider_mode == "app-only"
+                        else " In 'managed' mode hmux starts an isolated default server automatically when needed "
+                             "(threads created on a separate server appear in Codex Desktop after refresh/restart)."
+                    )
+                    warnings.append(
+                        f"Default Codex App control socket ({runtime.app_socket}) was not found. "
+                        f"Windows Codex Desktop uses a private stdio:// process and does not expose a local control "
+                        f"socket (or set CODEX_APP_SERVER_SOCKET).{mode_hint}"
+                    )
+                else:
+                    mode_hint = (
+                        " Run 'hmux config set --default-provider-mode managed' (default) to allow an isolated "
+                        "managed default server when no App control daemon is running."
+                        if runtime.default_provider_mode == "app-only"
+                        else " In 'managed' mode hmux starts an isolated default server automatically when needed."
+                    )
+                    warnings.append(
+                        f"Default Codex App control socket ({runtime.app_socket}) was not found. "
+                        f"Opening Codex Desktop App alone may not expose a local control socket unless its "
+                        f"control daemon is enabled (or set CODEX_APP_SERVER_SOCKET). Managed non-default "
+                        f"providers can still start independently.{mode_hint}"
+                    )
+            elif app_sock_exists is True:
+                elev_hint = (
+                    " Running elevated (Administrator) on Windows causes codex.exe to reject daemon connections."
+                    if elevated is True
+                    else " Check whether the control daemon exited (stale socket) or needs to be restarted."
                 )
                 warnings.append(
-                    f"Default Codex App control socket ({runtime.app_socket}) was not found. "
-                    f"Opening Codex Desktop App alone may not expose a local control socket unless its "
-                    f"control daemon is enabled (or set CODEX_APP_SERVER_SOCKET). Managed non-default "
-                    f"providers can still start independently.{mode_hint}"
+                    f"Default Codex App control socket ({runtime.app_socket}) exists on disk but is unreachable."
+                    f"{elev_hint}"
                 )
-            if app_sock.parent.is_dir():
+            else:
+                warnings.append(
+                    f"Default Codex App control socket ({runtime.app_socket}) could not be inspected ({app_sock_err})."
+                )
+            try:
+                parent_is_dir = app_sock.parent.is_dir()
+            except OSError:
+                parent_is_dir = False
+            if parent_is_dir:
                 app_parent_sec = inspect_socket_directory(app_sock.parent)
                 if not app_parent_sec.get("private", True):
                     principals = ", ".join(app_parent_sec.get("unexpectedPrincipals") or [])

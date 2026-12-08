@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.7.0-blue?style=flat-square" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/version-0.7.1-blue?style=flat-square" alt="Version 0.7.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -242,14 +242,14 @@ hmux gc --bus-only --max-age-days 14 --format text
 
 ### 方式一：从 GitHub Release 直接下载便携包安装（推荐，无需 `git clone`）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.7.0-bundle.tar.gz`（或 `.zip`），解压后在解压目录执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.7.1-bundle.tar.gz`（或 `.zip`），解压后在解压目录执行：
 
 ```bash
 # 一次性同步安装到全部 5 端（Codex、Claude、Gemini/AGY、DSH、Pi）
 python scripts/install.py --target all --external-home ~/.gemini/config
 ```
 
-仅需 CLI 时，下载 Release 中的 wheel 包并执行 `python -m pip install harness_mux-0.7.0-py3-none-any.whl`。
+仅需 CLI 时，下载 Release 中的 wheel 包并执行 `python -m pip install harness_mux-0.7.1-py3-none-any.whl`。
 
 ### 方式二：从源码仓库安装
 
@@ -282,7 +282,7 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 
 - **绝不向外部 Agent server 主动注入消息**：永不向 Claude、Gemini/AGY、DSH 或 Pi 内部 server 推送消息；在线唤醒只能由接收方主动挂起 `wait --inbox`，离线 `mail` 100% 拉取式零打扰。
 - **绝不静默修改宿主私有配置**：`hmux harness doctor` 纯只读，`hmux harness setup` 默认仅预览，`--apply` 必须确认并自动备份，随时支持 `--revert` 回滚。
-- **绝不重启或替换默认 Codex App**：默认官方 App 不可达时直接报错，不会另起冲突进程。
+- **绝不重启或替换默认 Codex App**：只要外部默认 Codex App 控制 socket 可达即优先复用且绝不停止、重启或替换它；默认 `managed` 模式下仅在无控制 socket 暴露时（如 Windows Desktop `stdio://` 或无头主机）自动拉起隔离托管服务（切换 `app-only` 则严格拒绝回退）。
 - **绝不静默切换 Provider**：既有 Codex 线程严格按其记录的 Provider 路由，显式传入冲突 `--provider` 会在投递前拦截。
 - **绝不自动审批未知原生请求**：未知 server-to-client 请求保持未应答并明确回报 `waitingForInput`。
 - **`--external` 写操作强制来源归属**：外部写必须显式携带 `--as` 或 `--sender`，并在发往 Codex 的正文中附加来源头。
@@ -299,6 +299,7 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 - [docs/zh-CN/messaging.md](docs/zh-CN/messaging.md)：Layer 2 完整指南（`mail`、`inbox`、`wait --inbox`、`gc`、`config`）
 - [docs/zh-CN/usage.md](docs/zh-CN/usage.md)：Layer 1 + Layer 2 全量 CLI 手册（线程生命周期、发送模式、`defaultProviderMode`、`--reply-to`、多路 `wait`）
 - [docs/zh-CN/multi-node.md](docs/zh-CN/multi-node.md)：多机 SSH、三端异构（Windows / macOS / Linux）与可选共享 `busDir` 配置指南
+- [docs/zh-CN/windows.md](docs/zh-CN/windows.md)：Windows 平台使用与协作指南（独立托管 server、Desktop `stdio://` 机制、双实例共存与双向通信、常见排查）
 - [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) · [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 
 ### 本地测试与退出码

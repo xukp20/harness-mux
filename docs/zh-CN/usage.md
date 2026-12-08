@@ -31,14 +31,17 @@ hmux read --thread THREAD_ID
 
 已有线程始终按其元数据记录的 `modelProvider` 路由，显式传入冲突 `--provider` 会在投递前失败。`create` 与 `fork` 可指定目标 provider，发送/创建/恢复时会自动确保对应托管服务就绪。
 
-### 默认 Provider 路由模式（`defaultProviderMode`，`v0.7.0`）
+### 默认 Provider 路由模式（`defaultProviderMode`）
 
-- **`app-only`（默认）**：默认 provider 仅连接正在运行的 Codex App 控制 socket；不可达时直接报错，绝不另起托管进程。
-- **`auto`**：App 控制 socket 不可达时检查本机进程；确认无外部 Codex App / `app-server` 进程在跑时自动拉起独立托管进程（适合无头服务器或纯 CLI 环境）。
-- **`managed`**：App 控制 socket 不可达时直接为默认 provider 拉起独立托管进程（适合 Windows 桌面 App 未暴露 `app-server-control.sock` 的环境）。
+无论哪种模式，只要 `app-server-control.sock` 可达都会**优先复用**：
+
+- **`managed`（默认）**：App 控制 socket 不可达时自动为默认 provider 拉起独立托管进程（仅在检测到另一个 `--listen unix://` 外部 daemon 占着目标控制 socket 却连不上时拦截防撞车）。适合 Windows 桌面端（Desktop 走私有 `stdio://`）、无头服务器与纯 CLI 环境。
+- **`app-only`**：默认 provider 仅连接外部 Codex App 控制 socket；不可达时直接报错，绝不自启托管进程（适合 SSH 远端共享 daemon 场景）。
+
+> 注：历史值 `auto` 在 `v0.x` 中仍作为 `managed` 的兼容别名接受。Windows 详细说明见 [Windows 平台指南](windows.md)。
 
 ```bash
-hmux config set --default-provider-mode auto
+hmux config set --default-provider-mode app-only
 hmux config set --default-provider-mode managed
 hmux config unset --default-provider-mode
 ```

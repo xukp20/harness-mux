@@ -12,6 +12,7 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -82,6 +83,8 @@ class _ProxyWebSocket:
                 await asyncio.wait_for(self.process.wait(), 0.2)
         if self.process.returncode not in (None, 0):
             parts.append(f"exit={self.process.returncode}")
+        if "non-elevated" in text.lower():
+            parts.append("re-run from a non-elevated standard user terminal")
         return f" ({'; '.join(parts)})" if parts else ""
 
     async def _next_event(self):
@@ -183,10 +186,14 @@ class Rpc:
             if sys.platform == "win32" or env_get("HMUX_FORCE_PROXY") == "1":
                 # The proxy translates no protocol: stdout/stdin are raw socket bytes.
                 self._connection = _ProxyWebSocket()
+                spawn_kwargs: dict[str, Any] = {}
+                if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    spawn_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
                 self._connection.process = await asyncio.wait_for(asyncio.create_subprocess_exec(
                     self.binary, "app-server", "proxy", "--sock", self.socket_path,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **spawn_kwargs,
                 ), self.timeout)
                 self._connection.start_stderr_drain()
                 await asyncio.wait_for(self._connection.handshake(), self.timeout)

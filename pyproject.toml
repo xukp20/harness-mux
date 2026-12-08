@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-mux"
-version = "0.7.0"
+version = "0.7.1"
 description = "Local multi-agent collaboration bus (inbox/mail) and provider-isolated Codex task runtime"
 requires-python = ">=3.11"
 dependencies = ["websockets>=14,<17", "wsproto>=1.2,<2", "psutil>=6,<8", "PyYAML>=6,<7"]
@@ -24,7 +24,8 @@ where = ["src"]
 "share/harness-mux/skills/codex-provider-external" = ["skills/codex-provider-external/SKILL.md"]
 "share/harness-mux/skills/codex-provider-tasks" = ["skills/codex-provider-tasks/SKILL.md"]
 "share/harness-mux/scripts" = ["scripts/run.py"]
-"share/harness-mux/docs" = ["docs/messaging.md", "docs/multi-node.md", "docs/usage.md"]
+"share/harness-mux/docs" = ["docs/architecture.md", "docs/messaging.md", "docs/multi-node.md", "docs/usage.md", "docs/windows.md"]
+"share/harness-mux/docs/zh-CN" = ["docs/zh-CN/architecture.md", "docs/zh-CN/messaging.md", "docs/zh-CN/multi-node.md", "docs/zh-CN/usage.md", "docs/zh-CN/windows.md"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

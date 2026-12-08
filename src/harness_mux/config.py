@@ -96,7 +96,8 @@ def validate_state_dir(raw: str | Path, *, source_name: str = "--state-dir") -> 
 
 
 DOORBELL_MODES = ("auto", "dgram", "poll")
-DEFAULT_PROVIDER_MODES = ("app-only", "auto", "managed")
+DEFAULT_PROVIDER_MODES = ("managed", "app-only")
+_DEFAULT_PROVIDER_MODE_ALIASES = {"auto": "managed"}
 
 
 def validate_doorbell_mode(mode: str) -> str:
@@ -106,9 +107,12 @@ def validate_doorbell_mode(mode: str) -> str:
 
 
 def validate_default_provider_mode(mode: str) -> str:
-    if not isinstance(mode, str) or mode not in DEFAULT_PROVIDER_MODES:
-        raise ConfigUsageError("defaultProviderMode must be app-only, auto, or managed")
-    return mode
+    if not isinstance(mode, str):
+        raise ConfigUsageError("defaultProviderMode must be managed or app-only")
+    normalized = _DEFAULT_PROVIDER_MODE_ALIASES.get(mode, mode)
+    if normalized not in DEFAULT_PROVIDER_MODES:
+        raise ConfigUsageError("defaultProviderMode must be managed or app-only")
+    return normalized
 
 
 def socket_directory(raw: str | Path) -> Path:
@@ -599,7 +603,7 @@ def resolve_state_dir(
         except ConfigError:
             pass
 
-    effective_default_provider_mode = "app-only"
+    effective_default_provider_mode = "managed"
     if not bus_only or inspect_config:
         env_dpm = env_get("HMUX_DEFAULT_PROVIDER_MODE")
         if env_dpm is not None:
@@ -659,5 +663,5 @@ def format_config_text(result: dict) -> str:
         lines.append(f"configuredNodes: {result['nodeCount']}")
     lines.append(f"socketDir: {result.get('effectiveSocketDir') or '(auto)'}")
     lines.append(f"doorbellMode: {result['doorbellMode']}")
-    lines.append(f"defaultProviderMode: {result.get('defaultProviderMode', 'app-only')}")
+    lines.append(f"defaultProviderMode: {result.get('defaultProviderMode', 'managed')}")
     return "\n".join(lines)

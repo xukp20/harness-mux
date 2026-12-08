@@ -9,8 +9,18 @@ import pytest
 from yaml import compose
 
 from harness_mux import cli, presence
-from harness_mux.harnesses import dsh
+from harness_mux.harnesses import base as harness_base, dsh
 from harness_mux.harnesses.setup import BACKUP_DIR
+
+
+def _dir_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            harness_base.create_skill_link(link, target)
+            return
+        raise
 
 
 @pytest.fixture
@@ -173,7 +183,7 @@ def test_pi_doctor_detects_installed_version_and_physical_bus(homes, tmp_path, c
     alias = tmp_path / "bus-alias"
     bus = tmp_path / "bus"
     bus.mkdir()
-    alias.symlink_to(bus, target_is_directory=True)
+    _dir_link(alias, bus)
     result = call(capsys, "--bus-dir", str(alias), "harness", "doctor", "pi")
     assert not result["bus"]["physical"] and not result["bus"]["writable"]
     extension = result["harnesses"][0]["asyncExtensions"][0]
@@ -222,13 +232,26 @@ def test_setup_detects_and_restores_old_codex_links(homes, capsys):
     skills.mkdir(parents=True)
     wrong = skills / "codex-provider-external"
     legacy = "../tool-sources/codex-provider-runtime/skills/codex-provider-external"
-    wrong.symlink_to(legacy, target_is_directory=True)
+    used_junction = False
+    try:
+        wrong.symlink_to(legacy, target_is_directory=True)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            legacy_dir = home / "tool-sources/codex-provider-runtime/skills/codex-provider-external"
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            harness_base.create_skill_link(wrong, legacy_dir)
+            used_junction = True
+        else:
+            raise
     row = call(capsys, "harness", "doctor", "codex")["harnesses"][0]
     assert any(skill["status"] == "wrong-harness" for skill in row["skills"])
     call(capsys, "harness", "setup", "codex", "--apply", "--yes")
-    assert not wrong.is_symlink()
+    assert not os.path.lexists(wrong)
     call(capsys, "harness", "setup", "codex", "--revert", "--apply", "--yes")
-    assert os.readlink(wrong) == legacy
+    if used_junction:
+        assert wrong.resolve() == (home / "tool-sources/codex-provider-runtime/skills/codex-provider-external").resolve()
+    else:
+        assert os.readlink(wrong) == legacy
 
 
 @pytest.mark.parametrize("external_source", [False, True])
@@ -238,7 +261,7 @@ def test_codex_setup_refuses_missing_or_external_source(homes, tmp_path, capsys,
         outside = tmp_path / "outside"
         seed_codex_sources(outside)
         (home / "tool-sources").mkdir(parents=True)
-        (home / "tool-sources/harness-mux").symlink_to(outside / "tool-sources/harness-mux", target_is_directory=True)
+        _dir_link(home / "tool-sources/harness-mux", outside / "tool-sources/harness-mux")
     preview = call(capsys, "harness", "setup", "codex")
     assert not preview["changes"] and "scripts/install.py --target codex" in preview["installHint"]
     error = call(capsys, "harness", "setup", "codex", "--apply", "--yes", code=2)
@@ -254,8 +277,14 @@ def test_pi_async_install_runs_only_on_apply_and_restores_backup(homes, capsys, 
     settings.write_text(original)
     calls = []
 
-    def fake_install(command, *, cwd, env, **_):
+    real_run = subprocess.run
+
+    def fake_install(command, *args, **kwargs):
+        if not command or command[0] != "pi":
+            return real_run(command, *args, **kwargs)
         calls.append(command)
+        env = kwargs["env"]
+        cwd = kwargs["cwd"]
         assert env["PI_CODING_AGENT_DIR"] == str(home)
         assert env["npm_config_ignore_scripts"] == "true"
         assert cwd.is_relative_to(home / BACKUP_DIR)
@@ -284,7 +313,11 @@ def test_pi_failed_install_rolls_back_links_and_settings(homes, capsys, monkeypa
     settings = home / "settings.json"
     settings.write_text('{"preserve": true}')
 
-    def fake_install(command, **_):
+    real_run = subprocess.run
+
+    def fake_install(command, *args, **kwargs):
+        if not command or command[0] != "pi":
+            return real_run(command, *args, **kwargs)
         settings.write_text('{"preserve": false}')
         (home / "npm").mkdir()
         return subprocess.CompletedProcess(command, 42)
@@ -293,3 +326,41 @@ def test_pi_failed_install_rolls_back_links_and_settings(homes, capsys, monkeypa
     assert "exit 42" in call(capsys, "harness", "setup", "pi", "--apply", "--yes", "--with-async-ext", code=1)["error"]
     assert not (home / "skills/agent-mailbox").exists() and not (home / "npm").exists()
     assert json.loads(settings.read_text()) == {"preserve": True}
+
+
+def test_windows_cmd_shim_package_version_for_scoped_and_pnpm_packages(tmp_path):
+    # Standard npm global .CMD shim (uppercase extension) with scoped package.
+    npm_bin = tmp_path / "nodejs"
+    pkg_dir = npm_bin / "node_modules" / "@openai" / "codex"
+    (pkg_dir / "bin").mkdir(parents=True)
+    (pkg_dir / "package.json").write_text('{"name":"@openai/codex","version":"0.174.0"}', encoding="utf-8")
+    (pkg_dir / "bin" / "codex.js").write_text("", encoding="utf-8")
+    cmd_shim = npm_bin / "codex.CMD"
+    cmd_shim.write_text('@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+    assert harness_base.package_version(cmd_shim, ("@openai/codex",)) == "0.174.0"
+
+    # pnpm-style nested node_modules path referenced inside a .cmd shim.
+    pnpm_bin = tmp_path / "pnpm"
+    pnpm_pkg = pnpm_bin / "global" / "5" / "node_modules" / "@google" / "gemini-cli"
+    (pnpm_pkg / "dist").mkdir(parents=True)
+    (pnpm_pkg / "package.json").write_text('{"name":"@google/gemini-cli","version":"0.25.1"}', encoding="utf-8")
+    (pnpm_pkg / "dist" / "index.js").write_text("", encoding="utf-8")
+    pnpm_shim = pnpm_bin / "gemini.cmd"
+    pnpm_shim.write_text(
+        '@ECHO off\r\nnode "%~dp0\\global\\5\\node_modules\\@google\\gemini-cli\\dist\\index.js" %*\r\n',
+        encoding="utf-8",
+    )
+    assert harness_base.package_version(pnpm_shim, ("@google/gemini-cli",)) == "0.25.1"
+
+    # PowerShell .ps1 shim referencing a scoped package entrypoint.
+    ps1_shim = npm_bin / "codex.ps1"
+    ps1_shim.write_text(
+        '& "node$exe" "$basedir/node_modules/@openai/codex/bin/codex.js" $args\r\n',
+        encoding="utf-8",
+    )
+    assert harness_base.package_version(ps1_shim, ("@openai/codex",)) == "0.174.0"
+
+    # Unresolvable / unrelated shim target must cleanly return None.
+    broken_shim = tmp_path / "broken.ps1"
+    broken_shim.write_text('& "node" "$basedir/node_modules/other/missing.js" $args\r\n', encoding="utf-8")
+    assert harness_base.package_version(broken_shim, ("@openai/codex",)) is None

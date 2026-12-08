@@ -4,6 +4,20 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.7.1] - 2026-12-08
+
+### Changed
+- Simplify `defaultProviderMode` to two canonical modes — `managed` *(new default)* and `app-only` (strict external control socket only) — while keeping `auto` as a `v0.x` backward-compatible alias normalizing to `managed`. In `managed` mode, `hmux` still prefers a reachable `app-server-control.sock` first and automatically starts an isolated default server when no control socket is exposed (unblocking Windows Codex Desktop `stdio://` setups and headless hosts out of the box), blocking only when an unreachable external `unix://` daemon holds the exact same socket path.
+
+### Fixed
+- Close two `app-only` routing bypasses (App serving a different provider than the configured default, and existing threads falling back to a leftover managed default server) and probe App and managed endpoints independently in `endpoint_for_thread` so an unreachable managed process never blocks threads loaded on a healthy Codex App.
+- Harden same-socket `unix-daemon` conflict detection using canonical `realpath` resolution and per-process home derivation (eliminating both isolated `--home` false positives and explicit cross-home `--listen unix://` false negatives), and guard managed startup/rollback against ever unlinking a path matching `app_socket`.
+- Harden Windows runtime discovery and diagnostics: detect Microsoft Store MSIX `OpenAI.Codex_*` bundled `codex.exe` via `winreg` without listing restricted `WindowsApps`, skip `%LOCALAPPDATA%\OpenAI\Codex\Codex.exe` GUI binaries and empty `LOCALAPPDATA`, reject unresolvable explicit Windows script wrappers consistently, detect Windows Administrator token elevation (`GetTokenInformation(TokenElevation)`) across `doctor` / `app-only` / proxy / early-exit failures, parse `.cmd`/`.bat`/`.ps1` npm/pnpm shims in `package_version()`, suppress child console windows (`CREATE_NO_WINDOW`), and fix non-admin Windows `WinError 1314` test failures.
+
+### Documentation
+- Add bilingual [Windows Platform Guide](docs/windows.md) / [Windows 平台指南](docs/zh-CN/windows.md) covering Desktop `stdio://` behavior, standalone managed servers, safe dual-instance coexistence and Layer 2 communication, and troubleshooting.
+- Align `README.md`, `README.zh-CN.md`, `docs/`, `docs/zh-CN/`, `skills/codex-provider-external/SKILL.md`, and bundle/wheel packaging manifests (now including `docs/zh-CN/` mirrors).
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

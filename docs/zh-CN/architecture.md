@@ -16,7 +16,7 @@
                                     | 共用门铃、游标与身份标识
 +-----------------------------------v-----------------------------------+
 |  第 1 层：多 Provider 隔离的 Codex 任务运行时                          |
-|  - 连接默认 Codex App Server（默认只连接，支持 defaultProviderMode）   |
+|  - 默认 Codex App 路由（优先复用控制 socket，支持 managed / app-only）|
 |  - 每个额外 provider ID 最多托管一个独立本地 App Server                 |
 |  - 线程生命周期：list/find/create/fork/resume/send/read/interrupt      |
 |  - 多路复用等待：跨 provider 的 N 条线程 + 语义标记 + inbox             |
@@ -78,7 +78,7 @@
 ## 安全边界
 
 1. **外部 Agent 零侵入消息**：实时唤醒完全基于接收端主动挂载的 `wait --inbox`，离线邮件纯拉取，绝不向 Claude、Gemini/AGY、Pi 或 DSH 内部运行时注入消息。
-2. **默认 Codex App 保护**：默认模式（`app-only`）仅连接正在运行的 Codex App Server，绝不停止、重启或替换它；即使显式切换至 `auto` / `managed` 模式，外部 App 仍受双重锁死保护，且已有线程按实际加载归属精准选路。
+2. **默认 Codex App 保护**：无论默认模式（`managed`）还是严格模式（`app-only`），只要外部 Codex App 控制 socket 可达均优先复用且绝不停止、重启或替换它；即使托管实例与外部 App 并存，已有线程也会按实际加载归属精准选路。
 3. **禁止静默切换 provider**：已有 Codex 线程始终按元数据记录的 provider 路由，传入冲突的 `--provider` 会在投递前直接失败。
 4. **未知反向请求不自动批准**：未识别的 Codex 服务端反向请求保持未响应，并如实上报为 `waitingForInput`。
 5. **外部写入显式归属**：`--external` 变更必须附带 `--as` 或 `--sender`，并在发往 Codex 的消息前加上来源标注。

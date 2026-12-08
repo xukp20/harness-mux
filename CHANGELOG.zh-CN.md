@@ -4,6 +4,20 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.7.1] - 2026-12-08
+
+### 变更
+- 将 `defaultProviderMode` 精简为两档规范模式——`managed`（**新默认**）与 `app-only`（严格仅接外部控制 socket），并在 `v0.x` 保留 `auto` 作为向后兼容别名（自动归一化为 `managed`）。`managed` 模式下只要 `app-server-control.sock` 可达仍优先复用，无控制 socket 时自动拉起隔离托管默认服务（让使用私有 `stdio://` 子进程的 Windows Codex Desktop 与无头主机开箱即用），仅在检测到不可达的同路径外部 `unix://` daemon 冲突时拦截。
+
+### 修复
+- 封堵 `app-only` 的两处路由绕过（外部 App 正在服务其他 provider 时显式请求默认 provider，以及已有线程在 App 不可达时回退到旧托管服务），并在 `endpoint_for_thread` 中独立探测 App 与托管端，避免卡死的旧托管实例阻断健康 App 上的线程。
+- 加固同路径 `unix-daemon` 冲突检测：改用 `realpath` 规范路径比较并按进程自身 `CODEX_HOME` 推导默认 socket（同时消除隔离 `--home` 误拦截与跨 home 显式同路径 `--listen unix://` 漏拦截），并在托管启动/回滚路径增加与 `server stop` 一致的保护，严禁删除指向 `app_socket` 的路径。
+- 加固 Windows 二进制发现与诊断体验：通过 `winreg` 免提权发现 Microsoft Store MSIX `OpenAI.Codex_*` 内置 `codex.exe`，排除 `%LOCALAPPDATA%\OpenAI\Codex\Codex.exe` 桌面 GUI 可执行文件并修复 `LOCALAPPDATA=""` 回退当前目录问题，统一显式 `--binary` Windows 脚本包装器的校验，接入 Win32 `GetTokenInformation(TokenElevation)` 管理员提权检测并在 `doctor` / `app-only` / proxy / 启动早退错误中给出非管理员终端指引，`package_version()` 支持解析 `.cmd`/`.bat`/`.ps1` npm/pnpm shim，Windows 子进程补充 `CREATE_NO_WINDOW`，并修复非管理员 Windows 下的 `WinError 1314` 测试失败。
+
+### 文档
+- 新增中英双语 [Windows 平台指南](docs/zh-CN/windows.md) / [Windows Platform Guide](docs/windows.md)，完整说明 Desktop `stdio://` 架构差异、独立托管服务、双同 provider 实例共存与 Layer 2 双向通信，以及常见报错排查。
+- 统一更新 `README.md`、`README.zh-CN.md`、`docs/`、`docs/zh-CN/`、`skills/codex-provider-external/SKILL.md`，并将 `docs/zh-CN/` 中文文档镜像一并纳入便携包与 wheel 发行清单。
+
 ## [0.7.0] - 2026-12-07
 
 ### 新功能

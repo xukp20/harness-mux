@@ -16,7 +16,7 @@
                                     | shares doorbell, cursor, & identity
 +-----------------------------------v-----------------------------------+
 |  Layer 1: Provider-Isolated Codex Task Runtime                        |
-|  - Connects to default Codex App Server (never restarts/replaces it)  |
+|  - Default Codex App routing: managed fallback (default) or app-only  |
 |  - Manages at most one owned local App Server per extra provider ID   |
 |  - Thread lifecycle: list/find/create/fork/resume/send/read/interrupt |
 |  - Multiplexed wait: N threads across providers + markers + inbox     |
@@ -78,7 +78,7 @@ A fresh installation uses a [neutral state directory](usage.md#persistent-config
 ## Safety Boundaries
 
 1. **External agent messaging**. Online wakeups use receiver-armed `wait --inbox`. Offline mail is pull-only. Harness Mux never injects messages into external harness servers.
-2. **Default Codex App preservation**: `hmux` connects to the user's running default Codex App Server and never stops, restarts, or replaces it.
+2. **Default Codex App preservation**: in both `managed` (default) and `app-only` modes, `hmux` always reuses a reachable external Codex App control socket and never stops, restarts, or replaces it; when a managed server and external App coexist, existing threads route by actual loaded ownership. See [Windows Platform Guide](windows.md) for Windows Desktop coexistence.
 3. **No silent provider switching**: existing Codex threads always route to the provider recorded in their metadata; conflicting `--provider` flags fail before delivery.
 4. **No auto-approval of unknown reverse requests**: unknown Codex server-to-client requests remain unanswered and surface as `waitingForInput`.
 5. **Explicit external attribution**: `--external` mutations require explicit `--as` or `--sender` attribution and prefix outbound Codex messages with origin metadata.
