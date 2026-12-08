@@ -40,7 +40,7 @@ class DshDriver(DetachedCliDriver):
         supports_interrupt=True,
         supports_fork=False,
         supports_multi_provider=False,
-        supports_model=True,
+        supports_model=False,
         supports_effort=False,
         supports_permission_mode=True,
         supports_native_agents=False,

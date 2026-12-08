@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -283,12 +284,15 @@ def validate_drivers_config(raw: object, *, source_name: str = "drivers config")
                 )
             cleaned["permissionMode"] = pm
         if entry.get("logRetentionDays") is not None:
+            raw_days = entry["logRetentionDays"]
+            if isinstance(raw_days, bool):
+                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be a finite nonnegative number")
             try:
-                days = float(entry["logRetentionDays"])
+                days = float(raw_days)
             except (TypeError, ValueError) as exc:
-                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be a nonnegative number") from exc
-            if days < 0:
-                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be nonnegative")
+                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be a finite nonnegative number") from exc
+            if not math.isfinite(days) or days < 0:
+                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be finite and nonnegative")
             cleaned["logRetentionDays"] = days
         if cleaned:
             out[hname] = cleaned
@@ -363,7 +367,7 @@ def validate_node_spec(name: str, spec: dict, *, source_name: str = "node config
             raise ConfigUsageError("remoteCommand must be a non-empty string or list of strings")
     if spec.get("bus") is not None:
         out["bus"] = validate_bus_name(str(spec["bus"]))
-    for opt_path_key in ("codexHome", "stateDir", "busDir"):
+    for opt_path_key in ("codexHome", "stateDir", "busDir", "configFile"):
         val = spec.get(opt_path_key)
         if val is not None:
             cleaned = str(val).strip()

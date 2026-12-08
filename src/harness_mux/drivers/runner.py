@@ -21,9 +21,14 @@ import uuid
 import psutil
 
 from ..config import ConfigUsageError
-from ..state import atomic_json, private_dir, read_json
+from ..state import atomic_json, build_hmux_subprocess_argv, private_dir, read_json
 from .base import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES
 from .store import SessionOverlayStore
+
+MAX_STDOUT_LINE_BYTES = 262_144  # 256 KiB per NDJSON frame
+MAX_COLLECTED_TEXT_BYTES = 262_144  # 256 KiB rolling cap for assistant text accumulation
+MAX_RAW_PLAIN_BYTES = 8192
+_STARTING_RESERVATION_GRACE_SECS = 15.0
 
 
 def _pid_create_time(pid: int | None) -> float | None:
@@ -77,30 +82,42 @@ def write_private_temp_file(path: Path, data: bytes) -> Path:
 
 
 def resolve_executable_argv(binary: str, args: list[str]) -> list[str]:
-    """Build safe argv for spawning a CLI binary without shell=True.
+    """Build safe argv for spawning a CLI binary without shell=True or cmd.exe parsing.
 
-    On Windows, resolves npm `.cmd` shims pointing to `node_modules/.../*.js`
-    directly to `[node.exe, script.js, *args]` so `cmd.exe` never parses argv.
-    For Python `.py` mock scripts, runs `[sys.executable, binary, *args]`.
+    On Windows, resolves npm `.cmd`/`.bat` shims pointing to `node_modules/.../*.js`
+    directly to `[node.exe, script.js, *args]`. Refuses unresolved `.cmd`/`.bat`
+    wrappers rather than handing untrusted arguments to `cmd.exe /d /c`.
+    For Python `.py` scripts, runs `[sys.executable, binary, *args]`.
     """
     bpath = Path(binary)
     suffix = bpath.suffix.lower()
     if suffix == ".py":
         return [sys.executable, str(bpath), *args]
     if os.name == "nt" and suffix in {".cmd", ".bat"}:
-        # Try resolving standard npm shim -> [node, <js>, *args]
+        # Resolve standard npm / Node shim -> [node, <js>, *args]
         try:
-            text = bpath.read_text(encoding="utf-8", errors="ignore")[:4096]
-            match = re.search(r'"%dp0%\\([^"]+\.(?:js|cjs|mjs))"', text, re.IGNORECASE)
+            text = bpath.read_text(encoding="utf-8", errors="ignore")[:8192]
+            match = re.search(
+                r'["\']?%(?:~)?dp0%\\([^"\'\r\n]+?\.(?:js|cjs|mjs))["\']?',
+                text,
+                re.IGNORECASE,
+            )
             if match:
                 script = (bpath.parent / match.group(1)).resolve()
-                node_exe = shutil.which("node") or str(bpath.parent / "node.exe")
-                if script.is_file() and Path(node_exe).is_file():
-                    return [str(node_exe), str(script), *args]
+                node_candidates = [bpath.parent / "node.exe"]
+                which_node = shutil.which("node")
+                if which_node:
+                    node_candidates.append(Path(which_node))
+                for node_exe in node_candidates:
+                    if script.is_file() and node_exe.is_file():
+                        return [str(node_exe), str(script), *args]
         except OSError:
             pass
-        comspec = os.environ.get("COMSPEC") or "cmd.exe"
-        return [comspec, "/d", "/c", str(bpath), *args]
+        raise ConfigUsageError(
+            f"Refusing to execute unresolved Windows batch wrapper '{bpath}' via cmd.exe "
+            "(shell metacharacter injection risk). Configure the underlying .exe or Node script "
+            "directly via HMUX_*_BINARY or `hmux config set --driver-binary <harness>=<path>`."
+        )
     if os.name == "nt" and suffix == ".ps1":
         pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
         return [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(bpath), *args]
@@ -321,28 +338,55 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
     return updated
 
 
-def interrupt_session_process(store: SessionOverlayStore, harness: str, session_id: str) -> dict[str, Any]:
-    """Interrupt a running non-Codex driver session, uprooting both child tree and runner."""
+def interrupt_session_process(
+    store: SessionOverlayStore,
+    harness: str,
+    session_id: str,
+    *,
+    turn_id: str | None = None,
+) -> dict[str, Any]:
+    """Interrupt a running non-Codex driver session with optional turn ownership validation."""
     rec = reconcile_session_liveness(store, harness, session_id)
     if rec is None:
         raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{harness}'")
-    child_killed = _terminate_pid_tree(rec.get("childPid"), rec.get("childPidCreated"), pgid=rec.get("childPgid"))
-    runner_killed = _terminate_pid_tree(rec.get("runnerPid"), rec.get("runnerPidCreated"))
-    was_active = rec.get("status") in ACTIVE_SESSION_STATUSES or child_killed or runner_killed
-    turn_id = rec.get("activeTurnId") or rec.get("lastTurnId")
-    updated = store.update_session(
-        harness,
-        session_id,
-        {
-            "status": "interrupted" if was_active else rec.get("status", "idle"),
-            "activeTurnId": None,
-            "runnerPid": None,
-            "runnerPidCreated": None,
-            "childPid": None,
-            "childPidCreated": None,
-            "childPgid": None,
-        },
-    )
+
+    with store.lock_session(harness, session_id):
+        fresh = store.read_session(harness, session_id)
+        if fresh is None:
+            raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{harness}'")
+        active_turn = fresh.get("activeTurnId")
+        if turn_id is not None and active_turn != turn_id:
+            return {
+                "harness": harness,
+                "sessionId": session_id,
+                "turnId": active_turn or fresh.get("lastTurnId"),
+                "requestedTurnId": turn_id,
+                "interrupted": False,
+                "reason": "turn_mismatch",
+                "childKilled": False,
+                "runnerKilled": False,
+                "status": fresh.get("status", "idle"),
+            }
+        child_killed = _terminate_pid_tree(
+            fresh.get("childPid"), fresh.get("childPidCreated"), pgid=fresh.get("childPgid")
+        )
+        runner_killed = _terminate_pid_tree(fresh.get("runnerPid"), fresh.get("runnerPidCreated"))
+        was_active = fresh.get("status") in ACTIVE_SESSION_STATUSES or child_killed or runner_killed
+        eff_turn_id = active_turn or fresh.get("lastTurnId")
+        updated = store.update_session(
+            harness,
+            session_id,
+            {
+                "status": "interrupted" if was_active else fresh.get("status", "idle"),
+                "activeTurnId": None,
+                "runnerPid": None,
+                "runnerPidCreated": None,
+                "childPid": None,
+                "childPidCreated": None,
+                "childPgid": None,
+            },
+            _locked=True,
+        )
     if was_active:
         store.append_event(
             harness,
@@ -350,7 +394,7 @@ def interrupt_session_process(store: SessionOverlayStore, harness: str, session_
             {
                 "kind": "turn_interrupted",
                 "severity": "warning",
-                "turnId": turn_id,
+                "turnId": eff_turn_id,
                 "status": "interrupted",
                 "summary": "Session interrupted by user",
             },
@@ -358,7 +402,7 @@ def interrupt_session_process(store: SessionOverlayStore, harness: str, session_
     return {
         "harness": harness,
         "sessionId": session_id,
-        "turnId": turn_id,
+        "turnId": eff_turn_id,
         "interrupted": bool(was_active),
         "childKilled": child_killed,
         "runnerKilled": runner_killed,
@@ -384,7 +428,10 @@ def spawn_detached_turn(
     lock_native_session_id: str | None = None,
     prompt_flag: str | None = None,
 ) -> dict[str, Any]:
-    """Persist 0600 prompt + runner spec and launch detached `_driver-run` process."""
+    """Validate binary, reserve turn ownership under lock, and launch detached `_driver-run`."""
+    # Pre-validate executable resolution before mutating session state (blocks cmd.exe batch fallbacks upfront).
+    resolve_executable_argv(binary, list(cli_args))
+
     sdir = private_dir(store.session_dir(harness, session_id))
     prompt_path = sdir / f".prompt-{turn_id}.tmp"
     spec_path = sdir / f".run-{turn_id}.json"
@@ -409,7 +456,7 @@ def spawn_detached_turn(
     }
     write_private_temp_file(spec_path, json.dumps(spec, ensure_ascii=True).encode("utf-8"))
 
-    # Mark session starting under lock before spawn; reject concurrent turn on same session!
+    # Reserve exclusive turn ownership under lock BEFORE spawn (blocks concurrent dispatch even during `starting`).
     with store.lock_session(harness, session_id):
         current = store.read_session(harness, session_id)
         if current is None:
@@ -420,7 +467,12 @@ def spawn_detached_turn(
         if current.get("status") in ACTIVE_SESSION_STATUSES:
             runner_alive = pid_matches_alive(current.get("runnerPid"), current.get("runnerPidCreated"))
             child_alive = pid_matches_alive(current.get("childPid"), current.get("childPidCreated"))
-            if runner_alive or child_alive:
+            starting_reserved = (
+                current.get("status") == "starting"
+                and current.get("runnerPid") is None
+                and (time.time() - float(current.get("updatedAt") or 0.0)) < _STARTING_RESERVATION_GRACE_SECS
+            )
+            if runner_alive or child_alive or starting_reserved:
                 with suppress(OSError):
                     prompt_path.unlink(missing_ok=True)
                     spec_path.unlink(missing_ok=True)
@@ -436,12 +488,19 @@ def spawn_detached_turn(
                 "activeTurnId": turn_id,
                 "lastTurnId": turn_id,
                 "turnCount": int(current.get("turnCount") or 0) + 1,
+                "runnerPid": None,
+                "runnerPidCreated": None,
+                "childPid": None,
+                "childPidCreated": None,
+                "childPgid": None,
                 "lastError": None,
+                "lastAssistantPreview": None,
+                "schemaFallback": False,
             },
             _locked=True,
         )
 
-    spawn_cmd = [sys.executable, "-m", "harness_mux.cli", "_driver-run", str(spec_path)]
+    spawn_cmd = build_hmux_subprocess_argv(["_driver-run", str(spec_path)])
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -458,16 +517,60 @@ def spawn_detached_turn(
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(spawn_cmd, **popen_kwargs)
+    try:
+        proc = subprocess.Popen(spawn_cmd, **popen_kwargs)
+    except Exception as exc:
+        with suppress(OSError):
+            prompt_path.unlink(missing_ok=True)
+            spec_path.unlink(missing_ok=True)
+        with store.lock_session(harness, session_id):
+            fresh = store.read_session(harness, session_id)
+            if isinstance(fresh, dict) and fresh.get("activeTurnId") == turn_id:
+                store.update_session(
+                    harness,
+                    session_id,
+                    {
+                        "status": "failed",
+                        "activeTurnId": None,
+                        "lastError": f"Failed to launch detached worker: {exc}",
+                    },
+                    _locked=True,
+                )
+        if request_id:
+            store.update_receipt(
+                request_id,
+                state="finished",
+                session_id=session_id,
+                result={
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "accepted": False,
+                    "status": "failed",
+                },
+                error=f"Failed to launch detached worker: {exc}",
+            )
+        raise
+
     created = _pid_create_time(proc.pid)
-    store.update_session(
-        harness,
-        session_id,
-        {
-            "runnerPid": proc.pid,
-            "runnerPidCreated": created,
-        },
-    )
+    # Only record runnerPid if this turn is still active (a fast worker may already have reached a terminal state).
+    with store.lock_session(harness, session_id):
+        fresh = store.read_session(harness, session_id)
+        if (
+            isinstance(fresh, dict)
+            and fresh.get("activeTurnId") == turn_id
+            and fresh.get("status") in ACTIVE_SESSION_STATUSES
+            and fresh.get("runnerPid") is None
+        ):
+            store.update_session(
+                harness,
+                session_id,
+                {
+                    "runnerPid": proc.pid,
+                    "runnerPidCreated": created,
+                },
+                _locked=True,
+            )
     return {
         "harness": harness,
         "sessionId": session_id,
@@ -479,14 +582,20 @@ def spawn_detached_turn(
 
 
 _GENERIC_ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
+_EXCLUDED_ID_SUBKEYS = frozenset({
+    "tool", "tool_call", "tool_use", "tool_result", "arguments", "args",
+    "input", "params", "parameters", "function", "user", "system",
+})
 _GENERIC_TEXT_KEYS = ("response", "result", "text", "text_delta", "delta", "output")
+_EXCLUDED_ROLES = frozenset({"user", "user_input", "system", "tool", "tool_call", "tool_result", "function"})
+_SAFE_FALLBACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$")
 
 
 def _extract_generic_json_fallback(raw_line: str) -> tuple[str | None, str | None, bool]:
     """Shallow (depth <= 2) schema-drift fallback for unrecognized JSON frames.
 
-    Returns `(native_session_id, fallback_text, is_json)`.
-    Never depends on volatile internal event names or tool schemas.
+    - Propagates user/system/tool frame exclusions down child dicts so nested objects never bypass filters.
+    - Extracts candidate session IDs only from non-excluded top-level or 1-level envelope dicts with valid ID shape.
     """
     try:
         obj = json.loads(raw_line)
@@ -498,44 +607,109 @@ def _extract_generic_json_fallback(raw_line: str) -> tuple[str | None, str | Non
     found_id: str | None = None
     found_text: str | None = None
 
-    def _scan(mapping: dict[str, Any], depth: int) -> None:
+    def _scan(mapping: dict[str, Any], depth: int, *, allow_id: bool, excluded: bool) -> None:
         nonlocal found_id, found_text
-        role = str(mapping.get("role") or mapping.get("step_type") or "").lower()
-        is_user_frame = role in {"user", "user_input", "system"}
-        if found_id is None:
+        role_raw = mapping.get("role") or mapping.get("step_type") or mapping.get("sender")
+        role = role_raw.lower() if isinstance(role_raw, str) else ""
+        type_raw = mapping.get("type") or mapping.get("event")
+        ftype = type_raw.lower() if isinstance(type_raw, str) else ""
+        is_excluded = excluded or role in _EXCLUDED_ROLES or ftype in {"tool_use", "tool_result", "tool_call", "user", "system"}
+
+        if allow_id and not is_excluded and found_id is None:
             for k in _GENERIC_ID_KEYS:
                 val = mapping.get(k)
-                if isinstance(val, str) and val.strip():
-                    found_id = val.strip()
-                    break
-        if found_text is None and not is_user_frame:
+                if isinstance(val, str):
+                    cand = val.strip()
+                    if _SAFE_FALLBACK_ID_RE.match(cand):
+                        found_id = cand
+                        break
+        if found_text is None and not is_excluded:
             for k in _GENERIC_TEXT_KEYS:
                 val = mapping.get(k)
                 if isinstance(val, str) and val.strip():
                     found_text = val
                     break
-        if depth < 2 and (found_id is None or found_text is None):
-            for v in mapping.values():
+        if depth < 2 and not is_excluded and ((allow_id and found_id is None) or found_text is None):
+            for k, v in mapping.items():
                 if isinstance(v, dict):
-                    _scan(v, depth + 1)
+                    k_low = str(k).lower()
+                    child_allow_id = allow_id and depth == 0 and (k_low not in _EXCLUDED_ID_SUBKEYS)
+                    child_excluded = is_excluded or (k_low in _EXCLUDED_ID_SUBKEYS)
+                    _scan(v, depth + 1, allow_id=child_allow_id, excluded=child_excluded)
 
-    _scan(obj, 0)
+    _scan(obj, 0, allow_id=True, excluded=False)
     return (found_id, found_text, True)
 
 
+def _readline_bounded(stream, max_bytes: int = MAX_STDOUT_LINE_BYTES) -> bytes:
+    """Read one newline-terminated line capped at `max_bytes`, discarding excess bytes until LF."""
+    chunk = stream.readline(max_bytes + 1)
+    if not chunk:
+        return b""
+    if len(chunk) > max_bytes and not chunk.endswith(b"\n"):
+        # Discard the remainder of the oversized line without buffering it in memory.
+        while True:
+            extra = stream.readline(65536)
+            if not extra or extra.endswith(b"\n"):
+                break
+        return chunk[:max_bytes] + b"\n"
+    return chunk
+
+
+def _append_bounded(chunks: list[str], text: str, current_bytes: int, limit_bytes: int) -> int:
+    if not text:
+        return current_bytes
+    encoded_len = len(text.encode("utf-8", errors="ignore"))
+    chunks.append(text)
+    current_bytes += encoded_len
+    while current_bytes > limit_bytes and len(chunks) > 1:
+        dropped = chunks.pop(0)
+        current_bytes -= len(dropped.encode("utf-8", errors="ignore"))
+    if current_bytes > limit_bytes and chunks:
+        # Single huge chunk: keep tail within budget.
+        chunks[0] = chunks[0][-(limit_bytes // 2):]
+        current_bytes = len(chunks[0].encode("utf-8", errors="ignore"))
+    return current_bytes
+
+
 def _parse_frame_for_harness(harness: str, raw_line: str) -> dict[str, Any] | None:
-    """Delegate frame parsing to the matching driver's static parser."""
+    """Delegate frame parsing to the matching driver's static parser with per-frame resilience."""
     from .registry import parse_harness_frame
 
-    return parse_harness_frame(harness, raw_line)
+    try:
+        return parse_harness_frame(harness, raw_line)
+    except Exception:
+        return None
+
+
+def _update_session_if_turn_owned(
+    store: SessionOverlayStore,
+    harness: str,
+    session_id: str,
+    turn_id: str,
+    patch: dict[str, Any],
+    *,
+    allow_if_last_turn: bool = False,
+) -> dict[str, Any] | None:
+    """Atomically update session metadata ONLY if `turn_id` still owns this session."""
+    with store.lock_session(harness, session_id):
+        cur = store.read_session(harness, session_id)
+        if not isinstance(cur, dict):
+            return None
+        active_turn = cur.get("activeTurnId")
+        last_turn = cur.get("lastTurnId")
+        owned = (active_turn == turn_id) or (allow_if_last_turn and active_turn is None and last_turn == turn_id)
+        if not owned:
+            return None
+        return store.update_session(harness, session_id, patch, _locked=True)
 
 
 def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     """Entrypoint for detached `hmux _driver-run <spec_path>`.
 
     Reads and IMMEDIATELY unlinks the 0600 prompt file, holds the exclusive native
-    session lock, streams child stdout NDJSON -> events.jsonl, isolates stderr -> stderr.log,
-    and updates session.json + 3-state receipt cleanly.
+    session lock, concurrently feeds stdin / drains stdout & stderr with memory caps,
+    and updates session.json + monotonic 3-state receipt with strict turn ownership.
     """
     spec = read_json(spec_path)
     with suppress(OSError):
@@ -560,9 +734,11 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
 
     my_pid = os.getpid()
     my_created = _pid_create_time(my_pid)
-    store.update_session(
+    owned_rec = _update_session_if_turn_owned(
+        store,
         harness,
         session_id,
+        turn_id,
         {
             "status": "running",
             "activeTurnId": turn_id,
@@ -570,6 +746,16 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             "runnerPidCreated": my_created,
         },
     )
+    if owned_rec is None:
+        # Turn was already interrupted or superseded before this worker even started.
+        return {
+            "ok": False,
+            "harness": harness,
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "status": "superseded",
+        }
+
     store.append_event(
         harness,
         session_id,
@@ -593,20 +779,24 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
         else:
             cli_args.append(text)
 
-    argv = resolve_executable_argv(spec["binary"], cli_args)
     env = {**os.environ, **(spec.get("envOverrides") or {})}
     cwd = spec.get("cwd") or str(Path.cwd())
 
     job = _WindowsJobHandle()
     child: subprocess.Popen[bytes] | None = None
+    child_created: float | None = None
+    child_pgid: int | None = None
     final_status = "failed"
     final_error: str | None = None
     last_text_chunks: list[str] = []
+    last_text_bytes = 0
     fallback_json_texts: list[str] = []
+    fallback_json_bytes = 0
     raw_plain_lines: list[str] = []
     raw_plain_bytes = 0
     final_result_text: str | None = None
     discovered_native_id: str | None = spec.get("nativeSessionId")
+    native_id_from_fallback = False
     exit_code: int | None = None
     saw_terminal_frame = False
 
@@ -628,7 +818,28 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             error=err,
         )
 
+    def _record_native_id(candidate: str, *, from_fallback: bool) -> None:
+        nonlocal discovered_native_id, native_id_from_fallback
+        if not candidate:
+            return
+        # Native parser header always supersedes an earlier fallback guess; fallback never overwrites confirmed IDs.
+        if discovered_native_id and (from_fallback or not native_id_from_fallback):
+            return
+        with store.lock_session(harness, session_id):
+            cur = store.read_session(harness, session_id)
+            if not isinstance(cur, dict) or cur.get("activeTurnId") != turn_id:
+                return
+            existing_id = cur.get("nativeSessionId")
+            if existing_id and (from_fallback or not native_id_from_fallback):
+                discovered_native_id = str(existing_id)
+                native_id_from_fallback = False
+                return
+            discovered_native_id = candidate
+            native_id_from_fallback = from_fallback
+            store.update_session(harness, session_id, {"nativeSessionId": discovered_native_id}, _locked=True)
+
     try:
+        argv = resolve_executable_argv(spec["binary"], cli_args)
         with store.lock_native_session(harness, native_root, native_sid, timeout=0.0):
             popen_kwargs: dict[str, Any] = {
                 "cwd": cwd,
@@ -644,16 +855,17 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
 
             child = subprocess.Popen(argv, **popen_kwargs)
             child_created = _pid_create_time(child.pid)
-            child_pgid = None
             if os.name == "posix":
                 with suppress(OSError):
                     child_pgid = os.getpgid(child.pid)
             else:
                 job.assign(child.pid)
 
-            store.update_session(
+            _update_session_if_turn_owned(
+                store,
                 harness,
                 session_id,
+                turn_id,
                 {
                     "childPid": child.pid,
                     "childPidCreated": child_created,
@@ -676,17 +888,23 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                     },
                 )
 
-            # Deliver binary UTF-8 LF prompt to stdin and CLOSE stdin immediately (prevents Windows wrapper hangs).
+            # Write binary UTF-8 LF prompt to stdin concurrently so large inputs can never deadlock stdout/stderr.
+            stdin_thread: threading.Thread | None = None
             if prompt_delivery == "stdin" and child.stdin is not None:
-                try:
-                    if prompt_bytes:
-                        child.stdin.write(prompt_bytes)
-                        child.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    pass
-                finally:
-                    with suppress(OSError):
-                        child.stdin.close()
+                def _feed_stdin() -> None:
+                    assert child is not None and child.stdin is not None
+                    try:
+                        if prompt_bytes:
+                            child.stdin.write(prompt_bytes)
+                            child.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    finally:
+                        with suppress(OSError):
+                            child.stdin.close()
+
+                stdin_thread = threading.Thread(target=_feed_stdin, name="hmux-drv-stdin", daemon=True)
+                stdin_thread.start()
 
             # Drain stderr concurrently to isolated stderr.log so pipes never deadlock.
             def _drain_stderr() -> None:
@@ -704,30 +922,37 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             stderr_thread.start()
 
             assert child.stdout is not None
-            for raw_bytes in iter(child.stdout.readline, b""):
+            while True:
+                raw_bytes = _readline_bounded(child.stdout, MAX_STDOUT_LINE_BYTES)
+                if not raw_bytes:
+                    break
                 line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if not line.strip():
                     continue
                 parsed = _parse_frame_for_harness(harness, line)
                 if not parsed:
                     fb_id, fb_text, is_json = _extract_generic_json_fallback(line)
-                    if fb_id and not discovered_native_id:
-                        discovered_native_id = fb_id
-                        store.update_session(harness, session_id, {"nativeSessionId": discovered_native_id})
+                    if fb_id:
+                        _record_native_id(fb_id, from_fallback=True)
                     if fb_text:
-                        fallback_json_texts.append(fb_text)
-                    elif not is_json and raw_plain_bytes < 8192:
-                        raw_plain_lines.append(line)
-                        raw_plain_bytes += len(line.encode("utf-8", errors="ignore"))
+                        fallback_json_bytes = _append_bounded(
+                            fallback_json_texts, fb_text, fallback_json_bytes, MAX_COLLECTED_TEXT_BYTES
+                        )
+                    elif not is_json and raw_plain_bytes < MAX_RAW_PLAIN_BYTES:
+                        remaining = MAX_RAW_PLAIN_BYTES - raw_plain_bytes
+                        clipped = line[:remaining]
+                        raw_plain_lines.append(clipped)
+                        raw_plain_bytes += len(clipped.encode("utf-8", errors="ignore"))
                     continue
-                if parsed.get("nativeSessionId") and not discovered_native_id:
-                    discovered_native_id = str(parsed["nativeSessionId"])
-                    store.update_session(harness, session_id, {"nativeSessionId": discovered_native_id})
+                if parsed.get("nativeSessionId"):
+                    _record_native_id(str(parsed["nativeSessionId"]), from_fallback=False)
                 kind = parsed.get("kind")
                 text = parsed.get("text")
                 if kind in {"assistant_delta", "assistant_message", "tool_event", "system_event"}:
                     if text and kind in {"assistant_delta", "assistant_message"}:
-                        last_text_chunks.append(str(text))
+                        last_text_bytes = _append_bounded(
+                            last_text_chunks, str(text), last_text_bytes, MAX_COLLECTED_TEXT_BYTES
+                        )
                     store.append_event(
                         harness,
                         session_id,
@@ -735,7 +960,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                             "kind": kind,
                             "severity": parsed.get("severity", "info"),
                             "turnId": turn_id,
-                            "text": text,
+                            "text": str(text)[:MAX_STDOUT_LINE_BYTES] if text is not None else None,
                             "summary": parsed.get("summary") or (str(text)[:200] if text else kind),
                             **({"payload": parsed["payload"]} if "payload" in parsed else {}),
                         },
@@ -743,7 +968,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 elif kind in {"turn_completed", "turn_failed", "permission_denied", "waitingForInput"}:
                     saw_terminal_frame = True
                     if text:
-                        final_result_text = str(text)
+                        final_result_text = str(text)[-MAX_COLLECTED_TEXT_BYTES:]
                     if kind == "turn_completed":
                         final_status = "completed"
                     elif kind == "permission_denied":
@@ -757,6 +982,8 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                         final_error = parsed.get("error") or parsed.get("summary")
 
             exit_code = child.wait()
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
 
             if not saw_terminal_frame:
@@ -781,12 +1008,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
         final_status = "failed"
         final_error = str(error)
     finally:
+        if child is not None and child.poll() is None:
+            _terminate_pid_tree(child.pid, child_created, pgid=child_pgid)
         job.close()
-
-    # Check if we were already marked interrupted by `hmux interrupt`
-    cur = store.read_session(harness, session_id) or {}
-    if cur.get("status") == "interrupted":
-        final_status = "interrupted"
 
     schema_fallback = False
     preview_text = (final_result_text or "\n".join(ch for ch in last_text_chunks if ch)).strip()
@@ -796,27 +1020,46 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     if not preview_text and raw_plain_lines:
         preview_text = "\n".join(raw_plain_lines).strip()
         schema_fallback = bool(preview_text)
+    if len(preview_text) > MAX_COLLECTED_TEXT_BYTES:
+        preview_text = preview_text[-MAX_COLLECTED_TEXT_BYTES:]
     preview = preview_text[-2000:] if preview_text else None
-    store.update_session(
-        harness,
-        session_id,
-        {
-            "status": final_status,
-            "nativeSessionId": discovered_native_id or cur.get("nativeSessionId"),
-            "activeTurnId": None,
-            "runnerPid": None,
-            "runnerPidCreated": None,
-            "childPid": None,
-            "childPidCreated": None,
-            "childPgid": None,
-            "lastExitCode": exit_code,
-            "lastError": final_error,
-            **({"lastAssistantPreview": preview} if preview else {}),
-            **({"schemaFallback": True} if schema_fallback else {}),
-        },
-    )
 
-    if final_status != "interrupted":
+    # Commit terminal session metadata atomically ONLY if this turn still owns the session.
+    committed_terminal = False
+    with store.lock_session(harness, session_id):
+        cur = store.read_session(harness, session_id) or {}
+        if cur.get("status") == "interrupted" and cur.get("lastTurnId") == turn_id:
+            final_status = "interrupted"
+        owns_session = (cur.get("activeTurnId") == turn_id) or (
+            cur.get("activeTurnId") is None and cur.get("lastTurnId") == turn_id
+        )
+        if owns_session:
+            final_native_id = cur.get("nativeSessionId") if (native_id_from_fallback and cur.get("nativeSessionId")) else (
+                discovered_native_id or cur.get("nativeSessionId")
+            )
+            discovered_native_id = final_native_id
+            store.update_session(
+                harness,
+                session_id,
+                {
+                    "status": final_status,
+                    "nativeSessionId": final_native_id,
+                    "activeTurnId": None,
+                    "runnerPid": None,
+                    "runnerPidCreated": None,
+                    "childPid": None,
+                    "childPidCreated": None,
+                    "childPgid": None,
+                    "lastExitCode": exit_code,
+                    "lastError": final_error,
+                    "lastAssistantPreview": preview,
+                    "schemaFallback": bool(schema_fallback),
+                },
+                _locked=True,
+            )
+            committed_terminal = True
+
+    if committed_terminal and final_status != "interrupted":
         sev = (
             "info"
             if final_status == "completed"

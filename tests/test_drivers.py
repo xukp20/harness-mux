@@ -491,4 +491,3 @@ print("PLAIN_TEXT_FALLBACK_OK", flush=True)
     assert r_plain["status"] == "completed"
     assert r_plain["lastAssistantPreview"] == "PLAIN_TEXT_FALLBACK_OK"
     assert reg.store.read_session("dsh", r_plain["sessionId"]).get("schemaFallback") is True
-

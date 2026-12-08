@@ -37,6 +37,7 @@ from .drivers import (
     run_driver_worker,
     wait_driver_sessions,
 )
+from .drivers.wait import session_cursor_key
 from .gc import format_gc_text, run_gc, validate_gc_days
 from .harnesses import commands as harness_commands
 from .inbox import ConsumerBusyError, CursorStore, InboxUsageError, format_inbox_list_text
@@ -63,8 +64,11 @@ from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
 from .tunnel import (
     TunnelUsageError,
+    format_tunnel_down_text,
     format_tunnel_list_text,
     format_tunnel_setup_text,
+    format_tunnel_status_text,
+    format_tunnel_up_text,
     run_tunnel_setup,
     run_tunnel_watcher,
     tunnel_down,
@@ -284,6 +288,7 @@ def parser():
     nadd.add_argument("--codex-home", help="Optional remote CODEX_HOME override (must be node-local)")
     nadd.add_argument("--state-dir", dest="remote_state_dir", help="Optional remote Layer 1 stateDir override")
     nadd.add_argument("--bus-dir", dest="remote_bus_dir", help="Optional remote Layer 2 busDir override")
+    nadd.add_argument("--remote-config-file", dest="remote_config_file", help="Optional remote config.json override")
     nadd.add_argument("--ssh-option", dest="ssh_options", action="append", default=[], help="Safe OpenSSH -o Key=Value option")
     nadd.add_argument("--no-multiplex", action="store_true", help="Disable OpenSSH ControlMaster multiplexing for this node")
 
@@ -370,11 +375,15 @@ def parser():
     tsetup.add_argument("--name", help="Tunnel profile / logical node name")
     tsetup.add_argument("--remote-port", type=int, help="Loopback port on bridge (1024-65535)")
     tsetup.add_argument("--local-port", type=int, default=22, help="Local sshd port (default: 22)")
-    tsetup.add_argument("--peer", dest="peers", action="append", default=[], help="Peer SSH alias that will jump through bridge")
+    tsetup.add_argument("--peer", dest="peers", action="append", default=[], help="Peer SSH alias (or alias:port) that will jump through bridge")
+    tsetup.add_argument("--bridge-pubkey", help="Bridge SSH public key line to authorize for Direction 2 inbound access")
+    tsetup.add_argument("--bridge-pubkey-file", help="Path to file containing bridge SSH public key line")
+    tsetup.add_argument("--local-host-key", dest="local_host_keys", action="append", default=[], help="Local sshd host public key line to pin on bridge")
+    tsetup.add_argument("--local-host-key-file", dest="local_host_key_files", action="append", default=[], help="Path to local sshd host .pub file to pin on bridge")
     tsetup.add_argument("--dry-run", action="store_true", help="Compute setup plan and planHash without mutating files")
     tsetup.add_argument("--yes", action="store_true", help="Confirm non-interactive execution (requires --accept-plan-hash)")
     tsetup.add_argument("--accept-plan-hash", help="Exact planHash reviewed in --dry-run output")
-    tsetup.add_argument("--allow-remote-mutations", action="store_true", help="Allow authorized_keys updates on bridge")
+    tsetup.add_argument("--allow-remote-mutations", action="store_true", help="Allow managed bridge ~/.ssh/hmux-tunnels.conf and hmux_known_hosts updates")
     tsetup.add_argument("--print-ssh-config", action="store_true", help="Print copyable SSH config block instead of mutating ~/.ssh/config")
     tsetup.add_argument("--no-probe-bridge", action="store_true", help="Skip live SSH probe of bridge during planning")
     tsetup.add_argument("--format", choices=["json", "text"], default="json")
@@ -415,7 +424,7 @@ def parser():
     tauto = tun.add_parser("autostart", help="Opt-in user-level OS autostart for persistent reverse tunnels").add_subparsers(
         dest="autostart_command", required=True
     )
-    tainst = tauto.add_parser("install", help="Preview or install user-level OS autostart (launchd / Task Scheduler / systemd --user)")
+    tainst = tauto.add_parser("install", help="Preview or install user-level OS autostart (launchd / Windows HKCU Run / systemd --user)")
     tainst.add_argument("target", nargs="?", help="Saved profile name or bridge SSH host")
     tainst.add_argument("--bridge", help="Explicit bridge SSH host")
     tainst.add_argument("--name", help="Service & tunnel name")
@@ -430,7 +439,7 @@ def parser():
     tainst.add_argument("--bridge-ssh-alias", help="Bridge-side ~/.ssh/config alias to register as target")
     tainst.add_argument("--remote-user", help="Local OS username peers SSH in as")
     tainst.add_argument("--remote-os", choices=["auto", "posix", "windows"], default="auto")
-    tainst.add_argument("--dry-run", action="store_true", help="Preview generated plist/XML/systemd unit and planHash without installing")
+    tainst.add_argument("--dry-run", action="store_true", help="Preview generated plist/.reg/systemd unit and planHash without installing")
     tainst.add_argument("--yes", action="store_true", help="Confirm installation non-interactively")
     tainst.add_argument("--accept-plan-hash", help="Optional exact planHash verified against --dry-run")
     tainst.add_argument("--no-start", action="store_true", help="Install autostart without starting immediately")
@@ -470,6 +479,7 @@ def status_code(result):
         return 0
     return {
         "deregister_pending": 1,
+        "cleanup_pending": 1,
         "failed": 3,
         "permission_denied": 3,
         "interrupted": 4,
@@ -550,9 +560,15 @@ def _render_output(args, result) -> str:
     if args.command == "tunnel":
         if args.tunnel_command == "setup":
             return format_tunnel_setup_text(result)
+        if args.tunnel_command == "up":
+            return format_tunnel_up_text(result)
+        if args.tunnel_command == "down":
+            return format_tunnel_down_text(result)
         if args.tunnel_command == "autostart":
             return format_autostart_text(result)
-        if args.tunnel_command in {"list", "status"} and "tunnels" in result:
+        if args.tunnel_command == "status":
+            return format_tunnel_status_text(result)
+        if args.tunnel_command == "list":
             return format_tunnel_list_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
 
@@ -574,6 +590,8 @@ async def _run_node_command(args) -> dict:
             spec["stateDir"] = args.remote_state_dir
         if args.remote_bus_dir:
             spec["busDir"] = args.remote_bus_dir
+        if getattr(args, "remote_config_file", None):
+            spec["configFile"] = args.remote_config_file
         if args.ssh_options:
             spec["sshOptions"] = args.ssh_options
         if args.no_multiplex:
@@ -680,7 +698,14 @@ def _wait_targets(args, registry: NodeRegistry, default_node: str | None):
         node, harness, bare = registry.parse_qualified_target(
             raw, default_node=default_node, default_harness=default_harness
         )
-        entry = {"sessionId": bare, **({"harness": harness} if harness else {})}
+        canonical_h = normalize_harness_name(harness) if harness and harness != "all" else None
+        if canonical_h == "codex":
+            if node is None:
+                local["threads"].append(bare)
+            else:
+                remote.setdefault(node, {"threads": [], "names": [], "inboxes": [], "sessions": []})["threads"].append(bare)
+            continue
+        entry = {"sessionId": bare, **({"harness": canonical_h} if canonical_h else {})}
         if node is None:
             local["sessions"].append(entry)
         else:
@@ -728,6 +753,15 @@ async def _run_tunnel_command(args) -> dict:
     tcmd = args.tunnel_command
 
     if tcmd == "setup":
+        bridge_pubkey = getattr(args, "bridge_pubkey", None)
+        if not bridge_pubkey and getattr(args, "bridge_pubkey_file", None):
+            bridge_pubkey = Path(args.bridge_pubkey_file).expanduser().read_text(encoding="utf-8").strip()
+        host_keys = [k.strip() for k in (getattr(args, "local_host_keys", None) or []) if str(k).strip()]
+        for hk_file in getattr(args, "local_host_key_files", None) or []:
+            text = Path(hk_file).expanduser().read_text(encoding="utf-8")
+            for ln in text.splitlines():
+                if ln.strip() and not ln.strip().startswith("#"):
+                    host_keys.append(ln.strip())
         return run_tunnel_setup(
             state_dir=state_dir,
             bridge=args.bridge,
@@ -740,6 +774,8 @@ async def _run_tunnel_command(args) -> dict:
             accept_plan_hash=args.accept_plan_hash,
             allow_remote_mutations=args.allow_remote_mutations,
             print_ssh_config=args.print_ssh_config,
+            bridge_pubkey=bridge_pubkey,
+            local_host_keys=host_keys or None,
             probe_bridge=not args.no_probe_bridge,
         )
     if tcmd == "up":
@@ -876,8 +912,36 @@ async def _run_local_driver_command(
         )
 
     driver = drv_registry.get(canonical)
+    consumer_anchor = getattr(args, "consumer", None)
+    if command in {"create", "send", "fork"} and canonical != "codex" and getattr(args, "reply_to", None):
+        raise UsageFailure(
+            "--reply-to is currently supported only for Codex threads; "
+            "use `hmux wait --session <id>` or Layer 2 inbox/mail for non-Codex harnesses"
+        )
+
+    async def _maybe_anchor_driver_consumer(sid: str) -> None:
+        if not consumer_anchor or canonical == "codex":
+            return
+        rec = drv_registry.store.read_session(canonical, sid) or {}
+        cursors = CursorStore(
+            resolved["effectiveBusDir"],
+            doorbell_base(),
+            shared_fs=bool(resolved["sharedBus"]),
+            node_id=resolved["effectiveNodeId"],
+        )
+        skey = session_cursor_key(resolved["effectiveNodeId"], canonical, sid)
+        await cursors.anchor_session(
+            consumer_anchor,
+            skey,
+            node=resolved["effectiveNodeId"],
+            harness=canonical,
+            session_id=sid,
+            last_seq=int(rec.get("lastSeq") or 0),
+            log_generation=int(rec.get("logGeneration") or 1),
+        )
+
     if command == "create":
-        return await driver.create(
+        res = await driver.create(
             title=getattr(args, "title", None),
             cwd=getattr(args, "cwd", None),
             provider=getattr(args, "provider", None),
@@ -890,6 +954,9 @@ async def _run_local_driver_command(
             request_id=request_id,
             actor=actor,
         )
+        if res.get("sessionId"):
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]))
+        return res
 
     if not resolved_sid and getattr(args, "name", None) and canonical != "codex":
         rec = drv_registry.store.find_session(harness=canonical, name=args.name)
@@ -903,6 +970,7 @@ async def _run_local_driver_command(
 
     if command == "send":
         assert body is not None
+        await _maybe_anchor_driver_consumer(str(resolved_sid))
         return await driver.send(
             str(resolved_sid),
             body,
@@ -916,7 +984,7 @@ async def _run_local_driver_command(
             actor=actor,
         )
     if command == "fork":
-        return await driver.fork(
+        res = await driver.fork(
             str(resolved_sid),
             title=getattr(args, "title", None),
             cwd=getattr(args, "cwd", None),
@@ -930,6 +998,9 @@ async def _run_local_driver_command(
             request_id=request_id,
             actor=actor,
         )
+        if res.get("sessionId"):
+            await _maybe_anchor_driver_consumer(str(res["sessionId"]))
+        return res
     if command == "read":
         return await driver.read(str(resolved_sid), limit=getattr(args, "limit", None))
     if command == "status":
@@ -1185,7 +1256,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             config_path=args.config_file,
             bus_only=False,
         )
-        return run_tunnel_watcher(resolved["effectiveStateDir"], args.name)
+        return await run_tunnel_watcher(resolved["effectiveStateDir"], args.name)
     if command == "_tunnel-service":
         resolved = resolve_state_dir(
             home=args.home,
@@ -1199,6 +1270,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     if command == "_driver-run":
         return run_driver_worker(args.path)
     if command == "rpc":
+        if getattr(args, "node", None) not in (None, "", "local"):
+            raise UsageFailure("--node is not valid on the receiving `hmux rpc` server command")
         rpc_defaults = {
             "home": args.home,
             "binary": args.binary,
@@ -1432,39 +1505,50 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         if args.peek and not args.consumer:
             raise UsageFailure("--peek requires --consumer")
 
-        local_threads, local_names, local_inboxes, remote_targets = args.thread, args.name, args.inbox, {}
+        local_threads, local_names, local_inboxes, remote_targets = list(args.thread), list(args.name), list(args.inbox), {}
         if registry is not None:
             local_threads, local_names, local_inboxes, local_sessions, remote_targets = _wait_targets(args, registry, node_arg)
         else:
             default_h = getattr(args, "harness", None)
+            default_h_canon = normalize_harness_name(default_h) if default_h and default_h != "all" else None
             for raw in raw_sessions:
                 if ":" in raw:
                     prefix, bare = raw.split(":", 1)
                     try:
                         h = normalize_harness_name(prefix)
-                        local_sessions.append({"harness": h, "sessionId": bare})
+                        if h == "codex":
+                            local_threads.append(bare)
+                        else:
+                            local_sessions.append({"harness": h, "sessionId": bare})
                         continue
                     except ConfigUsageError:
                         pass
-                local_sessions.append(
-                    {"sessionId": raw, **({"harness": normalize_harness_name(default_h)} if default_h and default_h != "all" else {})}
-                )
+                if default_h_canon == "codex":
+                    local_threads.append(raw)
+                else:
+                    local_sessions.append(
+                        {"sessionId": raw, **({"harness": default_h_canon} if default_h_canon else {})}
+                    )
 
         # Resolve any unspecified local session harnesses from SessionOverlayStore
         resolved_local_sessions: list[dict[str, str]] = []
+        resolved_wait_cfg: dict | None = None
         if local_sessions:
-            resolved_cfg = resolve_state_dir(
+            resolved_wait_cfg = resolve_state_dir(
                 home=args.home,
                 state_dir=getattr(args, "state_dir", None),
                 bus_dir=getattr(args, "bus_dir", None),
                 config_path=args.config_file,
                 bus_only=False,
             )
-            local_state_root = resolved_cfg["effectiveStateDir"]
+            local_state_root = resolved_wait_cfg["effectiveStateDir"]
             drv_store = SessionOverlayStore(local_state_root)
             for item in local_sessions:
                 if item.get("harness"):
-                    resolved_local_sessions.append({"harness": item["harness"], "sessionId": item["sessionId"]})
+                    if item["harness"] == "codex":
+                        local_threads.append(item["sessionId"])
+                    else:
+                        resolved_local_sessions.append({"harness": item["harness"], "sessionId": item["sessionId"]})
                 else:
                     found = drv_store.find_session(session_id=item["sessionId"])
                     resolved_local_sessions.append({"harness": found["harness"], "sessionId": found["sessionId"]})
@@ -1499,6 +1583,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 local_inboxes=local_inboxes,
                 local_driver_sessions=resolved_local_sessions,
                 local_state_dir=local_state_root,
+                local_bus_dir=resolved_wait_cfg["effectiveBusDir"] if resolved_wait_cfg else None,
+                local_shared_bus=bool(resolved_wait_cfg["sharedBus"]) if resolved_wait_cfg else False,
                 remote_targets=remote_targets,
                 inbox_kinds=args.inbox_kind,
                 markers=args.wake_on_marker,
@@ -1516,25 +1602,23 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 doorbell_mode=args.doorbell,
             )
 
-        # Pure local driver-session wait (zero Codex binary dependency!)
+        # Pure local driver-session wait (zero Codex binary dependency, unified CursorStore on busDir!)
         if resolved_local_sessions and not local_threads and not local_names and not local_inboxes:
             if args.turn:
                 raise UsageFailure("--turn is only supported for single-thread Codex wait")
-            assert local_state_root is not None
-            resolved_cfg = resolve_state_dir(
-                home=args.home,
-                state_dir=getattr(args, "state_dir", None),
-                bus_dir=getattr(args, "bus_dir", None),
-                config_path=args.config_file,
-                bus_only=False,
-            )
+            assert local_state_root is not None and resolved_wait_cfg is not None
             drv_store = SessionOverlayStore(local_state_root)
-            cursors = CursorStore(local_state_root, doorbell_base(), shared_fs=False, node_id=resolved_cfg["effectiveNodeId"])
+            cursors = CursorStore(
+                resolved_wait_cfg["effectiveBusDir"],
+                doorbell_base(),
+                shared_fs=bool(resolved_wait_cfg["sharedBus"]),
+                node_id=resolved_wait_cfg["effectiveNodeId"],
+            )
             return await wait_driver_sessions(
                 drv_store,
                 cursors,
                 resolved_local_sessions,
-                node_id=resolved_cfg["effectiveNodeId"],
+                node_id=resolved_wait_cfg["effectiveNodeId"],
                 markers=args.wake_on_marker,
                 marker_mode=args.marker_match,
                 consumer=args.consumer,
@@ -1547,6 +1631,10 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 local_state_dir=local_state_root,
             )
 
+        # Propagate any codex `--session` items folded into `local_threads`.
+        args.thread = local_threads
+        args.name = local_names
+        args.inbox = local_inboxes
         local_sessions = resolved_local_sessions
         is_multi_wait = (
             (len(args.thread) + len(args.name) != 1)
@@ -1592,6 +1680,15 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         for k, v in vars(args).items()
         if k not in {"request_id", "wait", "reply_to", "timeout", "consumer", "format", "config_file"}
     }
+    # Preserve v0.7.1 Codex request receipt fingerprint compatibility:
+    # fold `--session` into `thread` and omit new v0.8.0 default-only fields (`harness`, `session`, `permission_mode`).
+    if description.get("session") and not description.get("thread"):
+        description["thread"] = description["session"]
+    description.pop("session", None)
+    if description.get("harness") in (None, "codex"):
+        description.pop("harness", None)
+    if description.get("permission_mode") is None:
+        description.pop("permission_mode", None)
     if actor is not None:
         description["actor"] = actor
     if body is not None:
@@ -1604,6 +1701,11 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         if not args.bus_only:
             private_dir(runtime.state)
             private_dir(runtime.bus_dir)
+        retention_map = {
+            h: cfg["logRetentionDays"]
+            for h, cfg in (getattr(runtime, "drivers_config", None) or {}).items()
+            if isinstance(cfg, dict) and cfg.get("logRetentionDays") is not None
+        }
         return run_gc(
             runtime.state,
             runtime.doorbell_dir,
@@ -1613,6 +1715,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             node_id=runtime.node_id,
             max_age_days=args.max_age_days,
             trim_inbox_days=args.trim_inbox_days,
+            driver_log_retention_days=retention_map or None,
             dry_run=args.dry_run,
         )
 

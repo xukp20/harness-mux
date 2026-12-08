@@ -112,8 +112,8 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(destination.name, 'harness-mux')
             self.assertEqual(sorted(p.name for p in (destination / 'skills').iterdir()), sorted(installer.ALL_SKILLS))
             self.assertTrue((destination / 'src/codex_provider_runtime/__init__.py').is_file())
-            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'drivers.md', 'messaging.md', 'multi-node.md', 'tunnel.md', 'usage.md', 'windows.md', 'zh-CN'])
-            self.assertEqual(sorted(p.name for p in (destination / 'docs/zh-CN').iterdir()), ['architecture.md', 'drivers.md', 'messaging.md', 'multi-node.md', 'tunnel.md', 'usage.md', 'windows.md'])
+            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'drivers.md', 'harnesses', 'messaging.md', 'multi-node.md', 'tunnel.md', 'usage.md', 'windows.md', 'zh-CN'])
+            self.assertEqual(sorted(p.name for p in (destination / 'docs/zh-CN').iterdir()), ['architecture.md', 'drivers.md', 'harnesses', 'messaging.md', 'multi-node.md', 'tunnel.md', 'usage.md', 'windows.md'])
             for excluded in ['.git', '.venv', 'experiments', 'tests', 'src/harness_mux/__pycache__']:
                 self.assertFalse((destination / excluded).exists())
             self.assertEqual((home / 'config.toml').read_text(), 'fixture = "preserve"\n')

@@ -74,7 +74,7 @@ hmux tunnel down --all
 - **Linux**：用户级 `systemd --user` 服务（`~/.config/systemd/user/hmux-tunnel-<name>.service`）
 
 ```bash
-# 先执行只读预览，检查生成的 plist / XML / systemd 单元及 planHash
+# 先执行只读预览，检查生成的 plist / .reg / systemd 单元及 planHash
 hmux tunnel autostart install win-laptop --dry-run --format text
 
 # 显式确认安装并立即启动（同样支持 --register-as、--isolated-ssh-config 等参数）
@@ -98,4 +98,4 @@ hmux tunnel autostart uninstall win-laptop
 | `--isolated-ssh-config` | 使用最小独立 `-F` 配置启动 `ssh`，隔绝 `~/.ssh/config` 里的多余转发 |
 | `--unsafe-ssh-options` | 放行默认安全白名单之外的 `-o` 参数 |
 | `--require-register` | 桥接端 `tunnel.register` 失败或版本低于 v0.8.0 时直接拆隧道并报错 |
-| `--allow-remote-mutations` | 显式允许 `tunnel setup` 修改桥接端 `authorized_keys` |
+| `--allow-remote-mutations` | 显式允许 `tunnel setup` 更新桥接端 `~/.ssh/hmux-tunnels.conf` 与 `~/.ssh/hmux_known_hosts` |

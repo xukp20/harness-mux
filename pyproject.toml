@@ -20,12 +20,17 @@ cpr = "harness_mux.cli:main_cpr_compat"
 where = ["src"]
 
 [tool.setuptools.data-files]
+"share/harness-mux" = ["README.md", "README.zh-CN.md", "CHANGELOG.md", "CHANGELOG.zh-CN.md", "CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md", "LICENSE"]
 "share/harness-mux/skills/agent-mailbox" = ["skills/agent-mailbox/SKILL.md"]
 "share/harness-mux/skills/codex-provider-external" = ["skills/codex-provider-external/SKILL.md"]
 "share/harness-mux/skills/codex-provider-tasks" = ["skills/codex-provider-tasks/SKILL.md"]
-"share/harness-mux/scripts" = ["scripts/run.py"]
+"share/harness-mux/scripts" = ["scripts/run.py", "scripts/install.py"]
 "share/harness-mux/docs" = ["docs/architecture.md", "docs/drivers.md", "docs/messaging.md", "docs/multi-node.md", "docs/tunnel.md", "docs/usage.md", "docs/windows.md"]
+"share/harness-mux/docs/harnesses" = ["docs/harnesses/README.md", "docs/harnesses/claude.md", "docs/harnesses/codex.md", "docs/harnesses/dsh.md", "docs/harnesses/gemini.md", "docs/harnesses/pi.md"]
 "share/harness-mux/docs/zh-CN" = ["docs/zh-CN/architecture.md", "docs/zh-CN/drivers.md", "docs/zh-CN/messaging.md", "docs/zh-CN/multi-node.md", "docs/zh-CN/tunnel.md", "docs/zh-CN/usage.md", "docs/zh-CN/windows.md"]
+"share/harness-mux/docs/zh-CN/harnesses" = ["docs/zh-CN/harnesses/README.md", "docs/zh-CN/harnesses/claude.md", "docs/zh-CN/harnesses/codex.md", "docs/zh-CN/harnesses/dsh.md", "docs/zh-CN/harnesses/gemini.md", "docs/zh-CN/harnesses/pi.md"]
+"share/harness-mux/assets/diagrams/en" = ["assets/diagrams/en/multi-node-topology.png", "assets/diagrams/en/multi-provider-isolation.png", "assets/diagrams/en/overview-architecture.png", "assets/diagrams/en/supported-harnesses.png", "assets/diagrams/en/wakeup-and-messaging.png"]
+"share/harness-mux/assets/diagrams/zh-CN" = ["assets/diagrams/zh-CN/multi-node-topology.png", "assets/diagrams/zh-CN/multi-provider-isolation.png", "assets/diagrams/zh-CN/overview-architecture.png", "assets/diagrams/zh-CN/supported-harnesses.png", "assets/diagrams/zh-CN/wakeup-and-messaging.png"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

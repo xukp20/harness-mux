@@ -71,7 +71,9 @@ def test_autostart_dry_run_renders_valid_artifacts_for_all_three_os(tmp_path: Pa
     assert win_plan["manager"] == "hkcu-run"
     assert win_plan["serviceId"] == "HarnessMuxTunnel-win-pc"
     assert "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" in win_plan["artifactContent"]
-    assert "_tunnel-service" in win_plan["artifactContent"]
+    assert "win-pc.pyw" in win_plan["artifactContent"]
+    assert "_tunnel-service" in win_plan["launcherScript"]
+    assert not (state_dir / "tunnels").exists()  # dry-run writes nothing!
 
     # 3. Linux systemd --user service unit
     lin_plan = ta.install_tunnel_autostart(

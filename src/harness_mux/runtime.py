@@ -288,6 +288,7 @@ class Runtime:
         self.shared_bus = bool(resolved["sharedBus"])
         self.node_id = resolved["effectiveNodeId"]
         self.nodes_config = resolved["nodes"]
+        self.drivers_config = dict(resolved.get("drivers") or {})
         self.socket_dir = resolved["effectiveSocketDir"]
         self.doorbell_mode = resolved["doorbellMode"]
         self.default_provider_mode = (
@@ -308,13 +309,14 @@ class Runtime:
         if bus_only:
             return
 
+        effective_binary = binary or (self.drivers_config.get("codex") or {}).get("binary")
         if require_binary:
-            self.binary = discover_binary(binary, home=self.home)
+            self.binary = discover_binary(effective_binary, home=self.home)
         else:
             try:
-                self.binary = discover_binary(binary, home=self.home)
+                self.binary = discover_binary(effective_binary, home=self.home)
             except RuntimeFailure:
-                self.binary = binary or "codex"
+                self.binary = effective_binary or "codex"
         self.app_socket = str(app_socket or os.environ.get("CODEX_APP_SERVER_SOCKET") or self.home/"app-server-control"/"app-server-control.sock")
         private_dir(self.state)
         home_state = self.home / HOME_STATE_NAME

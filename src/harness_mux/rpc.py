@@ -140,13 +140,15 @@ def _control_path_for(spec: NodeSpec) -> str:
 
 def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None) -> list[str]:
     """Build a safe OpenSSH argv list (no shell=True, no insecure host-key bypass)."""
-    argv = [
-        "ssh",
+    argv = ["ssh"]
+    if spec.ssh_config_file:
+        argv.extend(["-F", spec.ssh_config_file])
+    argv.extend([
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={int(connect_timeout)}",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
-    ]
+    ])
     use_mux = (sys.platform != "win32") if multiplex is None else (multiplex and sys.platform != "win32")
     if spec.ssh_multiplex is not None:
         use_mux = bool(spec.ssh_multiplex) and sys.platform != "win32"
@@ -156,8 +158,9 @@ def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool
             "-o", "ControlPersist=60s",
             "-o", f"ControlPath={_control_path_for(spec)}",
         ])
-    for opt in spec.ssh_options:
-        argv.extend(["-o", opt])
+    if not spec.ssh_config_file:
+        for opt in spec.ssh_options:
+            argv.extend(["-o", opt])
     argv.extend(["--", spec.target, _format_remote_command(spec)])
     return argv
 
@@ -186,6 +189,8 @@ class SshTransport:
             env_args["stateDir"] = self.spec.state_dir
         if self.spec.bus_dir and "busDir" not in env_args:
             env_args["busDir"] = self.spec.bus_dir
+        if self.spec.config_file and "configFile" not in env_args:
+            env_args["configFile"] = self.spec.config_file
         return {
             "protoVersion": PROTO_VERSION,
             "op": op,
@@ -240,12 +245,16 @@ class SshTransport:
 
     async def _invoke(self, exchange, *, mutating: bool = False, request_id: str | None = None):
         spec = self.spec
+        popen_extra: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         while True:
             proc = await asyncio.create_subprocess_exec(
                 *build_ssh_argv(spec),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **popen_extra,
             )
             result = await exchange(proc)
             if isinstance(result, dict):
@@ -412,15 +421,9 @@ async def build_local_inventory(runtime: Runtime, tasks: Tasks) -> dict[str, Any
     except Exception as error:
         if codex_error is None:
             codex_error = str(error)
-    resolved_cfg = resolve_state_dir(
-        home=str(runtime.home),
-        state_dir=str(runtime.state),
-        bus_dir=str(runtime.bus_dir),
-        bus_only=True,
-    )
     drv_registry = DriverRegistry(
         runtime.state,
-        drivers_config=resolved_cfg.get("drivers"),
+        drivers_config=getattr(runtime, "drivers_config", None),
         codex_runtime=runtime,
         codex_tasks=tasks,
     )
@@ -466,6 +469,8 @@ async def _dispatch_driver_rpc(
         bus_only=False,
     )
     state_dir = resolved["effectiveStateDir"]
+    bus_dir = resolved["effectiveBusDir"]
+    shared_bus = bool(resolved["sharedBus"])
     node_id = resolved["effectiveNodeId"]
     registry = DriverRegistry(
         state_dir,
@@ -479,8 +484,9 @@ async def _dispatch_driver_rpc(
 
     if op == "driver.wait_commit":
         token = str(args.get("token") or "")
-        cursors = CursorStore(state_dir, doorbell_base(), shared_fs=False, node_id=node_id)
-        res = await cursors.apply_commit(state_dir, token)
+        commit_root = bus_dir if token.strip().startswith("cmt-bus-") else state_dir
+        cursors = CursorStore(bus_dir, doorbell_base(), shared_fs=shared_bus, node_id=node_id)
+        res = await cursors.apply_commit(commit_root, token)
         res["node"] = node_id
         return res
 
@@ -503,7 +509,7 @@ async def _dispatch_driver_rpc(
                     targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
         if not targets:
             raise ConfigUsageError("driver.wait_peek requires at least one session target")
-        cursors = CursorStore(state_dir, doorbell_base(), shared_fs=False, node_id=node_id)
+        cursors = CursorStore(bus_dir, doorbell_base(), shared_fs=shared_bus, node_id=node_id)
         return await wait_driver_sessions(
             registry.store,
             cursors,
@@ -571,6 +577,11 @@ async def _dispatch_driver_rpc(
     elif not sid and sname and harness != "codex":
         rec = registry.store.find_session(harness=harness, name=sname)
         sid = rec["sessionId"]
+    elif not sid and sname and harness == "codex":
+        codex_drv = registry.get("codex")
+        tasks_obj = codex_drv._ensure_tasks()
+        row = await tasks_obj.resolve(name=str(sname), provider=args.get("provider"))
+        sid = row["id"]
     if not sid:
         raise ConfigUsageError(f"{op} requires 'sessionId' (or 'name')")
 
@@ -665,6 +676,8 @@ async def dispatch_rpc_request(
             bridge_ssh_alias=args.get("bridgeSshAlias"),
             request_id=request_id,
             epoch=int(args.get("epoch") or 1),
+            origin_node=envelope.get("originNode"),
+            registration_token=args.get("registrationToken"),
         )
     if op == "tunnel.deregister":
         resolved = resolve_state_dir(
@@ -1168,6 +1181,8 @@ async def wait_across_nodes(
     doorbell_mode: str | None = None,
     local_driver_sessions: list[dict[str, str]] | None = None,
     local_state_dir: Path | None = None,
+    local_bus_dir: Path | None = None,
+    local_shared_bus: bool = False,
 ) -> dict[str, Any]:
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
@@ -1182,7 +1197,8 @@ async def wait_across_nodes(
         if local_tasks is None and drv_local:
             assert local_state_dir is not None
             drv_store = SessionOverlayStore(local_state_dir)
-            cursors = CursorStore(local_state_dir, doorbell_base(), shared_fs=False, node_id=registry.local_node_id)
+            cursor_root = local_bus_dir or local_state_dir
+            cursors = CursorStore(cursor_root, doorbell_base(), shared_fs=local_shared_bus, node_id=registry.local_node_id)
             res = await wait_driver_sessions(
                 drv_store,
                 cursors,
@@ -1347,6 +1363,7 @@ async def wait_across_nodes(
             "node": node_name,
             "events": tagged_events,
             "threads": res.get("threads") or {},
+            **({"sessions": res["sessions"]} if res.get("sessions") else {}),
             "cursor": {
                 "consumer": consumer,
                 "advanced": bool(consumer and not no_advance and not peek and not pending_commit),
@@ -1368,7 +1385,8 @@ async def wait_across_nodes(
         "worst": "info",
         "events": [],
         "threads": {},
-        "cursor": {"consumer": consumer, "advanced": False},
+        "sessions": {},
+        "cursor": {"consumer": consumer, "advanced": False, **({"peek": True} if peek else {})},
     }
     if errors:
         out["nodeErrors"] = errors

@@ -725,6 +725,7 @@ class CursorStore:
                 "token": token,
                 "consumer": consumer,
                 "leaseId": lease_id,
+                "cursorDir": str(self.state_dir),
                 "changes": changes,
                 "stagedAt": time.time(),
                 "committed": False,

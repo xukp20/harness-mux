@@ -334,5 +334,3 @@ def test_format_inventory_text_handles_dict_harnesses_and_rpc_global_flags(tmp_p
     assert resp["ok"] is True
     assert Path(resp["result"]["busDir"]).resolve() == bus_dir.resolve()
     assert Path(resp["result"]["stateDir"]).resolve() == state_dir.resolve()
-
-

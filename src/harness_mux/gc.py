@@ -4,14 +4,17 @@ from __future__ import annotations
 from contextlib import contextmanager
 import math
 from pathlib import Path
+import re
 import time
 
 import psutil
 
-from .config import ConfigUsageError, default_local_node_id
+from .config import ConfigUsageError, default_local_node_id, normalize_harness_name
 from .inbox import InboxStore
 from .presence import PresenceStore
 from .state import FileLock, read_json
+
+_TUNNEL_LOG_RE = re.compile(r"^(?P<base>.+)\.log(?:\.\d+)?$")
 
 
 def _safe_read_json(path: Path):
@@ -52,10 +55,37 @@ def validate_gc_days(max_age_days: float, trim_inbox_days: float | None) -> None
         raise ConfigUsageError("--trim-inbox-days must be finite and nonnegative")
 
 
-def _pid_alive(pid: int | None) -> bool:
+def _pid_alive(pid: int | None, expected_created: float | None = None) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
-    return psutil.pid_exists(pid)
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if expected_created is not None and abs(float(proc.create_time()) - float(expected_created)) > 3.0:
+            return False
+        return True
+    except (psutil.Error, OSError):
+        return False
+
+
+def _validate_driver_retention_days(retention_map: dict[str, float] | None) -> dict[str, float]:
+    if not retention_map:
+        return {}
+    out: dict[str, float] = {}
+    for raw_k, raw_v in retention_map.items():
+        if raw_v is None:
+            continue
+        if isinstance(raw_v, bool):
+            raise ConfigUsageError(f"Invalid logRetentionDays for '{raw_k}': must be finite and nonnegative")
+        try:
+            days = float(raw_v)
+        except (TypeError, ValueError) as exc:
+            raise ConfigUsageError(f"Invalid logRetentionDays for '{raw_k}': must be finite and nonnegative") from exc
+        if not math.isfinite(days) or days < 0:
+            raise ConfigUsageError(f"Invalid logRetentionDays for '{raw_k}': must be finite and nonnegative")
+        out[normalize_harness_name(str(raw_k))] = days
+    return out
 
 
 def run_gc(
@@ -68,11 +98,13 @@ def run_gc(
     node_id: str | None = None,
     max_age_days: float = 14.0,
     trim_inbox_days: float | None = None,
+    driver_log_retention_days: dict[str, float] | None = None,
     dry_run: bool = False,
     now: float | None = None,
 ) -> dict:
     """Clean expired receipts/watches without touching mail, cursors, or active locks."""
     validate_gc_days(max_age_days, trim_inbox_days)
+    per_harness_retention = _validate_driver_retention_days(driver_log_retention_days)
     current_time = time.time() if now is None else now
     cutoff = current_time - max_age_days * 86400.0
 
@@ -198,6 +230,8 @@ def run_gc(
             for harness_dir in sorted(sessions_root.iterdir()):
                 if not harness_dir.is_dir() or harness_dir.name.startswith("."):
                     continue
+                h_days = per_harness_retention.get(harness_dir.name, max_age_days)
+                h_cutoff = current_time - h_days * 86400.0
                 for sdir in sorted(harness_dir.iterdir()):
                     if not sdir.is_dir() or sdir.name.startswith("."):
                         continue
@@ -212,43 +246,69 @@ def run_gc(
                                 isinstance(meta, dict)
                                 and (
                                     meta.get("status") in {"starting", "running"}
-                                    or _pid_alive(meta.get("runnerPid"))
-                                    or _pid_alive(meta.get("childPid"))
+                                    or _pid_alive(meta.get("runnerPid"), meta.get("runnerPidCreated"))
+                                    or _pid_alive(meta.get("childPid"), meta.get("childPidCreated"))
                                 )
                             )
                         )
-                        # Always eligible for rotated logs once older than cutoff
+                        # Always eligible for rotated logs once older than per-harness cutoff
                         for rot in sorted(list(sdir.glob("events.jsonl.*")) + list(sdir.glob("stderr.log.*"))):
-                            if _old_file(rot, cutoff):
+                            if _old_file(rot, h_cutoff):
                                 session_logs_removed += remove(rot)
                         if active:
                             skipped_active += 1
                             continue
                         for log_file in (sdir / "stderr.log",):
-                            if log_file.exists() and _old_file(log_file, cutoff):
+                            if log_file.exists() and _old_file(log_file, h_cutoff):
                                 session_logs_removed += remove(log_file)
 
         tunnels_root = state_dir / "tunnels"
-        if tunnels_root.is_dir():
-            for log_file in sorted(tunnels_root.glob("*.log*")):
-                if not _old_file(log_file, cutoff):
+        tunnel_log_dirs = [tunnels_root / "active", tunnels_root / "autostart", tunnels_root]
+        for tdir in tunnel_log_dirs:
+            if not tdir.is_dir():
+                continue
+            is_autostart_dir = tdir.name == "autostart"
+            for log_file in sorted(tdir.iterdir()):
+                if not log_file.is_file():
                     continue
-                # Skip log of an active tunnel watcher
-                base = log_file.name.split(".log", 1)[0]
-                state_path = tunnels_root / f"{base}.json"
-                if state_path.exists():
-                    tdata, ok = _safe_read_json(state_path)
-                    if not ok or (
-                        isinstance(tdata, dict)
-                        and (
-                            tdata.get("status") == "deregister_pending"
-                            or _pid_alive(tdata.get("pid"))
-                            or _pid_alive(tdata.get("supervisorPid"))
-                        )
-                    ):
+                m_log = _TUNNEL_LOG_RE.match(log_file.name)
+                if not m_log or not _old_file(log_file, cutoff):
+                    continue
+                base = m_log.group("base")
+                state_path = tdir / f"{base}.json"
+                runtime_path = tdir / f"{base}.runtime.json"
+                lock_path = tdir / f"{base}.lock"
+                with _cleanup_lock(lock_path, dry_run=dry_run) as free:
+                    if not free:
                         skipped_active += 1
                         continue
-                tunnel_logs_removed += remove(log_file)
+                    if not _old_file(log_file, cutoff):
+                        continue
+                    is_active_tunnel = False
+                    if state_path.exists():
+                        tdata, ok = _safe_read_json(state_path)
+                        if not ok or (
+                            isinstance(tdata, dict)
+                            and (
+                                tdata.get("status") in {"deregister_pending", "cleanup_pending"}
+                                or (is_autostart_dir and tdata.get("desired") != "stopped")
+                                or _pid_alive(tdata.get("pid"), tdata.get("created"))
+                                or _pid_alive(tdata.get("supervisorPid"), tdata.get("supervisorCreated"))
+                                or _pid_alive(tdata.get("servicePid"), tdata.get("serviceCreated"))
+                            )
+                        ):
+                            is_active_tunnel = True
+                    if not is_active_tunnel and runtime_path.exists():
+                        rdata, rok = _safe_read_json(runtime_path)
+                        if not rok or (
+                            isinstance(rdata, dict)
+                            and _pid_alive(rdata.get("servicePid"), rdata.get("serviceCreated"))
+                        ):
+                            is_active_tunnel = True
+                    if is_active_tunnel:
+                        skipped_active += 1
+                        continue
+                    tunnel_logs_removed += remove(log_file)
 
     inbox_trimmed_events = 0
     inbox_channels_trimmed = 0

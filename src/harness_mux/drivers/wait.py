@@ -16,14 +16,15 @@ from .store import SessionOverlayStore
 
 _SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2}
 
-_TERMINAL_EVENT_KINDS = frozenset({
-    "turn_completed",
+_ABNORMAL_TERMINAL_KINDS = frozenset({
     "turn_failed",
     "turn_interrupted",
     "permission_denied",
     "waiting_for_input",
     "delivery_unknown",
 })
+
+_TERMINAL_EVENT_KINDS = frozenset({"turn_completed", *_ABNORMAL_TERMINAL_KINDS})
 
 
 def session_cursor_key(node_id: str, harness: str, session_id: str) -> str:
@@ -42,10 +43,14 @@ def evaluate_driver_sessions(
     idle_timeout: float = 0.0,
     idle_since: dict[str, tuple[float | None, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Scan local driver sessions incrementally against `working_sessions` watermarks.
+    """Scan local driver sessions incrementally across rotated segments against `working_sessions`.
 
-    Mutates `working_sessions` ONLY up to the highest `seq` of events emitted or initialized,
-    preserving strict at-least-once semantics with stable event IDs.
+    - Reads all retained rotated segments (`events.jsonl.<gen>` + `events.jsonl`) in order.
+    - Emits `session_cursor_gap` if GC pruned unconsumed sequences before `after_seq`.
+    - Buffers incremental assistant text per turn so markers split across delta frames are never missed
+      and duplicate text in terminal frames never double-triggers markers.
+    - When `markers` are configured, suppresses normal `turn_completed` wakes (matching Codex semantics)
+      while still waking on abnormal terminal states (`turn_failed`, `turn_interrupted`, etc.).
     """
     marker_list = [m for m in (markers or []) if m]
     emitted: list[dict[str, Any]] = []
@@ -93,19 +98,72 @@ def evaluate_driver_sessions(
             working_sessions[skey] = state
 
         after_seq = int(state.get("lastSeq") or 0)
-        raw_events, high_seq, gen = store.read_events(harness, session_id, after_seq=after_seq)
-        max_emitted_seq = after_seq
+        raw_events, high_seq, gen, cursor_gap = store.read_events_with_gap(
+            harness, session_id, after_seq=after_seq
+        )
+        max_contiguous_seq = after_seq
+
+        if cursor_gap is not None:
+            gap_key = f"{cursor_gap['fromSeq']}:{cursor_gap['toSeq']}"
+            if state.get("ackedGap") != gap_key:
+                emitted.append({
+                    "id": f"drv:{harness}:{session_id}:gap:{gap_key}",
+                    "source": "session",
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "node": node_id,
+                    "kind": "session_cursor_gap",
+                    "severity": "warning",
+                    "ts": time.time(),
+                    "fromSeq": cursor_gap["fromSeq"],
+                    "toSeq": cursor_gap["toSeq"],
+                    "summary": (
+                        f"Session {harness}:{session_id} skipped pruned event sequences "
+                        f"{cursor_gap['fromSeq']}..{cursor_gap['toSeq']}"
+                    ),
+                })
+                state["ackedGap"] = gap_key
+
+        # Track per-turn concatenated text for cross-frame marker matching and deduplication.
+        turn_text: dict[str, str] = {}
+        seen_marker_keys: set[str] = set(state.get("matchedMarkers") or [])
+        marker_keys_order: list[str] = list(state.get("matchedMarkers") or [])
 
         for ev in raw_events:
             seq = int(ev.get("seq") or 0)
             kind = str(ev.get("kind") or "")
             text = ev.get("text")
+            turn_key = str(ev.get("turnId") or "_default")
             ev_id = ev.get("id") or f"drv:{harness}:{session_id}:{gen}:{seq}"
 
-            # 1. Marker wake check on assistant text/deltas
-            if marker_list and isinstance(text, str) and text:
-                matches = match_markers(text, marker_list, mode=marker_mode)
+            # 1. Cross-frame marker wake check on accumulated per-turn assistant text
+            if marker_list and isinstance(text, str) and text and kind in {
+                "assistant_delta",
+                "assistant_message",
+                "turn_completed",
+            }:
+                prev_buf = turn_text.get(turn_key, "")
+                if kind == "assistant_delta":
+                    cur_buf = prev_buf + text
+                elif kind == "assistant_message":
+                    cur_buf = f"{prev_buf}\n{text}" if prev_buf and not prev_buf.endswith("\n") else (prev_buf + text)
+                else:
+                    # Terminal summary text: only append if it wasn't already streamed via deltas/messages.
+                    if not prev_buf:
+                        cur_buf = text
+                    elif text.strip() and text.strip() not in prev_buf:
+                        cur_buf = f"{prev_buf}\n{text}"
+                    else:
+                        cur_buf = prev_buf
+                turn_text[turn_key] = cur_buf
+
+                matches = match_markers(cur_buf, marker_list, mode=marker_mode)
                 for idx, (matched_marker, matched_line) in enumerate(matches):
+                    dedup_key = f"{turn_key}:{matched_marker}:{matched_line}"
+                    if dedup_key in seen_marker_keys:
+                        continue
+                    seen_marker_keys.add(dedup_key)
+                    marker_keys_order.append(dedup_key)
                     emitted.append({
                         "id": f"{ev_id}:marker:{idx}",
                         "source": "session",
@@ -120,41 +178,45 @@ def evaluate_driver_sessions(
                         "seq": seq,
                         "summary": matched_line[:200],
                     })
-                    max_emitted_seq = max(max_emitted_seq, seq)
+                    max_contiguous_seq = max(max_contiguous_seq, seq)
 
             # 2. Terminal / actionable turn events
             if kind in _TERMINAL_EVENT_KINDS:
-                severity = ev.get("severity") or (
-                    "info"
-                    if kind == "turn_completed"
-                    else ("warning" if kind in {"turn_interrupted", "waiting_for_input", "permission_denied"} else "error")
-                )
-                emitted.append({
-                    "id": ev_id,
-                    "source": "session",
-                    "harness": harness,
-                    "sessionId": session_id,
-                    "node": node_id,
-                    "kind": f"session_{kind}",
-                    "status": ev.get("status") or status,
-                    "severity": severity,
-                    "ts": ev.get("ts") or time.time(),
-                    "turnId": ev.get("turnId"),
-                    "seq": seq,
-                    "summary": ev.get("summary") or kind,
-                    **({"text": text} if text else {}),
-                    **({"error": ev["error"]} if ev.get("error") else {}),
-                })
-                max_emitted_seq = max(max_emitted_seq, seq)
+                suppress_normal_complete = bool(marker_list) and kind == "turn_completed"
+                if not suppress_normal_complete:
+                    severity = ev.get("severity") or (
+                        "info"
+                        if kind == "turn_completed"
+                        else ("warning" if kind in {"turn_interrupted", "waiting_for_input", "permission_denied"} else "error")
+                    )
+                    emitted.append({
+                        "id": ev_id,
+                        "source": "session",
+                        "harness": harness,
+                        "sessionId": session_id,
+                        "node": node_id,
+                        "kind": f"session_{kind}",
+                        "status": ev.get("status") or status,
+                        "severity": severity,
+                        "ts": ev.get("ts") or time.time(),
+                        "turnId": ev.get("turnId"),
+                        "seq": seq,
+                        "summary": ev.get("summary") or kind,
+                        **({"text": text} if text else {}),
+                        **({"error": ev["error"]} if ev.get("error") else {}),
+                    })
+                max_contiguous_seq = max(max_contiguous_seq, seq)
                 state["ackedTurnId"] = ev.get("turnId")
-            else:
-                # Non-wake intermediate event (e.g. turn_started, assistant_delta without marker)
-                # Advance watermark only past non-wake events if we aren't dropping a later wake event.
-                if not marker_list:
-                    max_emitted_seq = max(max_emitted_seq, seq)
+                turn_text.pop(turn_key, None)
+            elif not marker_list:
+                # Without marker matching, non-wake intermediate events can advance watermark safely.
+                max_contiguous_seq = max(max_contiguous_seq, seq)
 
-        if max_emitted_seq > after_seq or state.get("logGeneration") != gen:
-            state["lastSeq"] = max_emitted_seq
+        if marker_keys_order:
+            state["matchedMarkers"] = marker_keys_order[-64:]
+
+        if max_contiguous_seq > after_seq or state.get("logGeneration") != gen:
+            state["lastSeq"] = max_contiguous_seq
             state["logGeneration"] = gen
 
         # 3. Idle timeout check

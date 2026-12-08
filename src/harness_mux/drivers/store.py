@@ -1,12 +1,14 @@
 """Node-local session overlay store, exclusive native-session locks, and 3-state receipts."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager, suppress
 import copy
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 import uuid
@@ -19,17 +21,38 @@ SESSION_SCHEMA_VERSION = 1
 DEFAULT_MAX_EVENTS_BYTES = 10 * 1024 * 1024  # 10 MiB before rotation
 DEFAULT_MAX_STDERR_BYTES = 2 * 1024 * 1024   # 2 MiB before rotation
 
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_INVALID_SESSION_ID_CHARS = set('/\\<>:"|?*\x00')
+_RECEIPT_STATE_RANK = {
+    "pending": 0,
+    "running": 1,
+    "delivery_unknown": 2,
+    "interrupted": 3,
+    "finished": 3,
+}
+
 
 def validate_session_id(session_id: str) -> str:
-    cleaned = (session_id or "").strip()
+    if not isinstance(session_id, str):
+        raise ConfigUsageError(f"Invalid session ID: {session_id!r}")
+    cleaned = session_id.strip()
     if (
         not cleaned
+        or cleaned != session_id
         or len(cleaned) > 128
-        or any(ch in cleaned for ch in "/\\\x00")
+        or cleaned in {".", ".."}
         or ".." in cleaned
-        or any(ord(ch) < 32 for ch in cleaned)
+        or cleaned.endswith((".", " "))
+        or any(ch in _INVALID_SESSION_ID_CHARS or ord(ch) < 32 for ch in cleaned)
     ):
         raise ConfigUsageError(f"Invalid session ID: {session_id!r}")
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise ConfigUsageError(f"Invalid session ID (reserved device name): {session_id!r}")
     return cleaned
 
 
@@ -61,7 +84,15 @@ class SessionOverlayStore:
         return self.sessions_root / canonical
 
     def session_dir(self, harness: str, session_id: str) -> Path:
-        return self.harness_dir(harness) / validate_session_id(session_id)
+        root = self.harness_dir(harness)
+        sid = validate_session_id(session_id)
+        target = root / sid
+        # Verify resolved path stays strictly inside the harness root (guards against alias tricks).
+        root_res = root.resolve()
+        target_res = target.resolve()
+        if target_res.parent != root_res:
+            raise ConfigUsageError(f"Invalid session ID (path escapes harness root): {session_id!r}")
+        return target
 
     def meta_path(self, harness: str, session_id: str) -> Path:
         return self.session_dir(harness, session_id) / "session.json"
@@ -261,13 +292,58 @@ class SessionOverlayStore:
 
         raise ConfigUsageError("Specify --session or --name")
 
+    def _event_segment_paths(self, harness: str, session_id: str) -> list[Path]:
+        """Return all retained event log segments in chronological generation order."""
+        sdir = self.session_dir(harness, session_id)
+        if not sdir.is_dir():
+            return []
+        rotated: list[tuple[int, Path]] = []
+        for cand in sdir.glob("events.jsonl.*"):
+            suffix = cand.name[len("events.jsonl."):]
+            if suffix.isdigit():
+                rotated.append((int(suffix), cand))
+        rotated.sort(key=lambda pair: pair[0])
+        paths = [p for _, p in rotated]
+        active = self.events_path(harness, session_id)
+        if active.is_file():
+            paths.append(active)
+        return paths
+
+    @staticmethod
+    def _scan_tail_highest_seq_and_newline(path: Path) -> tuple[int, bool]:
+        """Inspect the tail of an active event log to recover durable seq and detect incomplete trailing lines."""
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return 0, False
+            read_len = min(size, 65536)
+            with path.open("rb") as fh:
+                fh.seek(size - read_len)
+                tail = fh.read(read_len)
+        except OSError:
+            return 0, False
+        needs_newline = bool(tail) and not tail.endswith(b"\n")
+        max_seq = 0
+        for raw_line in tail.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                obj = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(obj, dict):
+                seq = int(obj.get("seq") or 0)
+                if seq > max_seq:
+                    max_seq = seq
+        return max_seq, needs_newline
+
     def append_event(
         self,
         harness: str,
         session_id: str,
         event: dict[str, Any],
     ) -> dict[str, Any]:
-        """Append a normalized event with monotonic `seq` and log-rotation awareness."""
+        """Append a normalized event with monotonic `seq`, crash recovery, and log-rotation awareness."""
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
         with self.lock_session(canonical, sid):
@@ -276,15 +352,26 @@ class SessionOverlayStore:
                 raise ConfigUsageError(f"Unknown session '{sid}' for harness '{canonical}'")
             ev_path = self.events_path(canonical, sid)
             gen = int(current.get("logGeneration") or 1)
+            durable_seq = int(current.get("lastSeq") or 0)
+            needs_newline = False
+
             if ev_path.exists():
+                tail_seq, needs_newline = self._scan_tail_highest_seq_and_newline(ev_path)
+                if tail_seq > durable_seq:
+                    durable_seq = tail_seq
                 try:
                     if ev_path.stat().st_size >= self.max_events_bytes:
                         rotated = ev_path.with_name(f"events.jsonl.{gen}")
+                        while rotated.exists():
+                            gen += 1
+                            rotated = ev_path.with_name(f"events.jsonl.{gen}")
                         ev_path.replace(rotated)
                         gen += 1
+                        needs_newline = False
                 except OSError:
                     pass
-            seq = int(current.get("lastSeq") or 0) + 1
+
+            seq = durable_seq + 1
             record = {
                 "seq": seq,
                 "logGeneration": gen,
@@ -294,7 +381,8 @@ class SessionOverlayStore:
                 **event,
             }
             record.setdefault("id", f"drv:{canonical}:{sid}:{gen}:{seq}")
-            line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+            prefix = b"\n" if needs_newline else b""
+            line = prefix + (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
             private_dir(ev_path.parent)
             fd = os.open(ev_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
@@ -308,6 +396,69 @@ class SessionOverlayStore:
             atomic_json(self.meta_path(canonical, sid), current)
             return record
 
+    def read_events_with_gap(
+        self,
+        harness: str,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int, dict[str, int] | None]:
+        """Streaming NDJSON event reader across all retained rotated generations + gap detection.
+
+        Returns `(events, highest_seq, log_generation, cursor_gap)`.
+        `cursor_gap` is `{"fromSeq": ..., "toSeq": ...}` when `after_seq > 0` and earlier
+        unconsumed sequences were pruned from disk by GC.
+        """
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        meta = self.read_session(canonical, sid)
+        gen = int((meta or {}).get("logGeneration") or 1)
+        high_seq = int((meta or {}).get("lastSeq") or 0)
+        segments = self._event_segment_paths(canonical, sid)
+        if not segments:
+            gap = {"fromSeq": after_seq + 1, "toSeq": high_seq} if after_seq > 0 and high_seq > after_seq else None
+            return ([], high_seq, gen, gap)
+
+        use_window = limit is not None and limit > 0
+        window: deque[dict[str, Any]] | list[dict[str, Any]] = deque(maxlen=limit) if use_window else []
+        min_retained_seq: int | None = None
+        last_seen_seq = 0
+
+        for seg_path in segments:
+            try:
+                with seg_path.open("rb") as fh:
+                    for raw_line in fh:
+                        if not raw_line.strip():
+                            continue
+                        try:
+                            obj = json.loads(raw_line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            # Tolerate partial trailing line mid-write.
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        seq = int(obj.get("seq") or 0)
+                        if seq <= 0:
+                            continue
+                        if min_retained_seq is None or seq < min_retained_seq:
+                            min_retained_seq = seq
+                        if seq > high_seq:
+                            high_seq = seq
+                        if seq > after_seq and seq > last_seen_seq:
+                            last_seen_seq = seq
+                            window.append(obj)
+            except OSError:
+                continue
+
+        events = list(window)
+        cursor_gap: dict[str, int] | None = None
+        if after_seq > 0 and min_retained_seq is not None and min_retained_seq > after_seq + 1:
+            cursor_gap = {"fromSeq": after_seq + 1, "toSeq": min_retained_seq - 1}
+        elif after_seq > 0 and min_retained_seq is None and high_seq > after_seq:
+            cursor_gap = {"fromSeq": after_seq + 1, "toSeq": high_seq}
+        return (events, high_seq, gen, cursor_gap)
+
     def read_events(
         self,
         harness: str,
@@ -316,41 +467,13 @@ class SessionOverlayStore:
         after_seq: int = 0,
         limit: int | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
-        """Tolerant NDJSON event reader (ignores truncated trailing partial line during concurrent write).
+        """Tolerant streaming NDJSON reader across all retained log segments.
 
         Returns `(events, highest_seq, log_generation)`.
         """
-        canonical = normalize_harness_name(harness)
-        sid = validate_session_id(session_id)
-        meta = self.read_session(canonical, sid)
-        gen = int((meta or {}).get("logGeneration") or 1)
-        high_seq = int((meta or {}).get("lastSeq") or 0)
-        ev_path = self.events_path(canonical, sid)
-        if not ev_path.exists():
-            return ([], high_seq, gen)
-        try:
-            raw = ev_path.read_bytes()
-        except OSError:
-            return ([], high_seq, gen)
-
-        events: list[dict[str, Any]] = []
-        for raw_line in raw.splitlines():
-            if not raw_line.strip():
-                continue
-            try:
-                obj = json.loads(raw_line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Tolerate partial trailing line mid-write.
-                continue
-            if not isinstance(obj, dict):
-                continue
-            seq = int(obj.get("seq") or 0)
-            if seq > high_seq:
-                high_seq = seq
-            if seq > after_seq:
-                events.append(obj)
-        if limit is not None and limit > 0 and len(events) > limit:
-            events = events[-limit:]
+        events, high_seq, gen, _ = self.read_events_with_gap(
+            harness, session_id, after_seq=after_seq, limit=limit
+        )
         return (events, high_seq, gen)
 
     def append_stderr(self, harness: str, session_id: str, chunk: bytes) -> None:
@@ -443,13 +566,18 @@ class SessionOverlayStore:
         result: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
-        if state not in {"pending", "running", "finished", "interrupted", "delivery_unknown"}:
+        if state not in _RECEIPT_STATE_RANK:
             raise ValueError(f"Invalid receipt state: {state}")
         rpath = self.receipt_path(request_id)
         private_dir(self.receipts_root)
         with FileLock(self.receipt_lock_path(request_id), timeout=15):
             rec = read_json(rpath)
             if not isinstance(rec, dict):
+                return
+            cur_state = str(rec.get("state") or "pending")
+            # Enforce strictly monotonic receipt transitions so a late parent `running` write
+            # can never regress an already-finished or interrupted receipt.
+            if _RECEIPT_STATE_RANK.get(state, 0) < _RECEIPT_STATE_RANK.get(cur_state, 0):
                 return
             rec["state"] = state
             rec["updatedAt"] = time.time()

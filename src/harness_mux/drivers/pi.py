@@ -1,4 +1,4 @@
-"""PiDriver: Layer 1 detached-CLI driver for Pi (`pi -p --mode json --session-id <id>`)."""
+"""PiDriver: Layer 1 detached-CLI driver for Pi (`pi -p --mode json --session <id>`)."""
 from __future__ import annotations
 
 import json

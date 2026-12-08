@@ -172,6 +172,12 @@ class DetachedCliDriver:
                 "multi_provider",
                 f"Harness '{self.name}' does not support --provider; omit --provider or use a multi-provider harness (codex, pi)",
             )
+        if model is not None and not self.capabilities.supports_model:
+            raise UnsupportedCapabilityError(
+                self.name,
+                "model",
+                f"Harness '{self.name}' does not support --model CLI overrides; configure the model in {self.name}'s own profile/config",
+            )
         if effort is not None and not self.capabilities.supports_effort:
             raise UnsupportedCapabilityError(
                 self.name,
@@ -275,22 +281,32 @@ class DetachedCliDriver:
             effort=effort,
             permission_mode=effective_perm,
         )
-        spawned = spawn_detached_turn(
-            self.store,
-            harness=self.name,
-            session_id=session["sessionId"],
-            turn_id=turn_id,
-            binary=binary,
-            cli_args=cli_args,
-            prompt=message,
-            prompt_delivery=self.prompt_delivery,
-            prompt_flag=self.prompt_flag,
-            cwd=session["cwd"],
-            env_overrides=self.build_env_overrides(session=session),
-            request_id=req_id,
-            native_storage_root=session.get("nativeStorageRoot"),
-            native_session_id=session.get("nativeSessionId"),
-        )
+        try:
+            spawned = spawn_detached_turn(
+                self.store,
+                harness=self.name,
+                session_id=session["sessionId"],
+                turn_id=turn_id,
+                binary=binary,
+                cli_args=cli_args,
+                prompt=message,
+                prompt_delivery=self.prompt_delivery,
+                prompt_flag=self.prompt_flag,
+                cwd=session["cwd"],
+                env_overrides=self.build_env_overrides(session=session),
+                request_id=req_id,
+                native_storage_root=session.get("nativeStorageRoot"),
+                native_session_id=session.get("nativeSessionId"),
+            )
+        except ConfigUsageError as exc:
+            self.store.update_receipt(
+                req_id,
+                state="finished",
+                session_id=session["sessionId"],
+                result={**result, "accepted": False, "status": "failed"},
+                error=str(exc),
+            )
+            raise
         result.update(spawned)
         self.store.update_receipt(req_id, state="running", session_id=session["sessionId"], result=result)
         if wait:
@@ -355,22 +371,32 @@ class DetachedCliDriver:
             effort=eff_effort,
             permission_mode=eff_perm,
         )
-        spawned = spawn_detached_turn(
-            self.store,
-            harness=self.name,
-            session_id=session_id,
-            turn_id=turn_id,
-            binary=binary,
-            cli_args=cli_args,
-            prompt=message,
-            prompt_delivery=self.prompt_delivery,
-            prompt_flag=self.prompt_flag,
-            cwd=session["cwd"],
-            env_overrides=self.build_env_overrides(session=session),
-            request_id=req_id,
-            native_storage_root=session.get("nativeStorageRoot"),
-            native_session_id=session.get("nativeSessionId"),
-        )
+        try:
+            spawned = spawn_detached_turn(
+                self.store,
+                harness=self.name,
+                session_id=session_id,
+                turn_id=turn_id,
+                binary=binary,
+                cli_args=cli_args,
+                prompt=message,
+                prompt_delivery=self.prompt_delivery,
+                prompt_flag=self.prompt_flag,
+                cwd=session["cwd"],
+                env_overrides=self.build_env_overrides(session=session),
+                request_id=req_id,
+                native_storage_root=session.get("nativeStorageRoot"),
+                native_session_id=session.get("nativeSessionId"),
+            )
+        except ConfigUsageError as exc:
+            self.store.update_receipt(
+                req_id,
+                state="finished",
+                session_id=session_id,
+                result={"harness": self.name, "sessionId": session_id, "turnId": turn_id, "accepted": False, "status": "failed"},
+                error=str(exc),
+            )
+            raise
         self.store.update_receipt(req_id, state="running", session_id=session_id, result=spawned)
         result = dict(spawned)
         if wait:
@@ -472,23 +498,33 @@ class DetachedCliDriver:
             effort=eff_effort,
             permission_mode=effective_perm,
         )
-        spawned = spawn_detached_turn(
-            self.store,
-            harness=self.name,
-            session_id=new_sid,
-            turn_id=turn_id,
-            binary=binary,
-            cli_args=cli_args,
-            prompt=fork_prompt,
-            prompt_delivery=self.prompt_delivery,
-            prompt_flag=self.prompt_flag,
-            cwd=session["cwd"],
-            env_overrides=self.build_env_overrides(session=session),
-            request_id=req_id,
-            native_storage_root=session.get("nativeStorageRoot"),
-            native_session_id=session.get("nativeSessionId"),
-            lock_native_session_id=source_native_id,
-        )
+        try:
+            spawned = spawn_detached_turn(
+                self.store,
+                harness=self.name,
+                session_id=new_sid,
+                turn_id=turn_id,
+                binary=binary,
+                cli_args=cli_args,
+                prompt=fork_prompt,
+                prompt_delivery=self.prompt_delivery,
+                prompt_flag=self.prompt_flag,
+                cwd=session["cwd"],
+                env_overrides=self.build_env_overrides(session=session),
+                request_id=req_id,
+                native_storage_root=session.get("nativeStorageRoot"),
+                native_session_id=session.get("nativeSessionId"),
+                lock_native_session_id=source_native_id,
+            )
+        except ConfigUsageError as exc:
+            self.store.update_receipt(
+                req_id,
+                state="finished",
+                session_id=new_sid,
+                result={**result, "accepted": False, "status": "failed"},
+                error=str(exc),
+            )
+            raise
         result.update(spawned)
         self.store.update_receipt(req_id, state="running", session_id=new_sid, result=result)
         if wait:
@@ -537,4 +573,4 @@ class DetachedCliDriver:
         }
 
     async def interrupt(self, session_id: str, *, turn_id: str | None = None) -> dict[str, Any]:
-        return interrupt_session_process(self.store, self.name, session_id)
+        return interrupt_session_process(self.store, self.name, session_id, turn_id=turn_id)

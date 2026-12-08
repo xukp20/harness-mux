@@ -399,3 +399,39 @@ async def locked(path: Path, timeout: float = 30, *, shared_fs: bool = False, le
         yield
     finally:
         lock.release()
+
+
+def build_hmux_subprocess_argv(
+    subcommand_args: list[str],
+    *,
+    python_executable: str | None = None,
+    home_dir: Path | None = None,
+    config_path: Path | None = None,
+    state_dir: Path | None = None,
+    bus_dir: Path | None = None,
+) -> list[str]:
+    """Build a reliable argv to launch an internal hmux helper subprocess across all install layouts.
+
+    - Source checkout & portable installs (`scripts/install.py`): `<root>/src/harness_mux` + `<root>/scripts/run.py`
+      (adds both `src/` and `runtime-deps/` to `sys.path`).
+    - Wheel / editable / site-packages installs: `python -B -m harness_mux.cli`.
+    """
+    py = python_executable or sys.executable
+    pkg_dir = Path(__file__).resolve().parent
+    src_parent = pkg_dir.parent
+    run_py = src_parent.parent / "scripts" / "run.py"
+    if src_parent.name == "src" and run_py.is_file():
+        argv = [py, "-I", "-B", str(run_py)]
+    else:
+        argv = [py, "-B", "-m", "harness_mux.cli"]
+
+    if home_dir is not None:
+        argv.extend(["--home", str(home_dir)])
+    if config_path is not None:
+        argv.extend(["--config-file", str(config_path)])
+    if state_dir is not None:
+        argv.extend(["--state-dir", str(state_dir)])
+    if bus_dir is not None:
+        argv.extend(["--bus-dir", str(bus_dir)])
+    argv.extend(subcommand_args)
+    return argv

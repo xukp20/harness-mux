@@ -74,7 +74,7 @@ By default, `hmux tunnel` stays strictly on-demand (zero background OS services)
 - **Linux**: user-level `systemd --user` service (`~/.config/systemd/user/hmux-tunnel-<name>.service`)
 
 ```bash
-# Always preview the generated plist / XML / systemd unit and planHash first
+# Always preview the generated plist / .reg / systemd unit and planHash first
 hmux tunnel autostart install win-laptop --dry-run --format text
 
 # Install & start immediately (supports --register-as, --isolated-ssh-config, etc.)
@@ -98,4 +98,4 @@ hmux tunnel autostart uninstall win-laptop
 | `--isolated-ssh-config` | Launch `ssh` with a minimal generated `-F` config to ignore `~/.ssh/config` forwards |
 | `--unsafe-ssh-options` | Pass SSH `-o` options outside the default safe allowlist |
 | `--require-register` | Tear down the tunnel and fail if bridge `tunnel.register` RPC fails or bridge is pre-v0.8.0 |
-| `--allow-remote-mutations` | Explicitly permit `tunnel setup` to append to bridge `authorized_keys` |
+| `--allow-remote-mutations` | Explicitly permit `tunnel setup` to update bridge `~/.ssh/hmux-tunnels.conf` and `~/.ssh/hmux_known_hosts` |

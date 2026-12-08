@@ -27,7 +27,9 @@ class NodeSpec:
     codex_home: str | None = None
     state_dir: str | None = None
     bus_dir: str | None = None
+    config_file: str | None = None
     ssh_options: tuple[str, ...] = field(default_factory=tuple)
+    ssh_config_file: str | None = None
     ssh_multiplex: bool | None = None
     ephemeral_tunnel: bool = False
     tunnel_port: int | None = None
@@ -45,7 +47,9 @@ class NodeSpec:
             codex_home=raw.get("codexHome"),
             state_dir=raw.get("stateDir"),
             bus_dir=raw.get("busDir"),
+            config_file=raw.get("configFile"),
             ssh_options=tuple(raw.get("sshOptions") or ()),
+            ssh_config_file=raw.get("sshConfigFile"),
             ssh_multiplex=raw.get("sshMultiplex"),
             ephemeral_tunnel=bool(raw.get("ephemeralTunnel", False)),
             tunnel_port=int(raw["tunnelPort"]) if raw.get("tunnelPort") is not None else None,
@@ -69,6 +73,8 @@ class NodeSpec:
             out["stateDir"] = self.state_dir
         if self.bus_dir is not None:
             out["busDir"] = self.bus_dir
+        if self.config_file is not None:
+            out["configFile"] = self.config_file
         if self.ssh_options:
             out["sshOptions"] = list(self.ssh_options)
         if self.ssh_multiplex is not None:

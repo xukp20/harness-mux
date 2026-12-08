@@ -56,7 +56,7 @@
 | **Pi** | Full (`agent-mailbox`) | Optional `npm:pi-async@0.5.4` + Layer 1 multi-provider driver | `0.73.0`, `1.8.0` (Win/Linux/macOS) | [docs/harnesses/pi.md](docs/harnesses/pi.md) |
 | **Shell / CI / Custom** | Full (`hmux` CLI) | Blocking `hmux wait --inbox` + pluggable harness adapters | Any POSIX / PowerShell | [docs/harnesses/README.md](docs/harnesses/README.md) |
 
-> *Verified CLI Versions are live-tested reference baselines, not hard version locks. Layer 2 (`mail` / `inbox` / `wait --inbox`) has zero harness-protocol coupling, and Layer 1 detached drivers include shallow generic JSON + raw stdout fallback (`schemaFallback`) to remain resilient across upstream CLI updates.*
+> *Verified CLI Versions record manual pre-release smoke-test baselines across Windows, Linux, and macOS (not hard version locks; automated CI suites run against deterministic mock harnesses). Layer 2 (`mail` / `inbox` / `wait --inbox`) has zero harness-protocol coupling, and Layer 1 detached drivers include shallow generic JSON + raw stdout fallback (`schemaFallback`) to remain resilient across upstream CLI updates.*
 
 Run `hmux harness list --format text` or `hmux harness doctor --format text` for a read-only check across all five harnesses, and `hmux harness setup <name>` to preview guided setup with automatic backup and `--revert` rollback.
 

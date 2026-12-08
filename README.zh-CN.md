@@ -56,7 +56,7 @@
 | **Pi** | 完整支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` + Layer 1 多 Provider 驱动 | `0.73.0`、`1.8.0`（Win/Linux/macOS） | [docs/zh-CN/harnesses/pi.md](docs/zh-CN/harnesses/pi.md) |
 | **Shell / CI / 自定义** | 完整支持（`hmux` CLI） | 阻塞式 `hmux wait --inbox` + 插件式 Adapter | 任意 POSIX / PowerShell | [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md) |
 
-> *“已实测版本参考”仅记录三端实机验证通过的基线版本，并非硬性版本锁。Layer 2（`mail` / `inbox` / `wait --inbox`）与各 Harness 协议完全解耦；Layer 1 独立驱动仅提取极简稳定信号，并内置浅层通用 JSON + 原始 stdout 兜底（`schemaFallback`），可平滑应对上游 CLI 版本演进。*
+> *“已实测版本参考”记录发版前在 Windows / Linux / macOS 上的手动实机验证基线，并非硬性版本锁（自动化 CI 回归测试使用确定性 mock harness）。Layer 2（`mail` / `inbox` / `wait --inbox`）与各 Harness 协议完全解耦；Layer 1 独立驱动仅提取极简稳定信号，并内置浅层通用 JSON + 原始 stdout 兜底（`schemaFallback`），可平滑应对上游 CLI 版本演进。*
 
 执行 `hmux harness list --format text` 或 `hmux harness doctor --format text` 即可对五端进行**纯只读体检**；执行 `hmux harness setup <name>` 可预览变更，显式确认后带时间戳备份写入并随时支持 `--revert` 回滚。
 
