@@ -79,6 +79,8 @@ def run_gc(
     receipts_removed = 0
     watches_removed = 0
     commits_removed = 0
+    session_logs_removed = 0
+    tunnel_logs_removed = 0
     bytes_freed = 0
     skipped_active = 0
 
@@ -122,7 +124,10 @@ def run_gc(
                 if not _old_file(path, cutoff):
                     continue
                 data, ok = _safe_read_json(path)
-                if not ok or (isinstance(data, dict) and data.get("state") == "pending"):
+                if not ok or (
+                    isinstance(data, dict)
+                    and data.get("state") in {"pending", "running", "delivery_unknown"}
+                ):
                     skipped_active += 1
                     continue
                 if bus_only and (not isinstance(data, dict) or data.get("storage") != "bus"):
@@ -187,6 +192,64 @@ def run_gc(
     )
     bytes_freed += presence_bytes
 
+    if not bus_only:
+        sessions_root = state_dir / "sessions"
+        if sessions_root.is_dir():
+            for harness_dir in sorted(sessions_root.iterdir()):
+                if not harness_dir.is_dir() or harness_dir.name.startswith("."):
+                    continue
+                for sdir in sorted(harness_dir.iterdir()):
+                    if not sdir.is_dir() or sdir.name.startswith("."):
+                        continue
+                    with _cleanup_lock(sdir / "session.lock", dry_run=dry_run) as free:
+                        if not free:
+                            skipped_active += 1
+                            continue
+                        meta, ok = _safe_read_json(sdir / "session.json")
+                        active = (
+                            not ok
+                            or (
+                                isinstance(meta, dict)
+                                and (
+                                    meta.get("status") in {"starting", "running"}
+                                    or _pid_alive(meta.get("runnerPid"))
+                                    or _pid_alive(meta.get("childPid"))
+                                )
+                            )
+                        )
+                        # Always eligible for rotated logs once older than cutoff
+                        for rot in sorted(list(sdir.glob("events.jsonl.*")) + list(sdir.glob("stderr.log.*"))):
+                            if _old_file(rot, cutoff):
+                                session_logs_removed += remove(rot)
+                        if active:
+                            skipped_active += 1
+                            continue
+                        for log_file in (sdir / "stderr.log",):
+                            if log_file.exists() and _old_file(log_file, cutoff):
+                                session_logs_removed += remove(log_file)
+
+        tunnels_root = state_dir / "tunnels"
+        if tunnels_root.is_dir():
+            for log_file in sorted(tunnels_root.glob("*.log*")):
+                if not _old_file(log_file, cutoff):
+                    continue
+                # Skip log of an active tunnel watcher
+                base = log_file.name.split(".log", 1)[0]
+                state_path = tunnels_root / f"{base}.json"
+                if state_path.exists():
+                    tdata, ok = _safe_read_json(state_path)
+                    if not ok or (
+                        isinstance(tdata, dict)
+                        and (
+                            tdata.get("status") == "deregister_pending"
+                            or _pid_alive(tdata.get("pid"))
+                            or _pid_alive(tdata.get("supervisorPid"))
+                        )
+                    ):
+                        skipped_active += 1
+                        continue
+                tunnel_logs_removed += remove(log_file)
+
     inbox_trimmed_events = 0
     inbox_channels_trimmed = 0
     if trim_inbox_days is not None:
@@ -210,6 +273,8 @@ def run_gc(
         "watchesFilesRemoved": watches_removed,
         "commitsFilesRemoved": commits_removed,
         "presenceFilesRemoved": presence_removed,
+        "sessionLogsRemoved": session_logs_removed,
+        "tunnelLogsRemoved": tunnel_logs_removed,
         "inboxChannelsTrimmed": inbox_channels_trimmed,
         "inboxEventsTrimmed": inbox_trimmed_events,
         "bytesFreed": bytes_freed,
@@ -226,6 +291,8 @@ def format_gc_text(data: dict) -> str:
         f"- Receipts files removed: {data['receiptsFilesRemoved']}",
         f"- Watches files removed: {data['watchesFilesRemoved']}",
         f"- Commit tokens removed: {data['commitsFilesRemoved']}",
+        f"- Session logs removed: {data.get('sessionLogsRemoved', 0)}",
+        f"- Tunnel logs removed: {data.get('tunnelLogsRemoved', 0)}",
         f"- Inbox events trimmed: {data['inboxEventsTrimmed']} (across {data['inboxChannelsTrimmed']} channels)",
         f"- Space freed: {kb:.1f} KiB ({data['bytesFreed']} bytes) | skippedActive={data['skippedActive']}",
         f"- Preserved untouched: {', '.join(data['preserved'])}",

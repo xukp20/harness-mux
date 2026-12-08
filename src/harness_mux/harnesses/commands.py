@@ -9,6 +9,7 @@ from .base import skill_source, skill_status
 from .registry import ADAPTERS
 from .setup import format_text as format_setup_text, setup
 from ..config import resolve_state_dir
+from ..drivers import DriverRegistry
 
 
 def add_parsers(commands):
@@ -47,12 +48,26 @@ def run(args) -> dict:
         physical = path.resolve() == path.absolute()
         result["bus"] = {"path": str(path), "effectivePath": str(bus), "exists": exists,
                          "physical": physical, "writable": exists and physical and os.access(path, os.W_OK | os.X_OK)}
+        drv_registry = DriverRegistry(
+            resolved["effectiveStateDir"],
+            drivers_config=resolved.get("drivers"),
+            home=args.home,
+            binary=getattr(args, "binary", None),
+            app_socket=getattr(args, "app_socket", None),
+            bus_dir=str(bus),
+            config_path=args.config_file,
+        )
+        result["drivers"] = drv_registry.probe_all(include_version=False)
     for adapter in (ADAPTERS[name],) if name is not None else ADAPTERS.values():
         home = adapter.home()
         row = {"name": adapter.name, "binary": adapter.probe_binary(), "home": str(home),
                "homeExists": home.is_dir(), "skills": skill_status(adapter, home, skill_source(home))}
         if detailed and adapter.diagnostics:
             row.update(adapter.diagnostics(home, bus))
+        if detailed and "drivers" in result:
+            driver_key = "agy" if adapter.name == "gemini" else adapter.name
+            if driver_key in result["drivers"]:
+                row["layer1Driver"] = result["drivers"][driver_key]
         result["harnesses"].append(row)
     return result
 
@@ -74,4 +89,12 @@ def format_text(result: dict) -> str:
         for name in ("asyncExtensions", "recommendedAsyncExtension", "activeProfile", "profiles", "headlessCommand"):
             if name in row:
                 lines.append(f"  {name}  {json.dumps(row[name], ensure_ascii=False)}")
+        if "layer1Driver" in row:
+            drv = row["layer1Driver"]
+            caps = drv.get("capabilities") or {}
+            lines.append(
+                f"  layer1Driver  harness={drv.get('harness')} installed={drv.get('installed')} "
+                f"binary={drv.get('binary') or '(missing)'} transport={caps.get('transport')} "
+                f"fork={caps.get('supportsFork')} multiProvider={caps.get('supportsMultiProvider')}"
+            )
     return "\n".join(lines)

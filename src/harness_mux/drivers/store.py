@@ -1,0 +1,462 @@
+"""Node-local session overlay store, exclusive native-session locks, and 3-state receipts."""
+from __future__ import annotations
+
+from contextlib import contextmanager, suppress
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any
+import uuid
+
+from ..config import CANONICAL_HARNESSES, ConfigUsageError, normalize_harness_name
+from ..state import FileLock, atomic_json, key, private_dir, read_json
+from .base import DriverDeliveryUnknownError
+
+SESSION_SCHEMA_VERSION = 1
+DEFAULT_MAX_EVENTS_BYTES = 10 * 1024 * 1024  # 10 MiB before rotation
+DEFAULT_MAX_STDERR_BYTES = 2 * 1024 * 1024   # 2 MiB before rotation
+
+
+def validate_session_id(session_id: str) -> str:
+    cleaned = (session_id or "").strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or any(ch in cleaned for ch in "/\\\x00")
+        or ".." in cleaned
+        or any(ord(ch) < 32 for ch in cleaned)
+    ):
+        raise ConfigUsageError(f"Invalid session ID: {session_id!r}")
+    return cleaned
+
+
+def _stable_hash(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class SessionOverlayStore:
+    """Node-local lightweight runtime overlay for non-Codex driver sessions.
+
+    Layout under `<stateDir>/sessions/<harness>/<sessionId>/`:
+      - session.json   : atomic metadata (schemaVersion, sessionId, nativeSessionId, cwd, PIDs, status)
+      - events.jsonl   : normalized append-only NDJSON event stream (monotonic `seq` + `logGeneration`)
+      - stderr.log     : isolated child stderr (never mixed into NDJSON parsing)
+      - session.lock   : per-session advisory FileLock
+    """
+
+    def __init__(self, state_dir: Path, *, max_events_bytes: int = DEFAULT_MAX_EVENTS_BYTES):
+        self.state_dir = Path(state_dir)
+        self.sessions_root = self.state_dir / "sessions"
+        self.receipts_root = self.state_dir / "receipts"
+        self.max_events_bytes = max_events_bytes
+
+    def harness_dir(self, harness: str) -> Path:
+        canonical = normalize_harness_name(harness)
+        if canonical == "codex":
+            raise ConfigUsageError("Codex sessions use native app-server SSOT, not SessionOverlayStore")
+        return self.sessions_root / canonical
+
+    def session_dir(self, harness: str, session_id: str) -> Path:
+        return self.harness_dir(harness) / validate_session_id(session_id)
+
+    def meta_path(self, harness: str, session_id: str) -> Path:
+        return self.session_dir(harness, session_id) / "session.json"
+
+    def events_path(self, harness: str, session_id: str) -> Path:
+        return self.session_dir(harness, session_id) / "events.jsonl"
+
+    def stderr_path(self, harness: str, session_id: str) -> Path:
+        return self.session_dir(harness, session_id) / "stderr.log"
+
+    def session_lock_path(self, harness: str, session_id: str) -> Path:
+        return self.session_dir(harness, session_id) / "session.lock"
+
+    def native_lock_path(self, harness: str, native_storage_root: str | None, native_session_id: str) -> Path:
+        canonical = normalize_harness_name(harness)
+        root_key = str(Path(native_storage_root).resolve()) if native_storage_root else "default"
+        digest = hashlib.sha256(f"{canonical}\0{root_key}\0{native_session_id}".encode("utf-8")).hexdigest()[:32]
+        return self.harness_dir(canonical) / ".native-locks" / f"{digest}.lock"
+
+    @contextmanager
+    def lock_session(self, harness: str, session_id: str, *, timeout: float = 15.0):
+        private_dir(self.session_dir(harness, session_id))
+        with FileLock(self.session_lock_path(harness, session_id), timeout=timeout):
+            yield
+
+    @contextmanager
+    def lock_native_session(
+        self,
+        harness: str,
+        native_storage_root: str | None,
+        native_session_id: str,
+        *,
+        timeout: float = 0.0,
+    ):
+        lock_file = self.native_lock_path(harness, native_storage_root, native_session_id)
+        private_dir(lock_file.parent)
+        with FileLock(lock_file, timeout=timeout):
+            yield
+
+    def create_session(
+        self,
+        harness: str,
+        *,
+        session_id: str | None = None,
+        native_session_id: str | None = None,
+        native_storage_root: str | None = None,
+        title: str | None = None,
+        cwd: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        permission_mode: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id or uuid.uuid4().hex[:16])
+        now = time.time()
+        resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd().resolve())
+        record: dict[str, Any] = {
+            "schemaVersion": SESSION_SCHEMA_VERSION,
+            "harness": canonical,
+            "sessionId": sid,
+            "nativeSessionId": native_session_id,
+            "nativeStorageRoot": native_storage_root,
+            "title": title,
+            "cwd": resolved_cwd,
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "permissionMode": permission_mode,
+            "parentSessionId": parent_session_id,
+            "status": "idle",
+            "createdAt": now,
+            "updatedAt": now,
+            "turnCount": 0,
+            "activeTurnId": None,
+            "lastTurnId": None,
+            "lastSeq": 0,
+            "logGeneration": 1,
+            "runnerPid": None,
+            "runnerPidCreated": None,
+            "childPid": None,
+            "childPidCreated": None,
+            "childPgid": None,
+            "lastExitCode": None,
+            "lastError": None,
+            "lastAssistantPreview": None,
+        }
+        with self.lock_session(canonical, sid):
+            if self.meta_path(canonical, sid).exists():
+                raise ConfigUsageError(f"Session '{sid}' already exists for harness '{canonical}'")
+            atomic_json(self.meta_path(canonical, sid), record)
+        return record
+
+    def read_session(self, harness: str, session_id: str) -> dict[str, Any] | None:
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        data = read_json(self.meta_path(canonical, sid))
+        return data if isinstance(data, dict) else None
+
+    def update_session(
+        self, harness: str, session_id: str, patch: dict[str, Any], *, _locked: bool = False
+    ) -> dict[str, Any]:
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+
+        def _do_update() -> dict[str, Any]:
+            current = self.read_session(canonical, sid)
+            if current is None:
+                raise ConfigUsageError(f"Unknown session '{sid}' for harness '{canonical}'")
+            updated = {**current, **patch, "updatedAt": time.time()}
+            atomic_json(self.meta_path(canonical, sid), updated)
+            return updated
+
+        if _locked:
+            return _do_update()
+        with self.lock_session(canonical, sid):
+            return _do_update()
+
+    def list_sessions(
+        self,
+        harness: str | None = None,
+        *,
+        name: str | None = None,
+        provider: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self.sessions_root.is_dir():
+            return []
+        harnesses = (
+            [normalize_harness_name(harness)]
+            if harness and harness != "all"
+            else [h for h in CANONICAL_HARNESSES if h != "codex"]
+        )
+        rows: list[dict[str, Any]] = []
+        for h in harnesses:
+            hdir = self.sessions_root / h
+            if not hdir.is_dir():
+                continue
+            for child in sorted(hdir.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                rec = read_json(child / "session.json")
+                if not isinstance(rec, dict):
+                    continue
+                if provider and rec.get("provider") != provider:
+                    continue
+                if name and name.casefold() not in (rec.get("title") or "").casefold():
+                    continue
+                rows.append(rec)
+        rows.sort(key=lambda r: float(r.get("updatedAt") or 0.0), reverse=True)
+        return rows
+
+    def find_session(
+        self,
+        *,
+        harness: str | None = None,
+        session_id: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        if session_id:
+            sid = validate_session_id(session_id)
+            if harness and harness != "all":
+                rec = self.read_session(harness, sid)
+                if rec is None:
+                    raise ConfigUsageError(f"Unknown session '{sid}' for harness '{harness}'")
+                return rec
+            matches = []
+            for h in CANONICAL_HARNESSES:
+                if h == "codex":
+                    continue
+                rec = self.read_session(h, sid)
+                if rec is not None:
+                    matches.append(rec)
+            if not matches:
+                raise ConfigUsageError(f"Unknown session '{sid}'")
+            if len(matches) > 1:
+                names = ", ".join(m["harness"] for m in matches)
+                raise ConfigUsageError(f"Session '{sid}' exists in multiple harnesses ({names}); specify --harness")
+            return matches[0]
+
+        if name:
+            rows = self.list_sessions(harness=harness)
+            exact = [r for r in rows if (r.get("title") or "") == name]
+            if len(exact) == 1:
+                return exact[0]
+            if len(exact) > 1:
+                raise ConfigUsageError(f"Multiple sessions share exact title {name!r}; specify --session")
+            folded = [r for r in rows if (r.get("title") or "").casefold() == name.casefold()]
+            if len(folded) == 1:
+                return folded[0]
+            partial = [r for r in rows if name.casefold() in (r.get("title") or "").casefold()]
+            if len(partial) == 1:
+                return partial[0]
+            if len(partial) > 1:
+                raise ConfigUsageError(f"Ambiguous session name {name!r}; specify --session")
+            raise ConfigUsageError(f"No session matches name {name!r}")
+
+        raise ConfigUsageError("Specify --session or --name")
+
+    def append_event(
+        self,
+        harness: str,
+        session_id: str,
+        event: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append a normalized event with monotonic `seq` and log-rotation awareness."""
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        with self.lock_session(canonical, sid):
+            current = self.read_session(canonical, sid)
+            if current is None:
+                raise ConfigUsageError(f"Unknown session '{sid}' for harness '{canonical}'")
+            ev_path = self.events_path(canonical, sid)
+            gen = int(current.get("logGeneration") or 1)
+            if ev_path.exists():
+                try:
+                    if ev_path.stat().st_size >= self.max_events_bytes:
+                        rotated = ev_path.with_name(f"events.jsonl.{gen}")
+                        ev_path.replace(rotated)
+                        gen += 1
+                except OSError:
+                    pass
+            seq = int(current.get("lastSeq") or 0) + 1
+            record = {
+                "seq": seq,
+                "logGeneration": gen,
+                "ts": time.time(),
+                "harness": canonical,
+                "sessionId": sid,
+                **event,
+            }
+            record.setdefault("id", f"drv:{canonical}:{sid}:{gen}:{seq}")
+            line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+            private_dir(ev_path.parent)
+            fd = os.open(ev_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            current["lastSeq"] = seq
+            current["logGeneration"] = gen
+            current["updatedAt"] = record["ts"]
+            atomic_json(self.meta_path(canonical, sid), current)
+            return record
+
+    def read_events(
+        self,
+        harness: str,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Tolerant NDJSON event reader (ignores truncated trailing partial line during concurrent write).
+
+        Returns `(events, highest_seq, log_generation)`.
+        """
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        meta = self.read_session(canonical, sid)
+        gen = int((meta or {}).get("logGeneration") or 1)
+        high_seq = int((meta or {}).get("lastSeq") or 0)
+        ev_path = self.events_path(canonical, sid)
+        if not ev_path.exists():
+            return ([], high_seq, gen)
+        try:
+            raw = ev_path.read_bytes()
+        except OSError:
+            return ([], high_seq, gen)
+
+        events: list[dict[str, Any]] = []
+        for raw_line in raw.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                obj = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Tolerate partial trailing line mid-write.
+                continue
+            if not isinstance(obj, dict):
+                continue
+            seq = int(obj.get("seq") or 0)
+            if seq > high_seq:
+                high_seq = seq
+            if seq > after_seq:
+                events.append(obj)
+        if limit is not None and limit > 0 and len(events) > limit:
+            events = events[-limit:]
+        return (events, high_seq, gen)
+
+    def append_stderr(self, harness: str, session_id: str, chunk: bytes) -> None:
+        if not chunk:
+            return
+        path = self.stderr_path(harness, session_id)
+        private_dir(path.parent)
+        try:
+            if path.exists() and path.stat().st_size >= DEFAULT_MAX_STDERR_BYTES:
+                rotated = path.with_name(f"stderr.log.{int(time.time())}")
+                path.replace(rotated)
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, chunk)
+        finally:
+            os.close(fd)
+
+    # ------------------------------------------------------------------
+    # 3-state crash-safe request-id receipts
+    # ------------------------------------------------------------------
+
+    def receipt_path(self, request_id: str) -> Path:
+        return self.receipts_root / f"drv-{key(request_id)}.json"
+
+    def receipt_lock_path(self, request_id: str) -> Path:
+        return self.receipts_root / f"drv-{key(request_id)}.lock"
+
+    def begin_receipt(
+        self,
+        request_id: str,
+        *,
+        harness: str,
+        op: str,
+        fingerprint_payload: dict[str, Any],
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Begin or replay a 3-state mutation receipt.
+
+        Returns `(existing_result_if_replayed, fingerprint)`.
+        - If same request_id + same fingerprint + finished/running/interrupted: returns cached result.
+        - If same request_id + same fingerprint + pending/delivery_unknown: raises DriverDeliveryUnknownError.
+        - If same request_id + different fingerprint: raises ConfigUsageError.
+        """
+        private_dir(self.receipts_root)
+        fp = _stable_hash({"harness": harness, "op": op, **fingerprint_payload})
+        rpath = self.receipt_path(request_id)
+        with FileLock(self.receipt_lock_path(request_id), timeout=15):
+            existing = read_json(rpath)
+            if isinstance(existing, dict):
+                if existing.get("fingerprint") != fp:
+                    raise ConfigUsageError(
+                        f"Request ID '{request_id}' was already used with a different payload"
+                    )
+                state = existing.get("state")
+                if state in {"running", "finished", "interrupted"} and isinstance(existing.get("result"), dict):
+                    return ({**existing["result"], "idempotent": True}, fp)
+                # pending (crashed mid-spawn) or delivery_unknown -> fail closed with exit 7!
+                raise DriverDeliveryUnknownError(
+                    f"Request ID '{request_id}' is in ambiguous state '{state}'; "
+                    "inspect session status/read before retrying with a new request ID",
+                    harness=harness,
+                    session_id=existing.get("sessionId") or session_id,
+                    request_id=request_id,
+                )
+            atomic_json(
+                rpath,
+                {
+                    "requestId": request_id,
+                    "storage": "local",
+                    "harness": harness,
+                    "op": op,
+                    "sessionId": session_id,
+                    "fingerprint": fp,
+                    "state": "pending",
+                    "createdAt": time.time(),
+                    "updatedAt": time.time(),
+                    "result": None,
+                },
+            )
+            return (None, fp)
+
+    def update_receipt(
+        self,
+        request_id: str,
+        *,
+        state: str,
+        session_id: str | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        if state not in {"pending", "running", "finished", "interrupted", "delivery_unknown"}:
+            raise ValueError(f"Invalid receipt state: {state}")
+        rpath = self.receipt_path(request_id)
+        private_dir(self.receipts_root)
+        with FileLock(self.receipt_lock_path(request_id), timeout=15):
+            rec = read_json(rpath)
+            if not isinstance(rec, dict):
+                return
+            rec["state"] = state
+            rec["updatedAt"] = time.time()
+            if session_id is not None:
+                rec["sessionId"] = session_id
+            if result is not None:
+                rec["result"] = copy.deepcopy(result)
+            if error is not None:
+                rec["error"] = error
+            atomic_json(rpath, rec)

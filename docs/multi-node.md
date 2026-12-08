@@ -21,7 +21,7 @@ To keep multi-machine setups unambiguous, `hmux` distinguishes four orthogonal l
 | **3. Agent Harness** | `harness` (`codex`, `claude`, `gemini`, `dsh`, `pi`, `script`) | Host agent runtime. `mail` and `inbox` work across harnesses. Native thread control targets Codex threads. |
 | **4. Session vs Logical Address** | `threadId` / `instanceId` vs `agent@node` / `channel` / `scope` | Ephemeral session instances vs stable Layer 2 messaging addresses owned by a `bus` |
 
-Use the harness guides to set up each host integration before registering it as a node. [Harness setup and diagnostics](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md)
+Use the harness guides to set up each host integration before registering it as a node. [Harness setup and diagnostics](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md) · For NAT-bound workstations that need an on-demand reverse SSH tunnel through a bridge host, see [On-Demand Reverse SSH Tunnel Guide](tunnel.md). For launching non-Codex CLI sessions (`--harness claude|pi|agy|dsh`) locally or remotely, see [Multi-Harness Layer 1 Drivers Guide](drivers.md).
 
 ---
 

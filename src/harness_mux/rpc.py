@@ -18,17 +18,41 @@ import uuid
 
 from . import __version__
 from .compat import LEGACY_REMOTE_COMMAND, RUNTIME_PREFIX, env_get, external_message, hmux_command_missing
-from .config import ConfigUsageError
-from .inbox import ConsumerBusyError, InboxUsageError
+from .config import ConfigUsageError, resolve_state_dir
+from .drivers import (
+    DriverDeliveryUnknownError,
+    DriverRegistry,
+    HarnessNotInstalledError,
+    SessionOverlayStore,
+    UnsupportedCapabilityError,
+    wait_driver_sessions,
+)
+from .inbox import ConsumerBusyError, CursorStore, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
-from .runtime import Runtime, RuntimeFailure, build_doctor_report
+from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
 from .state import FileLock, atomic_json, detect_network_fs, key, locked, private_dir, read_json
 from .tasks import Tasks, TERMINAL, select_name
 from .transport import RpcError, TransportError
+from .tunnel import TunnelUsageError, deregister_ephemeral_tunnel, register_ephemeral_tunnel
 
 
 PROTO_VERSION = 1
+DRIVER_RPC_OPS = (
+    "driver.create",
+    "driver.send",
+    "driver.list",
+    "driver.read",
+    "driver.status",
+    "driver.interrupt",
+    "driver.fork",
+    "driver.wait_peek",
+    "driver.wait_commit",
+)
+TUNNEL_RPC_OPS = (
+    "tunnel.register",
+    "tunnel.deregister",
+)
 _lease_epoch_lock = threading.Lock()
 _last_lease_epoch = 0
 
@@ -278,6 +302,7 @@ class SshTransport:
         self,
         args: dict[str, Any],
         *,
+        op: str = "wait",
         sender: str | None = None,
         origin_node: str | None = None,
         external: bool = False,
@@ -286,7 +311,7 @@ class SshTransport:
     ) -> dict[str, Any]:
         """Run a remote peek-only wait keeping stdin open until result or cancellation."""
         envelope = self._build_envelope(
-            "wait",
+            op,
             args,
             sender=sender,
             origin_node=origin_node,
@@ -387,6 +412,20 @@ async def build_local_inventory(runtime: Runtime, tasks: Tasks) -> dict[str, Any
     except Exception as error:
         if codex_error is None:
             codex_error = str(error)
+    resolved_cfg = resolve_state_dir(
+        home=str(runtime.home),
+        state_dir=str(runtime.state),
+        bus_dir=str(runtime.bus_dir),
+        bus_only=True,
+    )
+    drv_registry = DriverRegistry(
+        runtime.state,
+        drivers_config=resolved_cfg.get("drivers"),
+        codex_runtime=runtime,
+        codex_tasks=tasks,
+    )
+    harnesses = drv_registry.probe_all(include_version=False)
+    driver_sessions = drv_registry.store.list_sessions()
     out: dict[str, Any] = {
         "ok": True,
         "node": runtime.node_id,
@@ -394,8 +433,10 @@ async def build_local_inventory(runtime: Runtime, tasks: Tasks) -> dict[str, Any
         "sharedBus": runtime.shared_bus,
         "os": "windows" if os.name == "nt" else sys.platform,
         "version": __version__,
+        "harnesses": harnesses,
         "servers": servers,
         "threads": threads,
+        "driverSessions": driver_sessions,
         "presence": tasks.presence.list_instances(),
         "inboxChannels": tasks.inboxes.known_channels(),
         "mailScopes": tasks.mail.list_scopes(),
@@ -403,6 +444,177 @@ async def build_local_inventory(runtime: Runtime, tasks: Tasks) -> dict[str, Any
     if codex_error:
         out["codexWarning"] = codex_error
     return out
+
+
+async def _dispatch_driver_rpc(
+    op: str,
+    args: dict[str, Any],
+    *,
+    request_id: str,
+    sender: str | None,
+    external: bool,
+    cancel_event: asyncio.Event | None,
+    commit_callbacks: list | None,
+    delivery_checks: list | None,
+) -> dict[str, Any]:
+    """Execute `driver.*` RPC operations without requiring Codex Runtime/binary."""
+    resolved = resolve_state_dir(
+        home=args.get("home"),
+        state_dir=args.get("stateDir"),
+        bus_dir=args.get("busDir"),
+        config_path=args.get("configFile"),
+        bus_only=False,
+    )
+    state_dir = resolved["effectiveStateDir"]
+    node_id = resolved["effectiveNodeId"]
+    registry = DriverRegistry(
+        state_dir,
+        drivers_config=resolved.get("drivers"),
+        home=args.get("home"),
+        binary=args.get("binary"),
+        app_socket=args.get("appSocket"),
+        bus_dir=args.get("busDir"),
+        config_path=args.get("configFile"),
+    )
+
+    if op == "driver.wait_commit":
+        token = str(args.get("token") or "")
+        cursors = CursorStore(state_dir, doorbell_base(), shared_fs=False, node_id=node_id)
+        res = await cursors.apply_commit(state_dir, token)
+        res["node"] = node_id
+        return res
+
+    if op == "driver.wait_peek":
+        raw_targets = list(args.get("sessions") or args.get("session") or [])
+        targets: list[dict[str, str]] = []
+        default_harness = args.get("harness")
+        for item in raw_targets:
+            if isinstance(item, dict) and item.get("sessionId"):
+                h = item.get("harness") or default_harness
+                if not h:
+                    rec = registry.store.find_session(session_id=str(item["sessionId"]))
+                    h = rec["harness"]
+                targets.append({"harness": str(h), "sessionId": str(item["sessionId"])})
+            elif isinstance(item, str) and item.strip():
+                if default_harness and default_harness != "all":
+                    targets.append({"harness": str(default_harness), "sessionId": item.strip()})
+                else:
+                    rec = registry.store.find_session(session_id=item.strip())
+                    targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
+        if not targets:
+            raise ConfigUsageError("driver.wait_peek requires at least one session target")
+        cursors = CursorStore(state_dir, doorbell_base(), shared_fs=False, node_id=node_id)
+        return await wait_driver_sessions(
+            registry.store,
+            cursors,
+            targets,
+            node_id=node_id,
+            markers=list(args.get("wakeOnMarker") or []),
+            marker_mode=str(args.get("markerMatch") or "line"),
+            consumer=args.get("consumer"),
+            no_advance=bool(args.get("noAdvance")),
+            peek_only=bool(args.get("peek", True)),
+            lease_epoch=args.get("leaseEpoch"),
+            cancel_event=cancel_event,
+            timeout=float(args.get("timeout", 3600)),
+            idle_timeout=float(args.get("idleTimeout", 0)),
+            commit_callbacks=commit_callbacks,
+            delivery_checks=delivery_checks,
+            local_state_dir=state_dir,
+        )
+
+    harness = str(args.get("harness") or "").strip() or None
+    if op == "driver.list":
+        res = await registry.list_all_sessions(
+            harness=harness or "all",
+            name=args.get("name"),
+            provider=args.get("provider"),
+            archived=bool(args.get("archived")),
+        )
+        res["node"] = node_id
+        return res
+
+    body = args.get("message")
+    if op in {"driver.create", "driver.send", "driver.fork"}:
+        if external and not sender:
+            raise RuntimeFailure("External writes require --as or --sender attribution")
+        if external and body is not None:
+            body = external_message(sender, body)
+
+    if op == "driver.create":
+        if not harness:
+            raise ConfigUsageError("driver.create requires 'harness'")
+        drv = registry.get(harness)
+        res = await drv.create(
+            title=args.get("title"),
+            cwd=args.get("cwd"),
+            provider=args.get("provider"),
+            model=args.get("model"),
+            effort=args.get("effort"),
+            permission_mode=args.get("permissionMode"),
+            message=body,
+            wait=bool(args.get("wait")),
+            timeout=float(args.get("timeout", 3600)),
+            request_id=request_id,
+            actor=sender,
+        )
+        res["node"] = node_id
+        return res
+
+    # Session-targeted ops: resolve harness automatically if omitted
+    sid = args.get("sessionId") or args.get("session") or args.get("thread")
+    sname = args.get("name")
+    if harness is None or harness == "all":
+        rec = registry.store.find_session(session_id=sid, name=sname)
+        harness = rec["harness"]
+        sid = rec["sessionId"]
+    elif not sid and sname and harness != "codex":
+        rec = registry.store.find_session(harness=harness, name=sname)
+        sid = rec["sessionId"]
+    if not sid:
+        raise ConfigUsageError(f"{op} requires 'sessionId' (or 'name')")
+
+    drv = registry.get(harness)
+    if op == "driver.send":
+        if body is None:
+            raise ConfigUsageError("driver.send requires 'message'")
+        res = await drv.send(
+            str(sid),
+            str(body),
+            provider=args.get("provider"),
+            model=args.get("model"),
+            effort=args.get("effort"),
+            permission_mode=args.get("permissionMode"),
+            wait=bool(args.get("wait")),
+            timeout=float(args.get("timeout", 3600)),
+            request_id=request_id,
+            actor=sender,
+        )
+    elif op == "driver.fork":
+        res = await drv.fork(
+            str(sid),
+            title=args.get("title"),
+            cwd=args.get("cwd"),
+            provider=args.get("provider"),
+            model=args.get("model"),
+            effort=args.get("effort"),
+            permission_mode=args.get("permissionMode"),
+            message=body,
+            wait=bool(args.get("wait")),
+            timeout=float(args.get("timeout", 3600)),
+            request_id=request_id,
+            actor=sender,
+        )
+    elif op == "driver.read":
+        res = await drv.read(str(sid), limit=args.get("limit"))
+    elif op == "driver.status":
+        res = await drv.status(str(sid))
+    elif op == "driver.interrupt":
+        res = await drv.interrupt(str(sid), turn_id=args.get("turn"))
+    else:
+        raise ConfigUsageError(f"Unsupported driver RPC op: {op}")
+    res["node"] = node_id
+    return res
 
 
 async def dispatch_rpc_request(
@@ -426,6 +638,54 @@ async def dispatch_rpc_request(
     sender = envelope.get("sender")
     external = bool(envelope.get("external"))
 
+    # Dispatch zero-Codex ops (`tunnel.*` and `driver.*`) BEFORE touching Codex Runtime.
+    if op == "tunnel.register":
+        resolved = resolve_state_dir(
+            home=args.get("home"),
+            state_dir=args.get("stateDir"),
+            bus_dir=args.get("busDir"),
+            config_path=args.get("configFile"),
+            bus_only=False,
+        )
+        return register_ephemeral_tunnel(
+            state_dir=resolved["effectiveStateDir"],
+            configured_nodes=resolved.get("nodes") or {},
+            allow_tunnel_registration=bool(resolved.get("allowTunnelRegistration", False)),
+            authorized_slots=resolved.get("tunnelAuthorizedSlots") or {},
+            name=str(args.get("name") or ""),
+            remote_port=int(args.get("remotePort") or args.get("port") or 0),
+            remote_user=str(args.get("remoteUser") or args.get("user") or ""),
+            remote_os=str(args.get("remoteOs") or "auto"),
+            bridge_ssh_alias=args.get("bridgeSshAlias"),
+            request_id=request_id,
+            epoch=int(args.get("epoch") or 1),
+        )
+    if op == "tunnel.deregister":
+        resolved = resolve_state_dir(
+            home=args.get("home"),
+            state_dir=args.get("stateDir"),
+            bus_dir=args.get("busDir"),
+            config_path=args.get("configFile"),
+            bus_only=False,
+        )
+        return deregister_ephemeral_tunnel(
+            state_dir=resolved["effectiveStateDir"],
+            name=str(args.get("name") or ""),
+            registration_token=str(args.get("registrationToken") or args.get("token") or ""),
+            fingerprint=args.get("fingerprint"),
+        )
+    if op.startswith("driver."):
+        return await _dispatch_driver_rpc(
+            op,
+            args,
+            request_id=request_id,
+            sender=sender,
+            external=external,
+            cancel_event=cancel_event,
+            commit_callbacks=commit_callbacks,
+            delivery_checks=delivery_checks,
+        )
+
     needs_binary = op in {
         "list", "find", "create", "fork", "resume", "send", "read", "interrupt",
         "server.status", "server.ensure", "server.stop",
@@ -445,6 +705,19 @@ async def dispatch_rpc_request(
     tasks = Tasks(runtime)
 
     if op == "ping":
+        resolved_cfg = resolve_state_dir(
+            home=args.get("home"),
+            state_dir=args.get("stateDir"),
+            bus_dir=args.get("busDir"),
+            config_path=args.get("configFile"),
+            bus_only=True,
+        )
+        drv_probes = DriverRegistry(
+            runtime.state,
+            drivers_config=resolved_cfg.get("drivers"),
+            codex_runtime=runtime,
+            codex_tasks=tasks,
+        ).probe_all(include_version=False)
         return {
             "protoVersion": PROTO_VERSION,
             "version": __version__,
@@ -459,6 +732,11 @@ async def dispatch_rpc_request(
             "stateDirNetworkFs": detect_network_fs(runtime.state),
             "busDir": str(runtime.bus_dir),
             "busDirNetworkFs": detect_network_fs(runtime.bus_dir),
+            "capabilities": {
+                "harnesses": drv_probes,
+                "driverOps": list(DRIVER_RPC_OPS),
+                "tunnelOps": list(TUNNEL_RPC_OPS),
+            },
         }
 
     if op == "bus.probe":
@@ -617,6 +895,19 @@ async def dispatch_rpc_request(
         thread_ids = list(args.get("thread") or [])
         names = list(args.get("name") or [])
         inboxes = list(args.get("inbox") or [])
+        raw_sessions = list(args.get("session") or args.get("sessions") or [])
+        driver_sessions: list[dict[str, str]] = []
+        if raw_sessions:
+            drv_store = SessionOverlayStore(runtime.state)
+            for item in raw_sessions:
+                if isinstance(item, dict) and item.get("sessionId"):
+                    h = item.get("harness")
+                    if not h:
+                        h = drv_store.find_session(session_id=str(item["sessionId"]))["harness"]
+                    driver_sessions.append({"harness": str(h), "sessionId": str(item["sessionId"])})
+                elif isinstance(item, str) and item.strip():
+                    rec = drv_store.find_session(session_id=item.strip())
+                    driver_sessions.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
         rows = []
         for tid in thread_ids:
             rows.append(await tasks.resolve(thread=tid, provider=args.get("provider")))
@@ -624,6 +915,7 @@ async def dispatch_rpc_request(
             rows.append(await tasks.resolve(name=title, provider=args.get("provider")))
         res = await tasks.wait_multi(
             rows,
+            driver_sessions=driver_sessions,
             inboxes=inboxes,
             inbox_kinds=list(args.get("inboxKind") or []),
             markers=list(args.get("wakeOnMarker") or []),
@@ -820,7 +1112,19 @@ async def run_rpc_stdio() -> int:
         for commit in commit_callbacks:
             commit()
         return 0
-    except (ConfigUsageError, ConsumerBusyError, MailUsageError, InboxUsageError) as error:
+    except DriverDeliveryUnknownError as error:
+        print(json.dumps({"ok": False, **error.to_dict(), "exitCode": 7}, ensure_ascii=True),
+              file=error_stream, flush=True)
+        return 7
+    except (
+        ConfigUsageError,
+        ConsumerBusyError,
+        MailUsageError,
+        InboxUsageError,
+        TunnelUsageError,
+        HarnessNotInstalledError,
+        UnsupportedCapabilityError,
+    ) as error:
         print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 2}, ensure_ascii=True),
               file=error_stream, flush=True)
         return 2
@@ -836,7 +1140,7 @@ async def wait_across_nodes(
     local_tasks: Tasks | None,
     local_rows: list[dict],
     local_inboxes: list[str],
-    remote_targets: dict[str, dict[str, list[str]]],
+    remote_targets: dict[str, dict[str, list[Any]]],
     inbox_kinds: list[str],
     markers: list[str],
     marker_mode: str,
@@ -851,19 +1155,46 @@ async def wait_across_nodes(
     provider: str | None = None,
     delivery_checks: list | None = None,
     doorbell_mode: str | None = None,
+    local_driver_sessions: list[dict[str, str]] | None = None,
+    local_state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
     cancel_event = asyncio.Event()
     lease_epoch = _next_lease_epoch() if consumer else None
     remote_consumer = registry.qualify_sender(consumer) if consumer else None
     qualified_sender = registry.qualify_sender(sender) if sender else None
+    drv_local = list(local_driver_sessions or [])
 
     async def _run_local() -> tuple[str, dict[str, Any], list, list]:
-        assert local_tasks is not None
         local_commits: list = []
         local_checks: list = []
+        if local_tasks is None and drv_local:
+            assert local_state_dir is not None
+            drv_store = SessionOverlayStore(local_state_dir)
+            cursors = CursorStore(local_state_dir, doorbell_base(), shared_fs=False, node_id=registry.local_node_id)
+            res = await wait_driver_sessions(
+                drv_store,
+                cursors,
+                drv_local,
+                node_id=registry.local_node_id,
+                markers=markers,
+                marker_mode=marker_mode,
+                consumer=consumer,
+                no_advance=no_advance,
+                peek_only=peek,
+                lease_epoch=lease_epoch if consumer else None,
+                cancel_event=cancel_event,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                commit_callbacks=local_commits,
+                delivery_checks=local_checks,
+                local_state_dir=local_state_dir,
+            )
+            return registry.local_node_id, res, local_commits, local_checks
+        assert local_tasks is not None
         res = await local_tasks.wait_multi(
             local_rows,
+            driver_sessions=drv_local,
             inboxes=local_inboxes,
             inbox_kinds=inbox_kinds,
             markers=markers,
@@ -882,14 +1213,33 @@ async def wait_across_nodes(
         )
         return registry.local_node_id, res, local_commits, local_checks
 
-    async def _run_remote(node_name: str, spec: NodeSpec, buckets: dict[str, list[str]]) -> tuple[str, dict[str, Any], list, list]:
+    async def _run_remote(node_name: str, spec: NodeSpec, buckets: dict[str, list[Any]]) -> tuple[str, dict[str, Any], list, list]:
         transport = SshTransport(spec)
-        res = await transport.call_wait(
-            {
-                "thread": buckets["threads"],
-                "name": buckets["names"],
+        remote_sessions = list(buckets.get("sessions") or [])
+        driver_only = bool(remote_sessions) and not (buckets.get("threads") or buckets.get("names") or buckets.get("inboxes"))
+        if driver_only:
+            wait_op = "driver.wait_peek"
+            commit_op = "driver.wait_commit"
+            wait_args: dict[str, Any] = {
+                "sessions": remote_sessions,
+                "wakeOnMarker": markers,
+                "markerMatch": marker_mode,
+                "consumer": remote_consumer,
+                "noAdvance": no_advance,
+                "peek": True,
+                "leaseEpoch": lease_epoch if remote_consumer else None,
+                "timeout": timeout,
+                "idleTimeout": idle_timeout,
+            }
+        else:
+            wait_op = "wait"
+            commit_op = "commit"
+            wait_args = {
+                "thread": buckets.get("threads", []),
+                "name": buckets.get("names", []),
+                "session": remote_sessions,
                 "provider": provider,
-                "inbox": buckets["inboxes"],
+                "inbox": buckets.get("inboxes", []),
                 "inboxKind": inbox_kinds,
                 "wakeOnMarker": markers,
                 "markerMatch": marker_mode,
@@ -900,7 +1250,10 @@ async def wait_across_nodes(
                 "timeout": timeout,
                 "idleTimeout": idle_timeout,
                 **({"doorbell": doorbell_mode} if doorbell_mode is not None else {}),
-            },
+            }
+        res = await transport.call_wait(
+            wait_args,
+            op=wait_op,
             sender=qualified_sender,
             origin_node=registry.local_node_id,
             external=external,
@@ -917,7 +1270,7 @@ async def wait_across_nodes(
                         raise RuntimeFailure("The remote wait returned no commit token")
                     result = asyncio.run(
                         transport.call(
-                            "commit",
+                            commit_op,
                             {"token": token},
                             sender=qualified_sender,
                             origin_node=registry.local_node_id,
@@ -932,7 +1285,7 @@ async def wait_across_nodes(
         return node_name, res, remote_commits, []
 
     coro_tasks: list[asyncio.Task] = []
-    if local_rows or local_inboxes:
+    if local_rows or local_inboxes or drv_local:
         coro_tasks.append(asyncio.create_task(_run_local(), name="wait-node-local"))
     for node_name, buckets in remote_targets.items():
         spec = registry.get(node_name)
@@ -1050,6 +1403,7 @@ async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool 
         "sameBusAsLocal": registry.is_same_bus(spec),
         "codexHome": ping.get("codexHome"),
         "busDir": ping.get("busDir"),
+        **({"capabilities": ping["capabilities"]} if isinstance(ping.get("capabilities"), dict) else {}),
     }
     if probe_bus:
         local_rt = Runtime(require_binary=False, bus_only=True, **(local_options or {}))

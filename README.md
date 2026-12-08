@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.7.1-blue?style=flat-square" alt="Version 0.7.1" />
+  <img src="https://img.shields.io/badge/version-0.8.0-blue?style=flat-square" alt="Version 0.8.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -299,6 +299,8 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 - [docs/messaging.md](docs/messaging.md): Layer 2 reference (`mail`, `inbox`, `wait --inbox`, `gc`, `config`)
 - [docs/usage.md](docs/usage.md): Full Layer 1 + Layer 2 CLI reference (thread lifecycle, send modes, `--reply-to`, multiplexed `wait`)
 - [docs/multi-node.md](docs/multi-node.md): Multi-node SSH, heterogeneous Linux/macOS/Windows interop, and optional shared `busDir` guide
+- [docs/tunnel.md](docs/tunnel.md): On-demand loopback-only OpenSSH reverse tunnel manager (`hmux tunnel setup / up / down / status / list`)
+- [docs/drivers.md](docs/drivers.md): Equal Layer 1 multi-harness `SessionDriver` guide (`--harness codex|claude|pi|agy|dsh`, detached runner, multiplexed `wait`)
 - [docs/windows.md](docs/windows.md): Windows platform guide (standalone managed server, Desktop `stdio://` behavior, dual-instance coexistence & Layer 2 communication, troubleshooting)
 - [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 

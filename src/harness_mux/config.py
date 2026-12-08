@@ -30,6 +30,30 @@ _FORBIDDEN_SSH_OPTION_PAIRS = (
     ("userknownhostsfile", "nul"),
     ("globalknownhostsfile", "/dev/null"),
 )
+TUNNEL_SAFE_SSH_OPTION_KEYS = frozenset({
+    "port",
+    "user",
+    "identityfile",
+    "identitiesonly",
+    "proxyjump",
+    "connecttimeout",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "loglevel",
+    "exitonforwardfailure",
+    "batchmode",
+    "tcpkeepalive",
+    "compression",
+    "ciphers",
+    "macs",
+    "kexalgorithms",
+    "addressfamily",
+    "bindaddress",
+    "ipqos",
+})
+CANONICAL_HARNESSES = ("codex", "claude", "pi", "agy", "dsh")
+HARNESS_ALIASES = {"gemini": "agy"}
+VALID_DRIVER_PERMISSION_MODES = frozenset({"default", "plan", "accept-edits", "workspace-write", "auto", "bypass"})
 
 
 class ConfigError(RuntimeError):
@@ -181,6 +205,135 @@ def validate_ssh_options(options: list[str] | None) -> list[str]:
     return cleaned
 
 
+def validate_tunnel_ssh_options(options: list[str] | None, *, allow_unsafe: bool = False) -> list[str]:
+    """Validate tunnel --ssh-option entries with a strict positive allowlist by default.
+
+    When allow_unsafe=True, still blocks control characters and malformed entries while
+    allowing advanced users to explicitly opt into custom OpenSSH options.
+    """
+    if not options:
+        return []
+    if not isinstance(options, list):
+        raise ConfigUsageError("sshOptions must be a list of Key=Value strings")
+    cleaned: list[str] = []
+    for item in options:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigUsageError("Each sshOption must be a non-empty string")
+        opt = item.strip()
+        if any(ord(ch) < 32 for ch in opt):
+            raise ConfigUsageError("sshOption must not contain control characters")
+        if "=" in opt:
+            opt_key, opt_val = opt.split("=", 1)
+        elif " " in opt:
+            opt_key, opt_val = opt.split(None, 1)
+        else:
+            raise ConfigUsageError(f"Invalid sshOption '{opt}': expected Key=Value")
+        k_clean = opt_key.strip()
+        v_clean = opt_val.strip()
+        k_low = k_clean.casefold()
+        if not allow_unsafe and k_low not in TUNNEL_SAFE_SSH_OPTION_KEYS:
+            raise ConfigUsageError(
+                f"SSH option '{k_clean}' is outside the safe tunnel allowlist. "
+                f"Remediation: put custom host options in your ~/.ssh/config Host block, "
+                f"or pass --unsafe-ssh-options to explicitly allow '{k_clean}'."
+            )
+        cleaned.append(f"{k_clean}={v_clean}")
+    return cleaned
+
+
+def normalize_harness_name(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        raise ConfigUsageError("--harness must not be empty")
+    if cleaned == "all":
+        return "all"
+    canonical = HARNESS_ALIASES.get(cleaned, cleaned)
+    if canonical not in CANONICAL_HARNESSES:
+        raise ConfigUsageError(
+            f"Unknown harness '{raw}'; expected one of: {', '.join(CANONICAL_HARNESSES)} (or alias 'gemini')"
+        )
+    return canonical
+
+
+def validate_drivers_config(raw: object, *, source_name: str = "drivers config") -> dict[str, dict]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigUsageError(f"Invalid {source_name}: expected a JSON object")
+    out: dict[str, dict] = {}
+    for k, entry in raw.items():
+        hname = normalize_harness_name(str(k))
+        if not hname or hname == "all":
+            raise ConfigUsageError(f"Invalid harness key in {source_name}: {k}")
+        if not isinstance(entry, dict):
+            raise ConfigUsageError(f"Invalid {source_name} for '{hname}': expected a JSON object")
+        cleaned: dict = {}
+        if entry.get("binary") is not None:
+            b = str(entry["binary"]).strip()
+            if not b or any(ord(ch) < 32 for ch in b):
+                raise ConfigUsageError(f"drivers.{hname}.binary must be a non-empty printable path")
+            cleaned["binary"] = b
+        if entry.get("permissionMode") is not None:
+            pm = str(entry["permissionMode"]).strip().lower()
+            if pm not in VALID_DRIVER_PERMISSION_MODES:
+                raise ConfigUsageError(
+                    f"drivers.{hname}.permissionMode must be one of: {', '.join(sorted(VALID_DRIVER_PERMISSION_MODES))}"
+                )
+            cleaned["permissionMode"] = pm
+        if entry.get("logRetentionDays") is not None:
+            try:
+                days = float(entry["logRetentionDays"])
+            except (TypeError, ValueError) as exc:
+                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be a nonnegative number") from exc
+            if days < 0:
+                raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be nonnegative")
+            cleaned["logRetentionDays"] = days
+        if cleaned:
+            out[hname] = cleaned
+    return out
+
+
+def validate_tunnel_authorized_slots(raw: object, *, source_name: str = "tunnelAuthorizedSlots") -> dict[str, dict]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigUsageError(f"Invalid {source_name}: expected a JSON object")
+    out: dict[str, dict] = {}
+    for name, slot in raw.items():
+        validate_node_name(str(name))
+        if not isinstance(slot, dict):
+            raise ConfigUsageError(f"Invalid {source_name} entry '{name}': expected a JSON object")
+        entry: dict = {}
+        if slot.get("remotePort") is not None:
+            port = int(slot["remotePort"])
+            if not (1024 <= port <= 65535):
+                raise ConfigUsageError(f"{source_name}.{name}.remotePort must be between 1024 and 65535")
+            entry["remotePort"] = port
+        if slot.get("remoteUser") is not None:
+            u = str(slot["remoteUser"]).strip()
+            if not u or any(ch.isspace() or ord(ch) < 32 for ch in u):
+                raise ConfigUsageError(f"{source_name}.{name}.remoteUser must be a valid username")
+            entry["remoteUser"] = u
+        if slot.get("bridgeSshAlias") is not None:
+            entry["bridgeSshAlias"] = validate_ssh_target(str(slot["bridgeSshAlias"]))
+        if slot.get("remoteOs") is not None:
+            ros = str(slot["remoteOs"]).strip().lower()
+            if ros not in _VALID_REMOTE_OS:
+                raise ConfigUsageError(f"{source_name}.{name}.remoteOs must be auto, posix, or windows")
+            entry["remoteOs"] = ros
+        if slot.get("hostKeyAlias") is not None:
+            entry["hostKeyAlias"] = validate_identifier(str(slot["hostKeyAlias"]), label="hostKeyAlias")
+        if slot.get("knownHostsFile") is not None:
+            kh = str(slot["knownHostsFile"]).strip()
+            if not kh or any(ord(ch) < 32 for ch in kh):
+                raise ConfigUsageError(f"{source_name}.{name}.knownHostsFile must be a printable path")
+            entry["knownHostsFile"] = kh
+        out[str(name)] = entry
+    return out
+
+
 def validate_node_spec(name: str, spec: dict, *, source_name: str = "node config") -> dict:
     validate_node_name(name)
     if not isinstance(spec, dict):
@@ -296,6 +449,23 @@ def _load_config_file(path: Path, *, normalize_nodes: bool) -> tuple[dict, bool]
             raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
         if normalize_nodes:
             data["nodes"] = nodes
+    if "allowTunnelRegistration" in data and data["allowTunnelRegistration"] is not None:
+        if not isinstance(data["allowTunnelRegistration"], bool):
+            raise ConfigError(f"Invalid Harness Mux config file {path}: allowTunnelRegistration must be a boolean")
+    if "tunnelAuthorizedSlots" in data and data["tunnelAuthorizedSlots"] is not None:
+        try:
+            slots = validate_tunnel_authorized_slots(data["tunnelAuthorizedSlots"], source_name=f"config file {path}")
+        except ConfigUsageError as error:
+            raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
+        if normalize_nodes:
+            data["tunnelAuthorizedSlots"] = slots
+    if "drivers" in data and data["drivers"] is not None:
+        try:
+            drivers = validate_drivers_config(data["drivers"], source_name=f"config file {path}")
+        except ConfigUsageError as error:
+            raise ConfigError(f"Invalid Harness Mux config file {path}: {error}") from error
+        if normalize_nodes:
+            data["drivers"] = drivers
     return data, True
 
 
@@ -336,14 +506,27 @@ def save_config_fields(
     socket_dir: str | Path | None = None,
     doorbell_mode: str | None = None,
     default_provider_mode: str | None = None,
+    allow_tunnel_registration: bool | None = None,
+    driver_updates: dict[str, dict] | None = None,
     config_path: str | Path | None = None,
 ) -> dict:
     """Atomically persist one or more top-level user config fields."""
     if all(
         value is None
-        for value in (state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode, default_provider_mode)
+        for value in (
+            state_dir,
+            bus_dir,
+            bus,
+            node_id,
+            socket_dir,
+            doorbell_mode,
+            default_provider_mode,
+            allow_tunnel_registration,
+            driver_updates,
+        )
     ):
         raise ConfigUsageError("Specify at least one config field to set")
+    validated_drivers = validate_drivers_config(driver_updates) if driver_updates is not None else None
     with _edit_user_config(config_path) as (path, data):
         out: dict = {"configFile": str(path), "updated": True}
         if state_dir is not None:
@@ -370,6 +553,15 @@ def save_config_fields(
             out["defaultProviderMode"] = data["defaultProviderMode"] = validate_default_provider_mode(
                 default_provider_mode
             )
+        if allow_tunnel_registration is not None:
+            out["allowTunnelRegistration"] = data["allowTunnelRegistration"] = bool(allow_tunnel_registration)
+        if validated_drivers is not None:
+            existing = dict(data.get("drivers") or {})
+            for hname, patch in validated_drivers.items():
+                merged = {**(existing.get(hname) or {}), **patch}
+                existing[hname] = merged
+            data["drivers"] = existing
+            out["drivers"] = existing
     return out
 
 
@@ -382,11 +574,26 @@ def clear_config_fields(
     socket_dir: bool = False,
     doorbell_mode: bool = False,
     default_provider_mode: bool = False,
+    allow_tunnel_registration: bool = False,
+    clear_driver: str | None = None,
     config_path: str | Path | None = None,
 ) -> dict:
     """Remove one or more top-level fields from user config."""
-    if not any((state_dir, bus_dir, bus, node_id, socket_dir, doorbell_mode, default_provider_mode)):
+    if not any((
+        state_dir,
+        bus_dir,
+        bus,
+        node_id,
+        socket_dir,
+        doorbell_mode,
+        default_provider_mode,
+        allow_tunnel_registration,
+        clear_driver is not None,
+    )):
         raise ConfigUsageError("Specify at least one config field to unset")
+    driver_key = normalize_harness_name(clear_driver) if clear_driver is not None else None
+    if driver_key == "all":
+        raise ConfigUsageError("Specify a single harness name to unset under drivers")
     with _edit_user_config(config_path) as (path, data):
         cleared_any = False
         out: dict = {"configFile": str(path)}
@@ -398,12 +605,23 @@ def clear_config_fields(
             (socket_dir, "socketDir"),
             (doorbell_mode, "doorbellMode"),
             (default_provider_mode, "defaultProviderMode"),
+            (allow_tunnel_registration, "allowTunnelRegistration"),
         ):
             if flag:
                 if key_name in data and data[key_name] is not None:
                     cleared_any = True
                 data.pop(key_name, None)
                 out[key_name] = None
+        if driver_key is not None:
+            drivers = dict(data.get("drivers") or {})
+            if driver_key in drivers:
+                drivers.pop(driver_key, None)
+                cleared_any = True
+            if drivers:
+                data["drivers"] = drivers
+            else:
+                data.pop("drivers", None)
+            out["clearedDriver"] = driver_key
     out["cleared"] = cleared_any
     return out
 
@@ -479,12 +697,16 @@ def resolve_state_dir(
     configured_bus: str | None = None
     configured_node_id: str | None = None
     configured_nodes: dict[str, dict] = {}
+    configured_allow_tunnel_registration: bool = False
+    configured_tunnel_slots: dict[str, dict] = {}
+    configured_drivers: dict[str, dict] = {}
     cfg_loaded = False
 
     def _read_config_once() -> None:
         nonlocal cfg_source, configured_state, configured_bus_dir, configured_bus_path
         nonlocal configured_socket_dir, configured_doorbell_mode, configured_default_provider_mode
         nonlocal configured_bus, configured_node_id, configured_nodes, cfg_loaded
+        nonlocal configured_allow_tunnel_registration, configured_tunnel_slots, configured_drivers
         if cfg_loaded:
             return
         cfg_loaded = True
@@ -512,6 +734,11 @@ def resolve_state_dir(
             configured_node_id = validate_node_id(raw_node_id)
         if isinstance(data.get("nodes"), dict):
             configured_nodes = data["nodes"]
+        configured_allow_tunnel_registration = bool(data.get("allowTunnelRegistration", False))
+        if isinstance(data.get("tunnelAuthorizedSlots"), dict):
+            configured_tunnel_slots = data["tunnelAuthorizedSlots"]
+        if isinstance(data.get("drivers"), dict):
+            configured_drivers = data["drivers"]
 
     if inspect_config:
         _read_config_once()
@@ -639,6 +866,9 @@ def resolve_state_dir(
         "doorbellMode": configured_doorbell_mode or "auto",
         "configuredDefaultProviderMode": configured_default_provider_mode,
         "defaultProviderMode": effective_default_provider_mode,
+        "allowTunnelRegistration": configured_allow_tunnel_registration,
+        "tunnelAuthorizedSlots": configured_tunnel_slots,
+        "drivers": configured_drivers,
     }
 
 
@@ -664,4 +894,8 @@ def format_config_text(result: dict) -> str:
     lines.append(f"socketDir: {result.get('effectiveSocketDir') or '(auto)'}")
     lines.append(f"doorbellMode: {result['doorbellMode']}")
     lines.append(f"defaultProviderMode: {result.get('defaultProviderMode', 'managed')}")
+    if result.get("allowTunnelRegistration"):
+        lines.append("allowTunnelRegistration: true")
+    if result.get("drivers"):
+        lines.append(f"drivers: {', '.join(sorted(result['drivers']))}")
     return "\n".join(lines)

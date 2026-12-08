@@ -16,18 +16,30 @@ from .config import (
     ConfigUsageError,
     DEFAULT_PROVIDER_MODES,
     DOORBELL_MODES,
+    VALID_DRIVER_PERMISSION_MODES,
     clear_config_fields,
     clear_state_dir,
     format_config_text,
+    normalize_harness_name,
     remove_node_config,
     resolve_state_dir,
     save_config_fields,
     save_node_config,
     save_state_dir,
 )
+from .drivers import (
+    DriverDeliveryUnknownError,
+    DriverRegistry,
+    HarnessNotInstalledError,
+    SessionOverlayStore,
+    UnsupportedCapabilityError,
+    resolve_driver_route,
+    run_driver_worker,
+    wait_driver_sessions,
+)
 from .gc import format_gc_text, run_gc, validate_gc_days
 from .harnesses import commands as harness_commands
-from .inbox import ConsumerBusyError, InboxUsageError, format_inbox_list_text
+from .inbox import ConsumerBusyError, CursorStore, InboxUsageError, format_inbox_list_text
 from .mail import (
     DEFAULT_SCOPE,
     MailUsageError,
@@ -45,10 +57,21 @@ from .rpc import (
     run_rpc_stdio,
     wait_across_nodes,
 )
-from .runtime import Runtime, RuntimeFailure, build_doctor_report
+from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
 from .state import private_dir
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
+from .tunnel import (
+    TunnelUsageError,
+    format_tunnel_list_text,
+    format_tunnel_setup_text,
+    run_tunnel_setup,
+    run_tunnel_watcher,
+    tunnel_down,
+    tunnel_list,
+    tunnel_status,
+    tunnel_up,
+)
 
 
 class UsageFailure(RuntimeFailure):
@@ -74,8 +97,10 @@ def parser():
     def target(q):
         group = q.add_mutually_exclusive_group(required=True)
         group.add_argument("--thread")
+        group.add_argument("--session")
         group.add_argument("--name")
         q.add_argument("--provider")
+        q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh)")
 
     def mutation(q):
         q.add_argument("--request-id")
@@ -107,6 +132,7 @@ def parser():
         q = commands.add_parser(name)
         q.add_argument("--name", required=name == "find")
         q.add_argument("--provider")
+        q.add_argument("--harness", help="Filter by harness (codex [default], claude, pi, agy, dsh, or 'all' for list)")
         q.add_argument("--archived", action="store_true")
     for name in ["create", "fork"]:
         q = commands.add_parser(name)
@@ -114,6 +140,8 @@ def parser():
             target(q)
         else:
             q.add_argument("--provider")
+            q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh)")
+        q.add_argument("--permission-mode", choices=VALID_DRIVER_PERMISSION_MODES)
         q.add_argument("--title")
         q.add_argument("--cwd")
         config(q)
@@ -127,19 +155,24 @@ def parser():
     q = commands.add_parser("send")
     target(q)
     config(q, context=False)
+    q.add_argument("--permission-mode", choices=VALID_DRIVER_PERMISSION_MODES)
     message(q, required=True)
     q.add_argument("--mode", choices=["followup", "start", "steer", "queue"], default="followup")
     mutation(q)
-    for name in ["read", "interrupt"]:
+    for name in ["read", "interrupt", "status"]:
         q = commands.add_parser(name)
         target(q)
+        if name == "read":
+            q.add_argument("--limit", type=int)
         if name == "interrupt":
             q.add_argument("--turn")
             mutation(q)
     q = commands.add_parser("wait")
     q.add_argument("--as", dest="sub_as", help="Agent identity for presence/attribution (or global --as / HMUX_AGENT)")
     q.add_argument("--thread", action="append", default=[])
+    q.add_argument("--session", action="append", default=[])
     q.add_argument("--name", action="append", default=[])
+    q.add_argument("--harness", help="Default harness for --session targets")
     q.add_argument("--provider")
     q.add_argument("--turn")
     q.add_argument("--inbox", action="append", default=[])
@@ -284,6 +317,32 @@ def parser():
         metavar="{managed,app-only}",
         help="Default Codex provider routing when App control socket is unavailable (managed [default], app-only)",
     )
+    cfg_set.add_argument(
+        "--allow-tunnel-registration",
+        choices=("true", "false"),
+        help="Allow ephemeral reverse tunnels to register in registered-nodes.json on this bridge host",
+    )
+    cfg_set.add_argument(
+        "--driver-binary",
+        action="append",
+        default=[],
+        metavar="HARNESS=PATH",
+        help="Override binary path for a Layer 1 harness driver (e.g. claude=/path/to/claude)",
+    )
+    cfg_set.add_argument(
+        "--driver-permission-mode",
+        action="append",
+        default=[],
+        metavar="HARNESS=MODE",
+        help="Default --permission-mode for a Layer 1 harness driver",
+    )
+    cfg_set.add_argument(
+        "--driver-log-retention-days",
+        action="append",
+        default=[],
+        metavar="HARNESS=DAYS",
+        help="Log retention days for a Layer 1 harness driver",
+    )
     cfg_unset = cfg.add_parser("unset")
     cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", help="Remove configured stateDir")
     cfg_unset.add_argument("--bus-dir", dest="unset_bus_dir", action="store_true", help="Remove configured busDir")
@@ -292,7 +351,59 @@ def parser():
     cfg_unset.add_argument("--socket-dir", action="store_true")
     cfg_unset.add_argument("--doorbell-mode", action="store_true")
     cfg_unset.add_argument("--default-provider-mode", action="store_true", help="Reset defaultProviderMode to managed")
+    cfg_unset.add_argument("--allow-tunnel-registration", action="store_true", help="Reset allowTunnelRegistration to false")
+    cfg_unset.add_argument("--driver", dest="clear_driver", help="Clear configured overrides for a Layer 1 harness driver")
     harness_commands.add_parsers(commands)
+
+    tun = commands.add_parser("tunnel", help="On-demand OpenSSH loopback-only reverse tunnel manager").add_subparsers(
+        dest="tunnel_command", required=True
+    )
+    tsetup = tun.add_parser("setup", help="Inspect prerequisites and prepare a reverse SSH tunnel profile")
+    tsetup.add_argument("bridge", help="Bridge SSH host alias or user@host")
+    tsetup.add_argument("--name", help="Tunnel profile / logical node name")
+    tsetup.add_argument("--remote-port", type=int, help="Loopback port on bridge (1024-65535)")
+    tsetup.add_argument("--local-port", type=int, default=22, help="Local sshd port (default: 22)")
+    tsetup.add_argument("--peer", dest="peers", action="append", default=[], help="Peer SSH alias that will jump through bridge")
+    tsetup.add_argument("--dry-run", action="store_true", help="Compute setup plan and planHash without mutating files")
+    tsetup.add_argument("--yes", action="store_true", help="Confirm non-interactive execution (requires --accept-plan-hash)")
+    tsetup.add_argument("--accept-plan-hash", help="Exact planHash reviewed in --dry-run output")
+    tsetup.add_argument("--allow-remote-mutations", action="store_true", help="Allow authorized_keys updates on bridge")
+    tsetup.add_argument("--print-ssh-config", action="store_true", help="Print copyable SSH config block instead of mutating ~/.ssh/config")
+    tsetup.add_argument("--no-probe-bridge", action="store_true", help="Skip live SSH probe of bridge during planning")
+    tsetup.add_argument("--format", choices=["json", "text"], default="json")
+
+    tup = tun.add_parser("up", help="Start an on-demand loopback-only reverse SSH tunnel")
+    tup.add_argument("target", nargs="?", help="Saved profile name or bridge SSH host")
+    tup.add_argument("--bridge", help="Explicit bridge SSH host")
+    tup.add_argument("--name", help="Tunnel profile / state name")
+    tup.add_argument("--remote-port", type=int, help="Loopback port on bridge (1024-65535)")
+    tup.add_argument("--local-port", type=int, help="Local sshd port (default: 22)")
+    tup.add_argument("--ssh-option", dest="ssh_options", action="append", default=[], help="OpenSSH -o Key=Value option")
+    tup.add_argument("--unsafe-ssh-options", action="store_true", help="Allow SSH options outside the default safe allowlist")
+    tup.add_argument("--isolated-ssh-config", action="store_true", help="Launch ssh with minimal isolated -F config instead of ~/.ssh/config")
+    tup.add_argument("--allow-non-loopback", action="store_true", help="Allow tunnel startup even if bridge sshd permits non-loopback bind")
+    tup.add_argument("--skip-bridge-checks", action="store_true", help="Skip pre-flight and post-bind bridge listener verification")
+    tup.add_argument("--reconnect", action="store_true", help="Attach a lightweight detached watcher with exponential backoff")
+    tup.add_argument("--register-as", help="Register ephemeral node on bridge via tunnel.register RPC")
+    tup.add_argument("--bridge-ssh-alias", help="Bridge-side ~/.ssh/config Host alias to register as target")
+    tup.add_argument("--require-register", action="store_true", help="Fail and tear down tunnel if bridge registration fails")
+    tup.add_argument("--remote-user", help="Local OS username peers should SSH in as")
+    tup.add_argument("--remote-os", choices=["auto", "posix", "windows"], default="auto")
+    tup.add_argument("--connect-timeout", type=float, default=8.0)
+    tup.add_argument("--format", choices=["json", "text"], default="json")
+
+    tdown = tun.add_parser("down", help="Stop one or all active reverse tunnels")
+    tdown.add_argument("name", nargs="?", help="Tunnel name to stop")
+    tdown.add_argument("--all", dest="all_tunnels", action="store_true", help="Stop all tracked tunnels")
+    tdown.add_argument("--keep-registered", action="store_true", help="Skip tunnel.deregister RPC on bridge")
+    tdown.add_argument("--format", choices=["json", "text"], default="json")
+
+    tstatus = tun.add_parser("status", help="Inspect status of one or all reverse tunnels")
+    tstatus.add_argument("name", nargs="?", help="Optional tunnel name")
+    tstatus.add_argument("--format", choices=["json", "text"], default="json")
+
+    tlist = tun.add_parser("list", help="List tracked reverse tunnels and saved profiles")
+    tlist.add_argument("--format", choices=["json", "text"], default="json")
 
     q = commands.add_parser("reply")
     target(q)
@@ -303,6 +414,9 @@ def parser():
     mutation(q)
     commands.add_parser("rpc", help=argparse.SUPPRESS)
     commands.add_parser("_watch", help=argparse.SUPPRESS).add_argument("path", type=Path)
+    twatch = commands.add_parser("_tunnel-watch", help=argparse.SUPPRESS)
+    twatch.add_argument("--name", required=True)
+    commands.add_parser("_driver-run", help=argparse.SUPPRESS).add_argument("path", type=Path)
     return p
 
 
@@ -310,8 +424,11 @@ def status_code(result):
     if not isinstance(result, dict):
         return 0
     return {
+        "deregister_pending": 1,
         "failed": 3,
+        "permission_denied": 3,
         "interrupted": 4,
+        "incomplete": 4,
         "timeout": 5,
         "waitingForInput": 6,
         "delivery_unknown": 7,
@@ -385,6 +502,11 @@ def _render_output(args, result) -> str:
         return format_node_list_text(result)
     if args.command == "node" and args.node_command == "inventory":
         return format_inventory_text(result)
+    if args.command == "tunnel":
+        if args.tunnel_command == "setup":
+            return format_tunnel_setup_text(result)
+        if args.tunnel_command in {"list", "status"} and "tunnels" in result:
+            return format_tunnel_list_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
 
 
@@ -497,16 +619,242 @@ def _inbox_payload(args):
 
 
 def _wait_targets(args, registry: NodeRegistry, default_node: str | None):
-    local = {"threads": [], "names": [], "inboxes": []}
-    remote = {}
+    local: dict[str, list] = {"threads": [], "names": [], "inboxes": [], "sessions": []}
+    remote: dict[str, dict[str, list]] = {}
     for bucket, targets in (("threads", args.thread), ("names", args.name), ("inboxes", args.inbox)):
         for raw in targets:
             node, bare = registry.parse_qualified_ref(raw, default_node=default_node)
             if node is None or (bucket == "inboxes" and registry.is_same_bus(registry.get(node))):
                 local[bucket].append(bare)
             else:
-                remote.setdefault(node, {"threads": [], "names": [], "inboxes": []})[bucket].append(bare)
-    return local["threads"], local["names"], local["inboxes"], remote
+                remote.setdefault(node, {"threads": [], "names": [], "inboxes": [], "sessions": []})[bucket].append(bare)
+    default_harness = getattr(args, "harness", None)
+    for raw in getattr(args, "session", []) or []:
+        node, harness, bare = registry.parse_qualified_target(
+            raw, default_node=default_node, default_harness=default_harness
+        )
+        entry = {"sessionId": bare, **({"harness": harness} if harness else {})}
+        if node is None:
+            local["sessions"].append(entry)
+        else:
+            remote.setdefault(node, {"threads": [], "names": [], "inboxes": [], "sessions": []})["sessions"].append(entry)
+    return local["threads"], local["names"], local["inboxes"], local["sessions"], remote
+
+
+def _parse_driver_config_updates(args) -> dict[str, dict] | None:
+    updates: dict[str, dict] = {}
+
+    def _split_kv(raw: str, flag: str) -> tuple[str, str]:
+        if "=" not in raw:
+            raise UsageFailure(f"{flag} expects HARNESS=VALUE, got {raw!r}")
+        h_raw, val = raw.split("=", 1)
+        h = normalize_harness_name(h_raw)
+        return h, val.strip()
+
+    for raw in getattr(args, "driver_binary", []) or []:
+        h, val = _split_kv(raw, "--driver-binary")
+        updates.setdefault(h, {})["binary"] = val
+    for raw in getattr(args, "driver_permission_mode", []) or []:
+        h, val = _split_kv(raw, "--driver-permission-mode")
+        updates.setdefault(h, {})["permissionMode"] = val
+    for raw in getattr(args, "driver_log_retention_days", []) or []:
+        h, val = _split_kv(raw, "--driver-log-retention-days")
+        try:
+            days = float(val)
+        except ValueError as err:
+            raise UsageFailure(f"--driver-log-retention-days expects a number: {raw!r}") from err
+        updates.setdefault(h, {})["logRetentionDays"] = days
+    return updates or None
+
+
+async def _run_tunnel_command(args) -> dict:
+    resolved = resolve_state_dir(
+        home=args.home,
+        state_dir=getattr(args, "state_dir", None),
+        bus_dir=getattr(args, "bus_dir", None),
+        config_path=args.config_file,
+        bus_only=False,
+    )
+    state_dir = resolved["effectiveStateDir"]
+    local_node_id = resolved["effectiveNodeId"]
+    cfg_path = Path(args.config_file).expanduser().resolve() if args.config_file else None
+    tcmd = args.tunnel_command
+
+    if tcmd == "setup":
+        return run_tunnel_setup(
+            state_dir=state_dir,
+            bridge=args.bridge,
+            name=args.name,
+            remote_port=args.remote_port,
+            local_port=args.local_port,
+            peers=args.peers or None,
+            dry_run=args.dry_run,
+            yes=args.yes,
+            accept_plan_hash=args.accept_plan_hash,
+            allow_remote_mutations=args.allow_remote_mutations,
+            print_ssh_config=args.print_ssh_config,
+            probe_bridge=not args.no_probe_bridge,
+        )
+    if tcmd == "up":
+        return await tunnel_up(
+            state_dir=state_dir,
+            target=args.target,
+            bridge=args.bridge,
+            name=args.name,
+            remote_port=args.remote_port,
+            local_port=args.local_port,
+            ssh_options=args.ssh_options or None,
+            unsafe_ssh_options=args.unsafe_ssh_options,
+            isolated_ssh_config=args.isolated_ssh_config,
+            allow_non_loopback=args.allow_non_loopback,
+            skip_bridge_checks=args.skip_bridge_checks,
+            reconnect=args.reconnect,
+            register_as=args.register_as,
+            bridge_ssh_alias=args.bridge_ssh_alias,
+            require_register=args.require_register,
+            remote_user=args.remote_user,
+            remote_os=args.remote_os,
+            connect_timeout=args.connect_timeout,
+            config_path=cfg_path,
+            local_node_id=local_node_id,
+        )
+    if tcmd == "down":
+        return await tunnel_down(
+            state_dir=state_dir,
+            name=args.name,
+            all_tunnels=args.all_tunnels,
+            unregister=not args.keep_registered,
+            local_node_id=local_node_id,
+        )
+    if tcmd == "status":
+        return tunnel_status(state_dir, name=args.name)
+    return tunnel_list(state_dir)
+
+
+def _infer_effective_harness(args) -> str | None:
+    """Return explicit harness, or infer non-Codex driver mode when `--session` is used."""
+    raw = getattr(args, "harness", None)
+    if raw is not None and str(raw).strip():
+        cleaned = str(raw).strip()
+        if cleaned.lower() == "all":
+            return "all"
+        return normalize_harness_name(cleaned)
+    if getattr(args, "session", None):
+        return "__session_auto__"
+    return None
+
+
+async def _run_local_driver_command(
+    args,
+    *,
+    effective_harness: str,
+    actor: str | None,
+    body: str | None,
+    request_id: str,
+) -> dict:
+    """Execute a Layer 1 driver command locally without requiring Codex Runtime/binary unless harness == 'codex'."""
+    command = args.command
+    resolved = resolve_state_dir(
+        home=args.home,
+        state_dir=getattr(args, "state_dir", None),
+        bus_dir=getattr(args, "bus_dir", None),
+        config_path=args.config_file,
+        bus_only=False,
+    )
+    state_dir = resolved["effectiveStateDir"]
+    drv_registry = DriverRegistry(
+        state_dir,
+        drivers_config=resolved.get("drivers"),
+        home=args.home,
+        binary=args.binary,
+        app_socket=args.app_socket,
+        bus_dir=getattr(args, "bus_dir", None),
+        config_path=args.config_file,
+    )
+
+    if effective_harness == "__session_auto__":
+        rec = drv_registry.store.find_session(
+            session_id=getattr(args, "session", None),
+            name=getattr(args, "name", None),
+        )
+        effective_harness = rec["harness"]
+        resolved_sid = rec["sessionId"]
+    else:
+        resolved_sid = getattr(args, "session", None) or getattr(args, "thread", None)
+
+    # Validate route through single source of truth
+    rpc_op, _, canonical = resolve_driver_route(command, effective_harness)
+
+    if command == "list":
+        return await drv_registry.list_all_sessions(
+            harness=canonical,
+            name=getattr(args, "name", None),
+            provider=getattr(args, "provider", None),
+            archived=bool(getattr(args, "archived", False)),
+        )
+
+    driver = drv_registry.get(canonical)
+    if command == "create":
+        return await driver.create(
+            title=getattr(args, "title", None),
+            cwd=getattr(args, "cwd", None),
+            provider=getattr(args, "provider", None),
+            model=getattr(args, "model", None),
+            effort=getattr(args, "effort", None),
+            permission_mode=getattr(args, "permission_mode", None),
+            message=body,
+            wait=bool(getattr(args, "wait", False)),
+            timeout=float(getattr(args, "timeout", 3600)),
+            request_id=request_id,
+            actor=actor,
+        )
+
+    if not resolved_sid and getattr(args, "name", None) and canonical != "codex":
+        rec = drv_registry.store.find_session(harness=canonical, name=args.name)
+        resolved_sid = rec["sessionId"]
+    if not resolved_sid and canonical == "codex" and getattr(args, "name", None):
+        tasks_obj = driver._ensure_tasks()
+        row = await tasks_obj.resolve(name=args.name, provider=getattr(args, "provider", None))
+        resolved_sid = row["id"]
+    if not resolved_sid:
+        raise UsageFailure(f"'{command}' requires --session, --thread, or --name")
+
+    if command == "send":
+        assert body is not None
+        return await driver.send(
+            str(resolved_sid),
+            body,
+            provider=getattr(args, "provider", None),
+            model=getattr(args, "model", None),
+            effort=getattr(args, "effort", None),
+            permission_mode=getattr(args, "permission_mode", None),
+            wait=bool(getattr(args, "wait", False)),
+            timeout=float(getattr(args, "timeout", 3600)),
+            request_id=request_id,
+            actor=actor,
+        )
+    if command == "fork":
+        return await driver.fork(
+            str(resolved_sid),
+            title=getattr(args, "title", None),
+            cwd=getattr(args, "cwd", None),
+            provider=getattr(args, "provider", None),
+            model=getattr(args, "model", None),
+            effort=getattr(args, "effort", None),
+            permission_mode=getattr(args, "permission_mode", None),
+            message=body,
+            wait=bool(getattr(args, "wait", False)),
+            timeout=float(getattr(args, "timeout", 3600)),
+            request_id=request_id,
+            actor=actor,
+        )
+    if command == "read":
+        return await driver.read(str(resolved_sid), limit=getattr(args, "limit", None))
+    if command == "status":
+        return await driver.status(str(resolved_sid))
+    if command == "interrupt":
+        return await driver.interrupt(str(resolved_sid), turn_id=getattr(args, "turn", None))
+    raise UsageFailure(f"Unsupported driver command: {command}")
 
 
 async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor: str | None, explicit_actor: str | None, body: str | None, request_id: str) -> dict:
@@ -519,6 +867,65 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         or (command == "inbox" and args.inbox_command == "push")
         or (command == "mail" and args.mail_command in {"send", "ack"})
     )
+
+    eff_harness = _infer_effective_harness(args)
+    if command in {"create", "fork", "send", "read", "status", "interrupt", "list"} and (
+        command == "status"
+        or eff_harness == "__session_auto__"
+        or eff_harness == "all"
+        or (eff_harness is not None and eff_harness != "codex")
+    ):
+        route_harness = None if eff_harness == "__session_auto__" else eff_harness
+        if eff_harness == "__session_auto__":
+            rpc_op = f"driver.{command}"
+            canonical_harness = None
+        else:
+            rpc_op, _, canonical_harness = resolve_driver_route(command, route_harness)
+        if command in {"create", "fork", "send"} and getattr(args, "reply_to", None):
+            raise UsageFailure(
+                "Cross-node --reply-to is disabled by asymmetric safety rules; "
+                "use cross-node `wait` or have the remote task write to its own/shared bus"
+            )
+        drv_args: dict = {
+            "harness": canonical_harness,
+            "sessionId": getattr(args, "session", None) or getattr(args, "thread", None),
+            "name": getattr(args, "name", None),
+            "provider": getattr(args, "provider", None),
+            "archived": bool(getattr(args, "archived", False)),
+            "title": getattr(args, "title", None),
+            "cwd": getattr(args, "cwd", None),
+            "model": getattr(args, "model", None),
+            "effort": getattr(args, "effort", None),
+            "permissionMode": getattr(args, "permission_mode", None),
+            "message": body,
+            "wait": bool(getattr(args, "wait", False)),
+            "timeout": float(getattr(args, "timeout", 3600)),
+            "limit": getattr(args, "limit", None),
+            "turn": getattr(args, "turn", None),
+        }
+        call_timeout = 60.0
+        if drv_args.get("wait"):
+            call_timeout = drv_args["timeout"] + 30.0 if drv_args["timeout"] else None
+        try:
+            return await transport.call(
+                rpc_op,
+                drv_args,
+                request_id=request_id,
+                sender=qualified_sender,
+                origin_node=registry.local_node_id,
+                external=args.external,
+                mutating=mutating,
+                timeout=call_timeout,
+            )
+        except RemoteRpcError as err:
+            if "Unsupported RPC op: driver." in str(err):
+                raise RemoteRpcError(
+                    f"Remote node '{spec.name}' does not support '{rpc_op}' (upgrade remote harness-mux to v0.8.0+)",
+                    exit_code=2,
+                    error_type="UnsupportedRemoteCapability",
+                    node=spec.name,
+                ) from err
+            raise
 
     if command == "doctor":
         return await transport.call("doctor", {}, origin_node=registry.local_node_id, timeout=30.0)
@@ -688,11 +1095,30 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     command = args.command
     if command == "_watch":
         return await run_watcher(args.path)
+    if command == "_tunnel-watch":
+        resolved = resolve_state_dir(
+            home=args.home,
+            state_dir=getattr(args, "state_dir", None),
+            bus_dir=getattr(args, "bus_dir", None),
+            config_path=args.config_file,
+            bus_only=False,
+        )
+        return run_tunnel_watcher(resolved["effectiveStateDir"], args.name)
+    if command == "_driver-run":
+        return run_driver_worker(args.path)
     if command == "rpc":
         raise SystemExit(await run_rpc_stdio())
+    if command == "tunnel":
+        return await _run_tunnel_command(args)
 
     if command == "config":
         if args.config_command == "set":
+            driver_updates = _parse_driver_config_updates(args)
+            allow_tun = (
+                None
+                if getattr(args, "allow_tunnel_registration", None) is None
+                else (args.allow_tunnel_registration == "true")
+            )
             if (
                 args.config_state_dir is not None
                 and args.config_bus_dir is None
@@ -701,6 +1127,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and args.socket_dir is None
                 and args.doorbell_mode is None
                 and args.default_provider_mode is None
+                and allow_tun is None
+                and driver_updates is None
             ):
                 return save_state_dir(args.config_state_dir, config_path=args.config_file)
             return save_config_fields(
@@ -711,6 +1139,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 socket_dir=args.socket_dir,
                 doorbell_mode=args.doorbell_mode,
                 default_provider_mode=args.default_provider_mode,
+                allow_tunnel_registration=allow_tun,
+                driver_updates=driver_updates,
                 config_path=args.config_file,
             )
         if args.config_command == "unset":
@@ -722,6 +1152,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and not args.socket_dir
                 and not args.doorbell_mode
                 and not args.default_provider_mode
+                and not getattr(args, "allow_tunnel_registration", False)
+                and not getattr(args, "clear_driver", None)
             ):
                 return clear_state_dir(config_path=args.config_file)
             return clear_config_fields(
@@ -732,6 +1164,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 socket_dir=args.socket_dir,
                 doorbell_mode=args.doorbell_mode,
                 default_provider_mode=args.default_provider_mode,
+                allow_tunnel_registration=bool(getattr(args, "allow_tunnel_registration", False)),
+                clear_driver=getattr(args, "clear_driver", None),
                 config_path=args.config_file,
             )
         resolved = resolve_state_dir(
@@ -764,6 +1198,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             "doorbellMode": resolved["doorbellMode"],
             "configuredDefaultProviderMode": resolved["configuredDefaultProviderMode"],
             "defaultProviderMode": resolved["defaultProviderMode"],
+            "allowTunnelRegistration": bool(resolved.get("allowTunnelRegistration", False)),
+            "drivers": resolved.get("drivers") or {},
         }
         return out
 
@@ -808,7 +1244,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     registry: NodeRegistry | None = None
     if node_arg is not None or (
         command == "wait"
-        and any(":" in item for item in (*args.thread, *args.name, *args.inbox))
+        and any(":" in item for item in (*args.thread, *args.name, *args.inbox, *(getattr(args, "session", []) or [])))
     ):
         registry = NodeRegistry.load(
             home=args.home,
@@ -816,7 +1252,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             bus_dir=getattr(args, "bus_dir", None),
             config_path=args.config_file,
             bus_only=command in {"inbox", "mail", "commit"} or (command == "gc" and args.bus_only)
-            or (command == "wait" and not args.thread and not args.name),
+            or (command == "wait" and not args.thread and not args.name and not (getattr(args, "session", []) or [])),
         )
 
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
@@ -843,11 +1279,17 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         per_node = list(await asyncio.gather(_local_fanout(), *(_remote_fanout(s) for s in registry.list_nodes())))
         if command == "list":
             merged_threads = []
+            merged_sessions = []
             for entry in per_node:
                 if entry.get("ok"):
                     for row in entry.get("threads") or []:
                         merged_threads.append({**row, "node": entry["node"]})
-            return {"nodes": per_node, "threads": merged_threads}
+                    for row in entry.get("sessions") or []:
+                        merged_sessions.append({**row, "node": entry["node"]})
+            out_fanout: dict = {"nodes": per_node, "threads": merged_threads}
+            if merged_sessions or getattr(args, "harness", None):
+                out_fanout["sessions"] = merged_sessions
+            return out_fanout
         return {"nodes": per_node}
 
     # Single remote node routing (non-wait commands)
@@ -859,10 +1301,28 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 args, registry, remote_spec, actor=actor, explicit_actor=explicit_actor, body=raw_body, request_id=request_id
             )
 
+    # Local Layer 1 SessionDriver dispatch (zero Codex dependency for claude/pi/agy/dsh and `list --harness all`)
+    eff_harness = _infer_effective_harness(args)
+    if command != "wait" and (
+        command == "status"
+        or eff_harness == "__session_auto__"
+        or eff_harness == "all"
+        or (eff_harness is not None and eff_harness != "codex")
+    ):
+        return await _run_local_driver_command(
+            args,
+            effective_harness=eff_harness or "codex",
+            actor=explicit_actor if args.external else actor,
+            body=body,
+            request_id=request_id,
+        )
+
     is_multi_wait = False
+    local_sessions: list[dict[str, str]] = []
     if command == "wait":
-        if not args.thread and not args.name and not args.inbox:
-            raise UsageFailure("Specify at least one --thread, --name, or --inbox")
+        raw_sessions = list(getattr(args, "session", []) or [])
+        if not args.thread and not args.name and not args.inbox and not raw_sessions:
+            raise UsageFailure("Specify at least one --thread, --session, --name, or --inbox")
         if args.inbox_kind and not args.inbox:
             raise UsageFailure("--inbox-kind requires --inbox")
         if args.doorbell and not args.inbox:
@@ -874,7 +1334,42 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
 
         local_threads, local_names, local_inboxes, remote_targets = args.thread, args.name, args.inbox, {}
         if registry is not None:
-            local_threads, local_names, local_inboxes, remote_targets = _wait_targets(args, registry, node_arg)
+            local_threads, local_names, local_inboxes, local_sessions, remote_targets = _wait_targets(args, registry, node_arg)
+        else:
+            default_h = getattr(args, "harness", None)
+            for raw in raw_sessions:
+                if ":" in raw:
+                    prefix, bare = raw.split(":", 1)
+                    try:
+                        h = normalize_harness_name(prefix)
+                        local_sessions.append({"harness": h, "sessionId": bare})
+                        continue
+                    except ConfigUsageError:
+                        pass
+                local_sessions.append(
+                    {"sessionId": raw, **({"harness": normalize_harness_name(default_h)} if default_h and default_h != "all" else {})}
+                )
+
+        # Resolve any unspecified local session harnesses from SessionOverlayStore
+        resolved_local_sessions: list[dict[str, str]] = []
+        if local_sessions:
+            resolved_cfg = resolve_state_dir(
+                home=args.home,
+                state_dir=getattr(args, "state_dir", None),
+                bus_dir=getattr(args, "bus_dir", None),
+                config_path=args.config_file,
+                bus_only=False,
+            )
+            local_state_root = resolved_cfg["effectiveStateDir"]
+            drv_store = SessionOverlayStore(local_state_root)
+            for item in local_sessions:
+                if item.get("harness"):
+                    resolved_local_sessions.append({"harness": item["harness"], "sessionId": item["sessionId"]})
+                else:
+                    found = drv_store.find_session(session_id=item["sessionId"])
+                    resolved_local_sessions.append({"harness": found["harness"], "sessionId": found["sessionId"]})
+        else:
+            local_state_root = None
 
         if remote_targets:
             if args.turn:
@@ -889,7 +1384,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     state_dir=getattr(args, "state_dir", None),
                     bus_dir=getattr(args, "bus_dir", None),
                     config_path=args.config_file,
-                    bus_only=not (local_threads or local_names),
+                    require_binary=bool(local_threads or local_names),
+                    bus_only=not (local_threads or local_names or resolved_local_sessions),
                 )
                 local_tasks_obj = Tasks(rt_local)
                 for tid in local_threads:
@@ -901,6 +1397,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 local_tasks=local_tasks_obj,
                 local_rows=local_rows,
                 local_inboxes=local_inboxes,
+                local_driver_sessions=resolved_local_sessions,
+                local_state_dir=local_state_root,
                 remote_targets=remote_targets,
                 inbox_kinds=args.inbox_kind,
                 markers=args.wake_on_marker,
@@ -918,13 +1416,45 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 doorbell_mode=args.doorbell,
             )
 
+        # Pure local driver-session wait (zero Codex binary dependency!)
+        if resolved_local_sessions and not local_threads and not local_names and not local_inboxes:
+            if args.turn:
+                raise UsageFailure("--turn is only supported for single-thread Codex wait")
+            assert local_state_root is not None
+            resolved_cfg = resolve_state_dir(
+                home=args.home,
+                state_dir=getattr(args, "state_dir", None),
+                bus_dir=getattr(args, "bus_dir", None),
+                config_path=args.config_file,
+                bus_only=False,
+            )
+            drv_store = SessionOverlayStore(local_state_root)
+            cursors = CursorStore(local_state_root, doorbell_base(), shared_fs=False, node_id=resolved_cfg["effectiveNodeId"])
+            return await wait_driver_sessions(
+                drv_store,
+                cursors,
+                resolved_local_sessions,
+                node_id=resolved_cfg["effectiveNodeId"],
+                markers=args.wake_on_marker,
+                marker_mode=args.marker_match,
+                consumer=args.consumer,
+                no_advance=args.no_advance,
+                peek_only=args.peek,
+                timeout=args.timeout,
+                idle_timeout=args.idle_timeout,
+                commit_callbacks=commit_callbacks,
+                delivery_checks=delivery_checks,
+                local_state_dir=local_state_root,
+            )
+
+        local_sessions = resolved_local_sessions
         is_multi_wait = (
             (len(args.thread) + len(args.name) != 1)
-            or bool(args.inbox or args.wake_on_marker or args.consumer or args.idle_timeout or args.no_advance or args.peek)
+            or bool(local_sessions or args.inbox or args.wake_on_marker or args.consumer or args.idle_timeout or args.no_advance or args.peek)
         )
         if args.turn and is_multi_wait:
             raise UsageFailure(
-                "--turn is only supported for single-thread wait without multi-target, inbox, marker, consumer, or idle-timeout options"
+                "--turn is only supported for single-thread wait without multi-target, session, inbox, marker, consumer, or idle-timeout options"
             )
 
     if command == "inbox":
@@ -951,7 +1481,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         bus_dir=getattr(args, "bus_dir", None),
         config_path=args.config_file,
         require_binary=needs_binary and command != "doctor",
-        bus_only=not needs_binary,
+        bus_only=(not needs_binary) and not bool(local_sessions),
         resolve_legacy_state=(command == "gc" and not args.bus_only)
         or (command == "commit" and not args.token.strip().startswith("cmt-bus-")),
         strict_socket_dir=(command != "doctor"),
@@ -1132,6 +1662,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             rows.append(await tasks.resolve(name=title, provider=args.provider))
         return await tasks.wait_multi(
             rows,
+            driver_sessions=local_sessions,
             inboxes=local_inboxes,
             inbox_kinds=args.inbox_kind,
             markers=args.wake_on_marker,
@@ -1243,13 +1774,29 @@ def main(argv=None):
         return status_code(result)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 0
-    except DeliveryUnknownError as error:
+    except (DeliveryUnknownError, DriverDeliveryUnknownError) as error:
         print(json.dumps(error.to_dict(), ensure_ascii=True), file=sys.stderr)
         return 7
     except RemoteRpcError as error:
         print(json.dumps({"error": str(error), "errorType": error.error_type, "node": error.node}, ensure_ascii=True), file=sys.stderr)
         return error.exit_code
-    except (UsageFailure, ConsumerBusyError, MailUsageError, InboxUsageError, ConfigUsageError) as error:
+    except TunnelUsageError as error:
+        payload = {"error": str(error), "errorType": type(error).__name__}
+        if error.error_code:
+            payload["errorCode"] = error.error_code
+        if error.remediation:
+            payload["remediation"] = error.remediation
+        print(json.dumps(payload, ensure_ascii=True), file=sys.stderr)
+        return 2
+    except (
+        UsageFailure,
+        ConsumerBusyError,
+        MailUsageError,
+        InboxUsageError,
+        ConfigUsageError,
+        HarnessNotInstalledError,
+        UnsupportedCapabilityError,
+    ) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 2
     except (RuntimeFailure, ConfigError, RpcError, TransportError, OSError, ValueError, TimeoutError) as error:

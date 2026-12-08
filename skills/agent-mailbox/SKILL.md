@@ -74,3 +74,4 @@ python RUNTIME_ROOT/scripts/run.py inbox ack --channel lean-coord --consumer agy
 
 - Omit `--node` for local work (zero change from single-machine usage). Pass `--node NAME` to address another configured machine's bus, `<node>:<channel>` inside `wait --inbox` for cross-node waiting, or `node inventory --node all --format text` to locate agents and channels across machines.
 - Read [multi-node](../../docs/multi-node.md) **only** when registering nodes (`node add`), separating a shared CephFS/NFSv4 `busDir`, or troubleshooting cross-machine SSH/Windows connectivity.
+- Read [tunnel](../../docs/tunnel.md) **only** when setting up or running on-demand reverse SSH tunnels (`hmux tunnel`); read [drivers](../../docs/drivers.md) **only** when launching non-Codex CLI sessions (`--harness claude|pi|agy|dsh`).

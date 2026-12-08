@@ -20,4 +20,4 @@ Resolve this skill's actual directory, following its installed symlink, then asc
 
 Full access and no approvals are the runtime's fixed task settings. Unknown native reverse requests remain unanswered and must be reported as waiting. Connecting to the default App never permits restarting or replacing it. Additional provider services need not appear in the App UI to be usable.
 
-For opt-in multi-machine Codex routing, omit `--node` locally, or pass `--node NAME` (and `NODE:THREAD_ID` in `wait`, `--node all` for read-only `list`/`find`/`node inventory`) to reach configured SSH nodes. Read [multi-node](../../docs/multi-node.md) only when setting up or troubleshooting remote nodes.
+For opt-in multi-machine Codex routing, omit `--node` locally, or pass `--node NAME` (and `NODE:THREAD_ID` in `wait`, `--node all` for read-only `list`/`find`/`node inventory`) to reach configured SSH nodes. Read [multi-node](../../docs/multi-node.md) only when setting up remote nodes, [tunnel](../../docs/tunnel.md) only for reverse SSH tunnels, or [drivers](../../docs/drivers.md) only for non-Codex `--harness` sessions.

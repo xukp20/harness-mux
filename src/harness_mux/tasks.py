@@ -442,6 +442,7 @@ class Tasks:
         self,
         rows: list[dict],
         *,
+        driver_sessions: list[dict[str, str]] | None = None,
         inboxes: list[str] | None = None,
         inbox_kinds: list[str] | None = None,
         markers: list[str] | None = None,
@@ -466,6 +467,7 @@ class Tasks:
             if row["id"] not in seen_tids:
                 seen_tids.add(row["id"])
                 unique_rows.append(row)
+        driver_targets = list(driver_sessions or [])
         channels = list(dict.fromkeys(validate_name(ch, "channel") for ch in (inboxes or [])))
         marker_list = [m for m in (markers or []) if m]
         deadline = time.monotonic() + timeout if timeout else None
@@ -497,9 +499,12 @@ class Tasks:
 
         cursors = self.cursors
         async with maybe_lease() as lease_id:
-            baseline_cursor = cursors.load(consumer) if consumer else {"consumer": None, "inboxes": {}, "threads": {}}
+            baseline_cursor = cursors.load(consumer) if consumer else {"consumer": None, "inboxes": {}, "threads": {}, "sessions": {}}
             working_cursor = copy.deepcopy(baseline_cursor)
+            working_cursor.setdefault("sessions", {})
             thread_states: dict[str, dict] = {}
+            session_snapshots: dict[str, dict] = {}
+            session_idle_since: dict[str, tuple[float | None, int]] = {}
             for row in unique_rows:
                 tid = row["id"]
                 existing = working_cursor["threads"].get(tid)
@@ -844,6 +849,37 @@ class Tasks:
                         ttl=max(300.0, float(timeout or 300.0)),
                     )
                 watcher_tasks: list[asyncio.Task] = []
+                if driver_targets:
+                    from .drivers.store import SessionOverlayStore
+                    from .drivers.wait import evaluate_driver_sessions
+
+                    drv_store = SessionOverlayStore(self.runtime.state)
+
+                    async def watch_driver_sessions():
+                        drv_poll = min(poll_interval, 0.15)
+                        while not wake_event.is_set():
+                            batch, snaps = evaluate_driver_sessions(
+                                drv_store,
+                                driver_targets,
+                                node_id=self._node_id,
+                                working_sessions=working_cursor["sessions"],
+                                markers=marker_list,
+                                marker_mode=marker_mode,
+                                consumer=consumer,
+                                idle_timeout=idle_timeout,
+                                idle_since=session_idle_since,
+                            )
+                            session_snapshots.update(snaps)
+                            for ev in batch:
+                                add_event(ev)
+                            if wake_event.is_set():
+                                return
+                            rem = remaining_time()
+                            if rem is not None and rem <= 0:
+                                return
+                            await asyncio.sleep(min(drv_poll, rem) if rem is not None else drv_poll)
+
+                    watcher_tasks.append(asyncio.create_task(watch_driver_sessions(), name="wait-driver-sessions"))
                 if bell is not None:
                     watcher_tasks.append(asyncio.create_task(watch_inboxes(bell), name="wait-inboxes"))
                 if cancel_event is not None:
@@ -927,11 +963,12 @@ class Tasks:
                 severities = {e.get("severity", "info") for e in events}
                 worst = "error" if "error" in severities else ("warning" if "warning" in severities else "info")
                 commit_token = None
+                has_local_layer1 = bool(unique_rows or driver_targets)
                 if consumer:
                     if peek_only and not no_advance:
                         commit_token = await asyncio.to_thread(
-                            cursors.stage_commit, self.runtime.state if unique_rows else self._bus_dir,
-                            consumer, lease_id, baseline_cursor, working_cursor, bus_only=not unique_rows,
+                            cursors.stage_commit, self.runtime.state if has_local_layer1 else self._bus_dir,
+                            consumer, lease_id, baseline_cursor, working_cursor, bus_only=not has_local_layer1,
                         )
                     else:
                         await asyncio.to_thread(check_delivery)
@@ -947,6 +984,7 @@ class Tasks:
                     "worst": worst,
                     "events": events,
                     "threads": thread_snapshots,
+                    **({"sessions": session_snapshots} if session_snapshots else {}),
                     "cursor": {
                         "consumer": consumer,
                         "advanced": bool(consumer and not no_advance and not peek_only),
@@ -961,6 +999,7 @@ class Tasks:
                 "worst": "info",
                 "events": [],
                 "threads": thread_snapshots,
+                **({"sessions": session_snapshots} if session_snapshots else {}),
                 "cursor": {"consumer": consumer, "advanced": False},
             }
 

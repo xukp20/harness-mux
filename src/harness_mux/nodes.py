@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from .compat import get_remote_command
-from .config import ConfigUsageError, resolve_state_dir, validate_node_name
+from .config import (
+    CANONICAL_HARNESSES,
+    ConfigUsageError,
+    HARNESS_ALIASES,
+    resolve_state_dir,
+    validate_node_name,
+)
+from .state import read_json
 
 
 @dataclass(frozen=True)
@@ -22,9 +29,12 @@ class NodeSpec:
     bus_dir: str | None = None
     ssh_options: tuple[str, ...] = field(default_factory=tuple)
     ssh_multiplex: bool | None = None
+    ephemeral_tunnel: bool = False
+    tunnel_port: int | None = None
+    source: str = "config"
 
     @classmethod
-    def from_dict(cls, name: str, raw: dict[str, Any]) -> "NodeSpec":
+    def from_dict(cls, name: str, raw: dict[str, Any], *, source: str = "config") -> "NodeSpec":
         return cls(
             name=name,
             transport=str(raw.get("transport") or "ssh"),
@@ -37,6 +47,9 @@ class NodeSpec:
             bus_dir=raw.get("busDir"),
             ssh_options=tuple(raw.get("sshOptions") or ()),
             ssh_multiplex=raw.get("sshMultiplex"),
+            ephemeral_tunnel=bool(raw.get("ephemeralTunnel", False)),
+            tunnel_port=int(raw["tunnelPort"]) if raw.get("tunnelPort") is not None else None,
+            source=str(raw.get("source") or source),
         )
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -60,6 +73,11 @@ class NodeSpec:
             out["sshOptions"] = list(self.ssh_options)
         if self.ssh_multiplex is not None:
             out["sshMultiplex"] = self.ssh_multiplex
+        if self.ephemeral_tunnel:
+            out["ephemeralTunnel"] = True
+            if self.tunnel_port is not None:
+                out["tunnelPort"] = self.tunnel_port
+            out["source"] = self.source
         return out
 
 
@@ -98,9 +116,22 @@ class NodeRegistry:
             bus_only=bus_only,
         )
         specs = {
-            name: NodeSpec.from_dict(name, raw)
+            name: NodeSpec.from_dict(name, raw, source="config")
             for name, raw in (resolved.get("nodes") or {}).items()
         }
+        # Merge independent ephemeral tunnel registry read-only; never override hand-configured nodes.
+        state_root = resolved.get("effectiveStateDir")
+        if state_root is not None:
+            reg_path = Path(state_root) / "tunnels" / "registered-nodes.json"
+            reg_data = read_json(reg_path)
+            if isinstance(reg_data, dict) and isinstance(reg_data.get("nodes"), dict):
+                for name, raw in reg_data["nodes"].items():
+                    if name not in specs and isinstance(raw, dict):
+                        specs[name] = NodeSpec.from_dict(
+                            name,
+                            {**raw, "ephemeralTunnel": True},
+                            source="tunnel-registry",
+                        )
         return cls(
             local_node_id=resolved["effectiveNodeId"],
             local_bus=resolved.get("effectiveBus"),
@@ -159,6 +190,29 @@ class NodeRegistry:
             return default_node, raw
         return None, raw
 
+    def parse_qualified_target(
+        self,
+        raw: str,
+        *,
+        default_node: str | None = None,
+        default_harness: str | None = None,
+    ) -> tuple[str | None, str | None, str]:
+        """Parse `<id>`, `<harness>:<id>`, `<node>:<id>`, or `<node>:<harness>:<id>`.
+
+        Disambiguation priority: configured node (or local/local_node_id) ALWAYS takes
+        precedence over harness prefixes so existing node names never break.
+        """
+        known_harnesses = set(CANONICAL_HARNESSES) | set(HARNESS_ALIASES)
+        node, rest = self.parse_qualified_ref(raw, default_node=default_node)
+        harness = default_harness
+        if ":" in rest:
+            h_prefix, bare = rest.split(":", 1)
+            h_low = h_prefix.strip().lower()
+            if bare and h_low in known_harnesses:
+                harness = HARNESS_ALIASES.get(h_low, h_low)
+                rest = bare
+        return node, harness, rest
+
     def qualify_sender(self, actor: str | None) -> str | None:
         if not actor:
             return actor
@@ -209,6 +263,24 @@ def format_inventory_text(data: dict[str, Any]) -> str:
             lines.append(f"    - {th.get('id')} [{th.get('modelProvider', '?')}] {title}")
         if len(threads) > 10:
             lines.append(f"    ... (+{len(threads) - 10} more)")
+        harnesses = item.get("harnesses") or []
+        if harnesses:
+            h_summary = ", ".join(
+                f"{h.get('harness')}({'ok' if h.get('installed') else 'missing'}"
+                f"{',L1' if h.get('layer1Supported') else ''})"
+                for h in harnesses
+            )
+            lines.append(f"  Harnesses: {h_summary}")
+        driver_sessions = item.get("driverSessions") or []
+        if driver_sessions:
+            lines.append(f"  Driver Sessions: {len(driver_sessions)}")
+            for sess in driver_sessions[:10]:
+                title = sess.get("title") or "(untitled)"
+                lines.append(
+                    f"    - {sess.get('sessionId')} [{sess.get('harness', '?')}:{sess.get('status', '?')}] {title}"
+                )
+            if len(driver_sessions) > 10:
+                lines.append(f"    ... (+{len(driver_sessions) - 10} more)")
         presence = item.get("presence") or []
         active_presence = [p for p in presence if p.get("status") != "stale"]
         lines.append(f"  Agent Presence: {len(active_presence)} active / {len(presence)} total")

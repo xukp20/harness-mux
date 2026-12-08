@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.7.1-blue?style=flat-square" alt="Version 0.7.1" />
+  <img src="https://img.shields.io/badge/version-0.8.0-blue?style=flat-square" alt="Version 0.8.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -299,6 +299,8 @@ python -I -B ~/.codex/tool-sources/harness-mux/scripts/run.py harness doctor --f
 - [docs/zh-CN/messaging.md](docs/zh-CN/messaging.md)：Layer 2 完整指南（`mail`、`inbox`、`wait --inbox`、`gc`、`config`）
 - [docs/zh-CN/usage.md](docs/zh-CN/usage.md)：Layer 1 + Layer 2 全量 CLI 手册（线程生命周期、发送模式、`defaultProviderMode`、`--reply-to`、多路 `wait`）
 - [docs/zh-CN/multi-node.md](docs/zh-CN/multi-node.md)：多机 SSH、三端异构（Windows / macOS / Linux）与可选共享 `busDir` 配置指南
+- [docs/zh-CN/tunnel.md](docs/zh-CN/tunnel.md)：按需回环 OpenSSH 反向隧道指南（`hmux tunnel setup / up / down / status / list`）
+- [docs/zh-CN/drivers.md](docs/zh-CN/drivers.md)：平等第 1 层多 Harness `SessionDriver` 指南（`--harness codex|claude|pi|agy|dsh`、后台执行器、混合 `wait`）
 - [docs/zh-CN/windows.md](docs/zh-CN/windows.md)：Windows 平台使用与协作指南（独立托管 server、Desktop `stdio://` 机制、双实例共存与双向通信、常见排查）
 - [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) · [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 

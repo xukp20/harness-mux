@@ -1,0 +1,77 @@
+# 按需 SSH 反向隧道指南（`hmux tunnel`）
+
+[English](../tunnel.md) | **简体中文**
+
+`hmux tunnel` 提供**按需拉起、仅绑定回环地址（loopback-only）的 OpenSSH `-R` 反向隧道管理**，让位于 NAT 后的 Windows、macOS 或 Linux 工作站经由跳板机（bridge）安全接入跨节点协作，全程不部署常驻公网中继守护进程，也不安装系统自启动服务。
+
+## 设计原则与安全模型
+
+1. **零常驻中继服务**：每条隧道都是标准 OpenSSH 客户端（`ssh -NT -R 127.0.0.1:<remote_port>:127.0.0.1:<local_port> <bridge>`），用时 `tunnel up`，用完 `tunnel down`。
+2. **默认安全 + 给出具体修复指引 + 保留用户显式绕过开关**：
+   - **默认尊重用户的 `~/.ssh/config`**：不强制覆盖你自定义的 `ProxyJump`、`IdentityFile` 与别名；若检测到继承的端口转发会发出告警；需要彻底隔绝用户配置时可显式加 `--isolated-ssh-config`（使用最小独立 `-F` 配置，绝不使用会连带清除命令行 `-R` 的 `ClearAllForwardings=yes`）。
+   - **启动前策略探测 + 启动后 IPv4/IPv6 全端口复核**：启动前尝试通过桥接端 `sshd -T` 检查 `GatewayPorts` 与 `AllowTcpForwarding`。若确认 `GatewayPorts yes`，默认拦截并给出修复命令；若桥接账号为非 root 导致无法读取 `sshd -T`，则告警放行并在隧道建立后跨 IPv4/IPv6 核验监听地址（Linux `ss → netstat → /proc/net/tcp + /proc/net/tcp6`、macOS `lsof → netstat -anv -p tcp`、Windows `Get-NetTCPConnection → netstat -ano -p tcp`）。自定义拓扑可通过 `--allow-non-loopback` 或 `--skip-bridge-checks` 显式覆盖。
+   - **正向 SSH 选项白名单**：`--ssh-option` 默认仅放行安全传输项（`ServerAliveInterval`、`ConnectTimeout`、`IdentityFile` 等），如需传递特殊选项可显式加 `--unsafe-ssh-options`。
+3. **两条方向严格隔离的 SSH 密钥**：
+   - **方向 1（`local -> bridge`）**：用于建立 `-R` 隧道的常规公钥，允许端口转发（可选 `permitlisten="127.0.0.1:<PORT>"`）。
+   - **方向 2（`bridge/peer -> local`）**：对端回连本机时使用，自动附带 `restrict,pty,from="127.0.0.1,::1,::ffff:127.0.0.1"`。
+4. **独立临时注册表**：`--register-as <name>` 仅写入桥接端 `<stateDir>/tunnels/registered-nodes.json`（只读合并进 `NodeRegistry`，绝不改写 `config.json` 或覆盖手工节点），需桥接端显式开启 `hmux config set --allow-tunnel-registration true`，且磁盘只存注册令牌的 SHA-256 哈希。
+
+## 快速上手
+
+### 1. 预览与自适应初始化
+
+```bash
+# 先执行只读预览，生成确定性 planHash
+hmux tunnel setup <bridge> --name win-laptop --remote-port 22345 --dry-run --format text
+
+# 交互终端确认（[y/N]）
+hmux tunnel setup <bridge> --name win-laptop --remote-port 22345
+
+# 非交互 / Agent 辅助执行（必须显式传入已核对的 planHash）
+hmux tunnel setup <bridge> --name win-laptop --remote-port 22345 \
+  --yes --accept-plan-hash <PLAN_HASH>
+
+# 仅打印可复制的 SSH 配置片段，不改动 ~/.ssh/config
+hmux tunnel setup <bridge> --name win-laptop --remote-port 22345 --print-ssh-config --dry-run
+```
+
+> **Windows 管理员账户说明**：Windows OpenSSH Server 对属于 `BUILTIN\Administrators` 组的账户默认读取 `C:\ProgramData\ssh\administrators_authorized_keys`。若在非提权终端执行，`hmux tunnel setup` 会返回退出码 `4`（`incomplete`），并输出基于语言无关 SID（`*S-1-5-18` 与 `*S-1-5-32-544`）的管理员 PowerShell 配置片段。
+
+### 2. 在桥接端按需开启临时隧道注册（可选）
+
+在桥接机（v0.8.0+）执行：
+
+```bash
+hmux config set --allow-tunnel-registration true
+```
+
+### 3. 拉起、查看与关闭隧道
+
+```bash
+# 拉起反向隧道并自动在桥接端登记临时节点
+hmux tunnel up win-laptop --register-as win-laptop --remote-os windows
+
+# 附带轻量指数退避重连守护进程
+hmux tunnel up win-laptop --reconnect
+
+# 查看单条状态或列出所有隧道
+hmux tunnel status win-laptop
+hmux tunnel list --format text
+
+# 关闭隧道并注销桥接端临时节点
+hmux tunnel down win-laptop
+hmux tunnel down --all
+```
+
+若执行 `tunnel down` 时桥接端暂时不可达，`hmux` 会立即终止本地隧道进程并记录 `deregister_pending` 墓碑（退出码 `1`），待网络恢复后可再次清理。
+
+## 常用覆盖与排查参数
+
+| 参数 | 适用场景 |
+| :--- | :--- |
+| `--allow-non-loopback` | 桥接端 `sshd` 允许非回环 `GatewayPorts` 时显式放行 |
+| `--skip-bridge-checks` | 在受限桥接机上跳过启动前 `sshd -T` 与启动后端口核验 |
+| `--isolated-ssh-config` | 使用最小独立 `-F` 配置启动 `ssh`，隔绝 `~/.ssh/config` 里的多余转发 |
+| `--unsafe-ssh-options` | 放行默认安全白名单之外的 `-o` 参数 |
+| `--require-register` | 桥接端 `tunnel.register` 失败或版本低于 v0.8.0 时直接拆隧道并报错 |
+| `--allow-remote-mutations` | 显式允许 `tunnel setup` 修改桥接端 `authorized_keys` |

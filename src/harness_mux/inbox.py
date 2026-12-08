@@ -587,11 +587,12 @@ class CursorStore:
         consumer = validate_name(consumer, "consumer")
         raw = read_json(self.path(consumer))
         if not isinstance(raw, dict):
-            return {"consumer": consumer, "inboxes": {}, "threads": {}}
+            return {"consumer": consumer, "inboxes": {}, "threads": {}, "sessions": {}}
         data = copy.deepcopy(raw)
         data["consumer"] = consumer
         data.setdefault("inboxes", {})
         data.setdefault("threads", {})
+        data.setdefault("sessions", {})
         return data
 
     def save_sync(self, consumer: str, data: dict) -> None:
@@ -645,6 +646,32 @@ class CursorStore:
             atomic_json(self.path(consumer), data)
             return entry
 
+    async def anchor_session(
+        self,
+        consumer: str,
+        session_key: str,
+        *,
+        node: str,
+        harness: str,
+        session_id: str,
+        last_seq: int = 0,
+        log_generation: int = 1,
+    ) -> dict:
+        consumer = validate_name(consumer, "consumer")
+        async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
+            data = self.load(consumer)
+            entry = {
+                "node": node,
+                "harness": harness,
+                "sessionId": session_id,
+                "lastSeq": int(last_seq),
+                "logGeneration": int(log_generation),
+            }
+            data["sessions"][session_key] = entry
+            data["updatedAt"] = time.time()
+            atomic_json(self.path(consumer), data)
+            return entry
+
     def _require_lease(self, consumer: str, lease_id: str) -> None:
         record = read_json(self.lease_meta_path(consumer), {}) or {}
         if record.get("leaseId") != lease_id:
@@ -658,16 +685,17 @@ class CursorStore:
     def _changes(baseline: dict, working_cursor: dict) -> dict:
         return {
             section: {
-                name: {"before": baseline[section].get(name), "after": value}
-                for name, value in working_cursor[section].items()
-                if value != baseline[section].get(name)
+                name: {"before": (baseline.get(section) or {}).get(name), "after": value}
+                for name, value in (working_cursor.get(section) or {}).items()
+                if value != (baseline.get(section) or {}).get(name)
             }
-            for section in ("inboxes", "threads")
+            for section in ("inboxes", "threads", "sessions")
         }
 
     def _merge_changes(self, consumer: str, current: dict, changes: dict) -> None:
         changed = False
-        for section in ("inboxes", "threads"):
+        for section in ("inboxes", "threads", "sessions"):
+            current.setdefault(section, {})
             for name, change in changes.get(section, {}).items():
                 if current[section].get(name) == change["before"]:
                     current[section][name] = change["after"]
@@ -740,6 +768,10 @@ class CursorStore:
                         "inboxes": inboxes,
                         "threads": {
                             tid: state for tid, state in (staged.get("threads") or {}).items()
+                            if isinstance(state, dict)
+                        },
+                        "sessions": {
+                            sk: state for sk, state in (staged.get("sessions") or {}).items()
                             if isinstance(state, dict)
                         },
                     })

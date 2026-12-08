@@ -4,6 +4,23 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.8.0] - 2026-12-08
+
+### 新功能
+- **按需回环 SSH 反向隧道管理（`hmux tunnel`）**：新增 `tunnel setup / up / down / status / list`、轻量独立 `_tunnel-watch` 指数退避重连守护进程及桥接端窄权限 `tunnel.register` / `tunnel.deregister` RPC，零常驻公网中继守护进程、零系统自启服务。
+  - 贯彻「默认安全 + 具体修复指引 + 显式用户覆盖开关」原则：默认尊重用户 `~/.ssh/config`（可选 `--isolated-ssh-config` 生成最小 `-F` 配置，绝不使用会清除命令行 `-R` 的 `ClearAllForwardings=yes`）；启动前检查桥接 `sshd -T`（`GatewayPorts` / `AllowTcpForwarding`）并在启动后跨 IPv4/IPv6 复核回环绑定（Linux `ss → netstat → /proc/net/tcp + /proc/net/tcp6`、macOS `lsof → netstat`、Windows `Get-NetTCPConnection → netstat`）；`--ssh-option` 默认正向白名单配 `--unsafe-ssh-options`，并提供 `--allow-non-loopback` / `--skip-bridge-checks` 显式放行。
+  - 自适应 `tunnel setup` 支持只读 `--dry-run`、确定性 `planHash` 审批门禁（非交互模式必须 `--yes --accept-plan-hash <hash>`，远端变更另需 `--allow-remote-mutations`）、方向 1 与方向 2 双密钥严格隔离、以及 Windows `administrators_authorized_keys` 识别与语言无关 SID `icacls`（`*S-1-5-18`、`*S-1-5-32-544`）指引（非提权返回退出码 `4` `incomplete`）。
+  - 桥接端独立临时注册表（`<stateDir>/tunnels/registered-nodes.json`，只读合入 `NodeRegistry`，绝不改写 `config.json` 或覆盖手工节点），默认关闭需显式开启 `hmux config set --allow-tunnel-registration true`，磁盘仅存令牌 SHA-256 哈希，支持 `(requestId, epoch)` 丢包恢复与断联拆除 `deregister_pending` 墓碑。
+- **平等的第 1 层多 Harness `SessionDriver` 架构（`codex`、`claude`、`pi`、`agy`、`dsh`）**：
+  - 统一 `(command, harness)` 路由，全面支持 `create`、`send`、`list`（含 `list --harness all`）、`read`、`status`、`interrupt`、`fork`、`wait`；Codex 继续以 `app-server` 作为单一事实源（`sessionId == threadId`，零镜像目录）并 100% 兼容旧版 RPC。
+  - 非 Codex 驱动本地及跨机 SSH `driver.*` RPC（`driver.create/send/list/read/status/interrupt/fork/wait_peek/wait_commit`）完全脱离 `codex` 二进制依赖；`ping` 新增广播 `capabilities: {harnesses, driverOps, tunnelOps}`。
+  - 独立托管 `_driver-run` 执行器支持 `0600` 临时 prompt 文件读取即删、二进制 UTF-8 LF `stdin`、`stderr.log` 严格隔离、`(harness, nativeStorageRoot, nativeSessionId)` 独占锁、双 PID 生命周期 + Windows Job Object（`KILL_ON_JOB_CLOSE`）/ POSIX `setsid` + `killpg` 连根中断、`--permission-mode`（区分 `permission_denied` 与 `waitingForInput`），以及由 `hmux gc` 保护的三态崩溃安全回执。
+  - 单租约混合 `hmux wait`：在单个 `CursorStore.lease` 下复用等待 Codex 线程、非 Codex 会话（`CursorStore.sessions`）与 inbox 通道，支持 `--wake-on-marker` 与参数化远端 `SshTransport.call_wait(op=...)`。
+  - 缺失 harness 独立隔离报告与快速失败（`HarnessNotInstalledError` / `UnsupportedCapabilityError` 返回退出码 `2`），并将 `agy` 二进制发现与 Google `gemini` CLI 彻底解耦。
+
+### 文档
+- 新增中英双语独立参考文档 [docs/tunnel.md](docs/tunnel.md) / [docs/zh-CN/tunnel.md](docs/zh-CN/tunnel.md) 与 [docs/drivers.md](docs/drivers.md) / [docs/zh-CN/drivers.md](docs/zh-CN/drivers.md)，日常 `SKILL.md` 保持正交精简仅在末尾附 1 行按需链接，并同步纳入 `pyproject.toml` 与 `scripts/install.py` 双发行清单。
+
 ## [0.7.1] - 2026-12-08
 
 ### 变更

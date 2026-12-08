@@ -1,0 +1,2352 @@
+"""On-demand OpenSSH loopback-only reverse tunnel manager, adaptive setup, and bridge ephemeral registry."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import ctypes
+from datetime import datetime, timezone
+import glob
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+import uuid
+
+import psutil
+
+from .config import (
+    ConfigUsageError,
+    default_local_node_id,
+    validate_identifier,
+    validate_node_name,
+    validate_ssh_target,
+    validate_tunnel_ssh_options,
+)
+from .state import FileLock, atomic_json, atomic_replace, private_dir, read_json
+
+TUNNEL_SCHEMA_VERSION = 1
+MIN_REMOTE_PORT = 1024
+MAX_PORT = 65535
+AUTO_PORT_BASE = 22100
+AUTO_PORT_SPAN = 900  # 22100..22999
+MAX_LOG_BYTES = 1_048_576
+
+_PERMANENT_SSH_ERRORS = (
+    "remote port forwarding failed",
+    "permission denied",
+    "host key verification failed",
+    "administratively prohibited",
+    "could not resolve hostname",
+)
+
+
+class TunnelUsageError(ConfigUsageError):
+    """Invalid tunnel CLI usage, consent gate violation, or policy block (maps to exit 2)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        remediation: str | None = None,
+        override_flag: str | None = None,
+        error_code: str | None = None,
+        details: dict[str, Any] | None = None,
+    ):
+        parts = [message]
+        if remediation:
+            parts.append(f"Remediation: {remediation}")
+        if override_flag:
+            parts.append(f"Override: pass {override_flag} to explicitly proceed.")
+        super().__init__(" ".join(parts))
+        self.base_message = message
+        self.remediation = remediation
+        self.override_flag = override_flag
+        self.error_code = error_code or "tunnel_usage_error"
+        self.details = details or {}
+
+
+def validate_port(port: int, *, label: str = "port", allow_privileged: bool = False) -> int:
+    try:
+        num = int(port)
+    except (TypeError, ValueError) as exc:
+        raise TunnelUsageError(f"Invalid {label}: expected an integer port") from exc
+    low = 1 if allow_privileged else MIN_REMOTE_PORT
+    if not (low <= num <= MAX_PORT):
+        raise TunnelUsageError(
+            f"Invalid {label} {num}: must be between {low} and {MAX_PORT}",
+            remediation=f"Choose a port in {low}..{MAX_PORT} (for example, 22201).",
+        )
+    return num
+
+
+def deterministic_candidate_port(seed: str) -> int:
+    """Return a deterministic candidate port in 22100..22999 (used as proposal during setup)."""
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    offset = int.from_bytes(digest[:4], "big") % AUTO_PORT_SPAN
+    return AUTO_PORT_BASE + offset
+
+
+def resolve_ssh_binary() -> str:
+    """Prefer Windows System32 OpenSSH over Git/MSYS ssh.exe to ensure consistent config/ACL semantics."""
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        sys32_ssh = sys_root / "System32" / "OpenSSH" / "ssh.exe"
+        if sys32_ssh.is_file():
+            return str(sys32_ssh)
+    return shutil.which("ssh") or "ssh"
+
+
+def resolve_ssh_keygen_binary() -> str:
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        cand = sys_root / "System32" / "OpenSSH" / "ssh-keygen.exe"
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("ssh-keygen") or "ssh-keygen"
+
+
+def resolve_ssh_keyscan_binary() -> str:
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        cand = sys_root / "System32" / "OpenSSH" / "ssh-keyscan.exe"
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("ssh-keyscan") or "ssh-keyscan"
+
+
+def tunnels_dir(state_dir: Path) -> Path:
+    return private_dir(state_dir / "tunnels")
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    return os.name == "nt" and os.path.lexists(path) and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+
+
+def _snapshot_file(path: Path) -> dict[str, Any]:
+    exists = os.path.lexists(path)
+    resolved = None
+    if exists:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+    mode = None
+    if exists and os.name != "nt":
+        with suppress(OSError):
+            mode = oct(path.stat().st_mode & 0o777)
+    return {
+        "path": str(path),
+        "exists": exists,
+        "isLink": _is_link(path) if exists else False,
+        "resolvedPath": resolved,
+        "sha256": _file_sha256(path) if exists and path.is_file() else None,
+        "mode": mode,
+    }
+
+
+def _windows_is_elevated() -> bool:
+    if os.name != "nt":
+        return os.geteuid() == 0 if hasattr(os, "geteuid") else False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _windows_in_administrators_group() -> bool:
+    if os.name != "nt":
+        return False
+    if _windows_is_elevated():
+        return True
+    try:
+        proc = subprocess.run(
+            ["whoami", "/groups"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        return "S-1-5-32-544" in (proc.stdout or "")
+    except Exception:
+        return False
+
+
+def _windows_sshd_uses_admin_authorized_keys(sshd_config_path: Path | None = None) -> bool:
+    if sshd_config_path is None:
+        prog_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+        sshd_config_path = prog_data / "ssh" / "sshd_config"
+    try:
+        text = sshd_config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True  # Windows OpenSSH default enables Match Group administrators.
+    in_admin_match = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("match "):
+            in_admin_match = "group" in low and "administrators" in low
+            continue
+        if in_admin_match and low.startswith("authorizedkeysfile") and "administrators_authorized_keys" in low:
+            return True
+    return False
+
+
+def check_local_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def detect_local_sshd(local_port: int = 22) -> dict[str, Any]:
+    """Read-only probe of local OS sshd availability, authorized_keys destination, and hardening hints."""
+    listening = check_local_port_listening(local_port)
+    platform_name = "windows" if os.name == "nt" else ("macos" if sys.platform == "darwin" else "linux")
+    user = getpass.getuser()
+    prog_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    info: dict[str, Any] = {
+        "os": platform_name,
+        "user": user,
+        "localPort": local_port,
+        "listening": listening,
+        "sshBinary": resolve_ssh_binary(),
+        "authorizedKeysPath": str(Path.home() / ".ssh" / "authorized_keys"),
+        "requiresElevation": False,
+        "elevated": _windows_is_elevated(),
+        "hints": [],
+    }
+    if platform_name == "windows":
+        in_admin = _windows_in_administrators_group()
+        admin_match = _windows_sshd_uses_admin_authorized_keys()
+        info["inAdministratorsGroup"] = in_admin
+        info["sshdAdminMatch"] = admin_match
+        if in_admin and admin_match:
+            admin_keys = prog_data / "ssh" / "administrators_authorized_keys"
+            info["authorizedKeysPath"] = str(admin_keys)
+            info["sharedAdminAuthorizedKeys"] = True
+            info["requiresElevation"] = not info["elevated"]
+            info["hints"].append(
+                "Windows user is in BUILTIN\\Administrators with Match Group administrators enabled; "
+                "OpenSSH reads ProgramData\\ssh\\administrators_authorized_keys instead of ~/.ssh/authorized_keys."
+            )
+        if not listening:
+            info["hints"].append(
+                "Windows sshd is not listening on 127.0.0.1:"
+                f"{local_port}. Install/start OpenSSH Server in an elevated PowerShell "
+                "(Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd), "
+                "or if unavailable on Windows Home, use WSL sshd or one-way SSH mode without M1."
+            )
+    elif platform_name == "macos":
+        if not listening:
+            info["hints"].append(
+                f"macOS Remote Login (sshd) is not listening on 127.0.0.1:{local_port}. "
+                "Enable System Settings -> General -> Sharing -> Remote Login, or run: "
+                "sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist"
+            )
+    else:
+        if not listening:
+            info["hints"].append(
+                f"Local sshd is not listening on 127.0.0.1:{local_port}. "
+                "Check `systemctl status ssh` / `systemctl status sshd`."
+            )
+        info["hints"].append(
+            "Recommended local sshd hardening: ListenAddress 127.0.0.1, AuthenticationMethods publickey, "
+            "AllowTcpForwarding no (inbound client does not need forwarding)."
+        )
+    return info
+
+
+# ---------------------------------------------------------------------------
+# OpenSSH config scanning & Include conflict detection
+# ---------------------------------------------------------------------------
+
+def _unquote_ssh_token(token: str) -> str:
+    t = token.strip()
+    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+        return t[1:-1]
+    return t
+
+
+def _format_ssh_path(path: Path | str) -> str:
+    text = str(path)
+    if any(ch.isspace() for ch in text) or any(ord(ch) > 127 for ch in text):
+        return f'"{text}"'
+    return text
+
+
+def scan_ssh_config_conflicts(
+    ssh_config_path: Path,
+    target_alias: str,
+    *,
+    managed_include_name: str = "hmux-tunnels.conf",
+) -> dict[str, Any]:
+    """Statically scan ~/.ssh/config and its Include chain for Host conflicts or complex Match rules.
+
+    Never invokes `ssh -G` on untrusted aliases (avoiding Match exec execution).
+    """
+    visited: set[Path] = set()
+    conflicts: list[dict[str, Any]] = []
+    complex_rules: list[dict[str, Any]] = []
+    inherited_forwards: list[dict[str, Any]] = []
+    has_managed_include = False
+    ssh_dir = ssh_config_path.parent
+
+    def _match_host_pattern(pattern: str, alias: str) -> bool:
+        p = pattern.strip()
+        if not p or p.startswith("!"):
+            return False
+        if p == alias:
+            return True
+        if any(ch in p for ch in "*?"):
+            regex = "^" + re.escape(p).replace(r"\*", ".*").replace(r"\?", ".") + "$"
+            return re.match(regex, alias) is not None
+        return False
+
+    def _walk(path: Path, depth: int = 0) -> None:
+        nonlocal has_managed_include
+        if depth > 10:
+            complex_rules.append({"file": str(path), "reason": "Include depth exceeded 10"})
+            return
+        try:
+            real = path.resolve()
+        except OSError:
+            real = path
+        if real in visited or not path.is_file():
+            return
+        visited.add(real)
+        is_managed = path.name == managed_include_name
+        try:
+            raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return
+        active_matches_alias = False
+        for lineno, raw_line in enumerate(raw_text.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Split key/value supporting both whitespace and '='.
+            m = re.match(r"^([A-Za-z0-9_.-]+)(?:\s*=\s*|\s+)(.*)$", stripped)
+            if not m:
+                continue
+            key_low = m.group(1).lower()
+            val = m.group(2).strip()
+            if key_low == "include":
+                try:
+                    parts = shlex.split(val, posix=True)
+                except ValueError:
+                    parts = val.split()
+                for pat in parts:
+                    pat_clean = _unquote_ssh_token(pat)
+                    if Path(pat_clean).name == managed_include_name:
+                        has_managed_include = True
+                    p_obj = Path(pat_clean).expanduser()
+                    if not p_obj.is_absolute():
+                        p_obj = ssh_dir / p_obj
+                    pattern_str = str(p_obj)
+                    if any(ch in pattern_str for ch in "*?["):
+                        matches = sorted(Path(x) for x in glob.glob(pattern_str))
+                        if not matches and "hmux-tunnels.conf" not in pattern_str:
+                            continue
+                        for matched in matches:
+                            _walk(matched, depth + 1)
+                    else:
+                        _walk(p_obj, depth + 1)
+            elif key_low == "match":
+                if not is_managed:
+                    complex_rules.append({"file": str(path), "line": lineno, "directive": stripped})
+                active_matches_alias = False
+            elif key_low == "host":
+                tokens = val.split()
+                has_negation = any(tok.startswith("!") for tok in tokens)
+                if has_negation and not is_managed:
+                    complex_rules.append({"file": str(path), "line": lineno, "directive": stripped})
+                matched_exact = any(tok == target_alias for tok in tokens)
+                matched_wild = any(_match_host_pattern(tok, target_alias) for tok in tokens)
+                active_matches_alias = matched_exact or (matched_wild and not has_negation)
+                if matched_exact and not is_managed:
+                    conflicts.append({"file": str(path), "line": lineno, "host": target_alias, "directive": stripped})
+            elif key_low in {"localforward", "remoteforward", "dynamicforward"} and active_matches_alias and not is_managed:
+                inherited_forwards.append({"file": str(path), "line": lineno, "directive": stripped})
+
+    _walk(ssh_config_path)
+    return {
+        "configPath": str(ssh_config_path),
+        "hasManagedInclude": has_managed_include,
+        "conflicts": conflicts,
+        "complexRules": complex_rules,
+        "inheritedForwards": inherited_forwards,
+        "canAutoEdit": not conflicts and not complex_rules,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bridge sshd policy & IPv4/IPv6 loopback listener verification
+# ---------------------------------------------------------------------------
+
+def parse_sshd_policy_output(text: str) -> dict[str, Any]:
+    """Parse `sshd -T` or sshd_config output for forwarding directives."""
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        k, v = parts[0].lower(), parts[1].strip().lower()
+        if k in {"gatewayports", "allowtcpforwarding", "permitlisten", "permitopen"} and k not in values:
+            values[k] = v
+    gw = values.get("gatewayports")
+    atf = values.get("allowtcpforwarding")
+    if gw == "yes":
+        verdict = "confirmed_unsafe"
+    elif atf in {"no", "local"}:
+        verdict = "forwarding_disabled"
+    elif gw in {"no", "clientspecified"}:
+        verdict = "confirmed_safe"
+    else:
+        verdict = "unverifiable"
+    return {"verdict": verdict, "directives": values}
+
+
+def _is_loopback_addr(addr: str) -> bool:
+    cleaned = addr.strip().strip("[]").lower()
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    return cleaned in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+
+
+def parse_linux_ss_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    """Parse `ss -ltn` output for listeners on `port`."""
+    listeners: list[dict[str, Any]] = []
+    suffix = f":{port}"
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[0].upper() not in {"LISTEN", "UNCONN"}:
+            continue
+        local_ep = parts[3]
+        if not local_ep.endswith(suffix):
+            continue
+        addr = local_ep[: -len(suffix)]
+        listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "ss"})
+    return listeners
+
+
+def parse_linux_netstat_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    """Parse `netstat -ltn` output for listeners on `port`."""
+    listeners: list[dict[str, Any]] = []
+    suffix = f":{port}"
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 6 or not parts[0].lower().startswith("tcp"):
+            continue
+        if parts[5].upper() != "LISTEN":
+            continue
+        local_ep = parts[3]
+        if not local_ep.endswith(suffix):
+            continue
+        addr = local_ep[: -len(suffix)]
+        listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "netstat"})
+    return listeners
+
+
+def parse_proc_net_tcp(text: str, port: int, *, ipv6: bool = False) -> list[dict[str, Any]]:
+    """Parse Linux `/proc/net/tcp` or `/proc/net/tcp6` for LISTEN (state 0A) entries on `port`."""
+    listeners: list[dict[str, Any]] = []
+    target_hex_port = f"{port:04X}"
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local_hex, state = parts[1], parts[3].upper()
+        if state != "0A" or ":" not in local_hex:
+            continue
+        ip_hex, port_hex = local_hex.split(":", 1)
+        if port_hex.upper() != target_hex_port:
+            continue
+        ip_hex = ip_hex.upper()
+        if not ipv6:
+            # Little-endian 32-bit hex IPv4 on x86/arm64 Linux: 127.0.0.1 -> 0100007F (big-endian 7F000001).
+            try:
+                raw = bytes.fromhex(ip_hex)
+                if len(raw) == 4:
+                    addr = ".".join(str(b) for b in reversed(raw))
+                else:
+                    addr = ip_hex
+            except ValueError:
+                addr = ip_hex
+        else:
+            # /proc/net/tcp6: four 32-bit little-endian words.
+            # ::1 is 00000000000000000000000001000000; ::ffff:127.0.0.1 is 0000000000000000FFFF00000100007F; :: is all 0.
+            if ip_hex == "00000000000000000000000001000000":
+                addr = "::1"
+            elif ip_hex == "0000000000000000FFFF00000100007F":
+                addr = "::ffff:127.0.0.1"
+            elif ip_hex == "00000000000000000000000000000000":
+                addr = "::"
+            else:
+                addr = ip_hex
+        listeners.append({
+            "address": addr,
+            "port": port,
+            "loopback": _is_loopback_addr(addr),
+            "source": "/proc/net/tcp6" if ipv6 else "/proc/net/tcp",
+        })
+    return listeners
+
+
+def parse_macos_lsof_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    listeners: list[dict[str, Any]] = []
+    suffix = f":{port}"
+    for line in text.splitlines():
+        if "(LISTEN)" not in line:
+            continue
+        m = re.search(r"TCP\s+(\S+)\s+\(LISTEN\)", line)
+        if not m:
+            continue
+        ep = m.group(1)
+        if not ep.endswith(suffix):
+            continue
+        addr = ep[: -len(suffix)]
+        listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "lsof"})
+    return listeners
+
+
+def parse_macos_netstat_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    listeners: list[dict[str, Any]] = []
+    suffix = f".{port}"
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 6 or not parts[0].lower().startswith("tcp"):
+            continue
+        if "LISTEN" not in parts:
+            continue
+        ep = parts[3]
+        if not ep.endswith(suffix):
+            continue
+        addr = ep[: -len(suffix)]
+        listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "netstat-macos"})
+    return listeners
+
+
+def parse_windows_netstat_listeners(text: str, port: int) -> list[dict[str, Any]]:
+    listeners: list[dict[str, Any]] = []
+    suffix = f":{port}"
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        ep = parts[1]
+        if not ep.endswith(suffix):
+            continue
+        addr = ep[: -len(suffix)]
+        listeners.append({"address": addr, "port": port, "loopback": _is_loopback_addr(addr), "source": "netstat-win"})
+    return listeners
+
+
+def _run_bridge_probe(bridge: str, remote_script: str, *, ssh_options: list[str] | None = None, timeout: float = 12.0) -> tuple[int, str, str]:
+    argv = [
+        resolve_ssh_binary(),
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={int(min(timeout, 15))}",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+    ]
+    for opt in ssh_options or []:
+        argv.extend(["-o", opt])
+    argv.extend(["--", bridge, "sh", "-s"])
+    proc = subprocess.run(
+        argv,
+        input=remote_script.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def probe_bridge_sshd_policy(bridge: str, *, ssh_options: list[str] | None = None) -> dict[str, Any]:
+    """Read-only bridge sshd policy probe. Graceful on non-root bridges (returns verdict='unverifiable')."""
+    script = (
+        "echo __OS__=$(uname -s 2>/dev/null || echo unknown)\n"
+        "if command -v sshd >/dev/null 2>&1; then\n"
+        "  sshd -T 2>/dev/null | grep -iE '^(gatewayports|allowtcpforwarding|permitlisten|permitopen) ' || true\n"
+        "fi\n"
+        "if [ -r /etc/ssh/sshd_config ]; then\n"
+        "  echo __CFG__\n"
+        "  grep -iE '^[[:space:]]*(gatewayports|allowtcpforwarding|permitlisten|permitopen)[[:space:]]' /etc/ssh/sshd_config 2>/dev/null || true\n"
+        "fi\n"
+    )
+    try:
+        rc, out, err = _run_bridge_probe(bridge, script, ssh_options=ssh_options)
+    except Exception as exc:
+        return {"ok": False, "verdict": "unverifiable", "error": str(exc), "bridgeOs": "unknown", "directives": {}}
+    if rc != 0:
+        return {"ok": False, "verdict": "unverifiable", "error": err.strip() or f"ssh rc={rc}", "bridgeOs": "unknown", "directives": {}}
+    bridge_os = "unknown"
+    for line in out.splitlines():
+        if line.startswith("__OS__="):
+            raw_os = line.split("=", 1)[1].strip().lower()
+            bridge_os = "macos" if "darwin" in raw_os else ("linux" if "linux" in raw_os else raw_os)
+            break
+    parsed = parse_sshd_policy_output(out)
+    return {"ok": True, "bridgeOs": bridge_os, **parsed}
+
+
+def verify_bridge_loopback_listeners(
+    bridge: str,
+    remote_port: int,
+    *,
+    ssh_options: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify post-bind listening sockets on bridge across IPv4 and IPv6 with multi-tool fallback."""
+    port = validate_port(remote_port, label="remotePort")
+    script = f"""
+OS=$(uname -s 2>/dev/null || echo unknown)
+echo "__OS__=$OS"
+if [ "$OS" = "Darwin" ]; then
+  echo "__LSOF__"
+  lsof -nP -iTCP:{port} -sTCP:LISTEN 2>/dev/null || true
+  echo "__NETSTAT_MAC__"
+  netstat -anv -p tcp 2>/dev/null | grep -E "\\.{port}[[:space:]].*LISTEN" || true
+else
+  echo "__SS__"
+  if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null || true; fi
+  echo "__NETSTAT__"
+  if command -v netstat >/dev/null 2>&1; then netstat -ltn 2>/dev/null || true; fi
+  echo "__PROC_TCP__"
+  cat /proc/net/tcp 2>/dev/null || true
+  echo "__PROC_TCP6__"
+  cat /proc/net/tcp6 2>/dev/null || true
+fi
+"""
+    try:
+        rc, out, err = _run_bridge_probe(bridge, script, ssh_options=ssh_options)
+    except Exception as exc:
+        return {"ok": False, "verified": False, "listeners": [], "nonLoopback": [], "error": str(exc)}
+    if rc != 0:
+        return {"ok": False, "verified": False, "listeners": [], "nonLoopback": [], "error": err.strip() or f"ssh rc={rc}"}
+
+    sections: dict[str, list[str]] = {}
+    current = "_head"
+    bridge_os = "linux"
+    for line in out.splitlines():
+        if line.startswith("__OS__="):
+            raw_os = line.split("=", 1)[1].strip().lower()
+            bridge_os = "macos" if "darwin" in raw_os else "linux"
+            continue
+        if line.startswith("__") and line.endswith("__"):
+            current = line
+            sections.setdefault(current, [])
+            continue
+        sections.setdefault(current, []).append(line)
+
+    listeners: list[dict[str, Any]] = []
+    if bridge_os == "macos":
+        listeners = parse_macos_lsof_listeners("\n".join(sections.get("__LSOF__", [])), port)
+        if not listeners:
+            listeners = parse_macos_netstat_listeners("\n".join(sections.get("__NETSTAT_MAC__", [])), port)
+    else:
+        listeners = parse_linux_ss_listeners("\n".join(sections.get("__SS__", [])), port)
+        if not listeners:
+            listeners = parse_linux_netstat_listeners("\n".join(sections.get("__NETSTAT__", [])), port)
+        if not listeners:
+            listeners = (
+                parse_proc_net_tcp("\n".join(sections.get("__PROC_TCP__", [])), port, ipv6=False)
+                + parse_proc_net_tcp("\n".join(sections.get("__PROC_TCP6__", [])), port, ipv6=True)
+            )
+        else:
+            # Also fold in /proc/net/tcp6 if available so IPv6 wildcard binds never hide behind IPv4 output.
+            tcp6 = parse_proc_net_tcp("\n".join(sections.get("__PROC_TCP6__", [])), port, ipv6=True)
+            seen = {(x["address"], x["port"]) for x in listeners}
+            for item in tcp6:
+                if (item["address"], item["port"]) not in seen:
+                    listeners.append(item)
+
+    non_loopback = [item for item in listeners if not item.get("loopback")]
+    return {
+        "ok": True,
+        "verified": bool(listeners) and not non_loopback,
+        "listeners": listeners,
+        "nonLoopback": non_loopback,
+    }
+
+
+# ---------------------------------------------------------------------------
+# authorized_keys safe dedup + conflict detection
+# ---------------------------------------------------------------------------
+
+def _parse_authorized_key_line(line: str) -> tuple[str, str, str] | None:
+    """Return (options_prefix, key_type_and_blob, comment) or None for blank/comment lines."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    m = re.search(r"\b(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-[^\s]+)\s+([A-Za-z0-9+/=]+)(?:\s+(.*))?$", stripped)
+    if not m:
+        return None
+    prefix = stripped[: m.start()].strip()
+    key_blob = f"{m.group(1)} {m.group(2)}"
+    comment = (m.group(3) or "").strip()
+    return prefix, key_blob, comment
+
+
+def plan_authorized_keys_append(
+    existing_text: str,
+    pubkey_line: str,
+    *,
+    options_prefix: str = 'restrict,pty,from="127.0.0.1,::1,::ffff:127.0.0.1"',
+) -> dict[str, Any]:
+    """Deduplicate by key blob; detect option conflicts instead of silently rewriting."""
+    parsed_new = _parse_authorized_key_line(pubkey_line)
+    if parsed_new is None:
+        raise TunnelUsageError("Invalid SSH public key line; expected '<type> <base64> [comment]'")
+    _, new_blob, new_comment = parsed_new
+    desired_line = f"{options_prefix} {new_blob}" + (f" {new_comment}" if new_comment else "")
+
+    for lineno, line in enumerate(existing_text.splitlines(), 1):
+        parsed = _parse_authorized_key_line(line)
+        if parsed is None:
+            continue
+        old_prefix, old_blob, _ = parsed
+        if old_blob == new_blob:
+            if old_prefix == options_prefix:
+                return {"action": "unchanged", "line": desired_line, "matchedLine": lineno}
+            return {
+                "action": "conflict",
+                "line": desired_line,
+                "matchedLine": lineno,
+                "existingOptions": old_prefix,
+                "desiredOptions": options_prefix,
+            }
+    return {"action": "append", "line": desired_line}
+
+
+def _windows_admin_keys_ps_snippet(target_path: str, entry_line: str) -> str:
+    escaped_line = entry_line.replace("'", "''")
+    escaped_path = target_path.replace("'", "''")
+    return "\n".join([
+        "# Run in an elevated (Administrator) PowerShell:",
+        f"$p = '{escaped_path}'",
+        "New-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null",
+        f"$line = '{escaped_line}'",
+        "if (-not (Test-Path $p) -or -not (Select-String -Path $p -SimpleMatch $line -Quiet)) { Add-Content -Path $p -Value $line -Encoding utf8 }",
+        "icacls $p /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)'",
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Profiles & Runtime State Store
+# ---------------------------------------------------------------------------
+
+def load_profiles(state_dir: Path) -> dict[str, dict[str, Any]]:
+    path = tunnels_dir(state_dir) / "profiles.json"
+    raw = read_json(path)
+    if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
+        return dict(raw["profiles"])
+    return {}
+
+
+def save_profile(state_dir: Path, name: str, profile: dict[str, Any]) -> Path:
+    validate_identifier(name, label="tunnel profile name")
+    root = tunnels_dir(state_dir)
+    path = root / "profiles.json"
+    with FileLock(root / "profiles.lock", timeout=15):
+        raw = read_json(path)
+        profiles = dict(raw.get("profiles") or {}) if isinstance(raw, dict) else {}
+        profiles[name] = {**profile, "name": name}
+        atomic_json(path, {"schemaVersion": TUNNEL_SCHEMA_VERSION, "profiles": profiles})
+    return path
+
+
+def _tunnel_state_path(state_dir: Path, name: str) -> Path:
+    safe_name = validate_identifier(name, label="tunnel name")
+    return tunnels_dir(state_dir) / f"{safe_name}.json"
+
+
+def _tunnel_log_path(state_dir: Path, name: str) -> Path:
+    safe_name = validate_identifier(name, label="tunnel name")
+    return tunnels_dir(state_dir) / f"{safe_name}.log"
+
+
+def _tunnel_lock_path(state_dir: Path, name: str) -> Path:
+    safe_name = validate_identifier(name, label="tunnel name")
+    return tunnels_dir(state_dir) / f"{safe_name}.lock"
+
+
+def _process_matches_tunnel(pid: int | None, created: float | None, *, remote_port: int, local_port: int, is_supervisor: bool = False) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if created is not None and abs(proc.create_time() - float(created)) > 2.5:
+            return False
+        cmdline = " ".join(proc.cmdline()).lower()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+    if is_supervisor:
+        return "_tunnel-watch" in cmdline
+    forward_spec = f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}".lower()
+    return ("ssh" in cmdline) and (forward_spec in cmdline)
+
+
+def _terminate_pid_tree(pid: int | None, created: float | None, *, remote_port: int, local_port: int, is_supervisor: bool = False) -> bool:
+    if not _process_matches_tunnel(pid, created, remote_port=remote_port, local_port=local_port, is_supervisor=is_supervisor):
+        return False
+    assert pid is not None
+    try:
+        proc = psutil.Process(pid)
+        children = proc.children(recursive=True)
+        proc.terminate()
+        for ch in children:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                ch.terminate()
+        _, alive = psutil.wait_procs([proc, *children], timeout=5.0)
+        for p in alive:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                p.kill()
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+
+
+def _tail_log(path: Path, max_bytes: int = 2048) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _rotate_log_if_large(path: Path) -> None:
+    try:
+        if path.exists() and path.stat().st_size > MAX_LOG_BYTES:
+            old = path.with_suffix(path.suffix + ".1")
+            atomic_replace(path, old)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Adaptive Setup: Plan, PlanHash, Consent Gate, Apply
+# ---------------------------------------------------------------------------
+
+def compute_plan_hash(plan_core: dict[str, Any]) -> str:
+    """Deterministic SHA-256 over stable canonical plan fields (no live timestamps or ungenerated keys)."""
+    canonical = json.dumps(plan_core, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def build_tunnel_setup_plan(
+    *,
+    bridge: str,
+    name: str | None = None,
+    remote_port: int | None = None,
+    local_port: int = 22,
+    peers: list[str] | None = None,
+    ssh_dir: Path | None = None,
+    bridge_pubkey: str | None = None,
+    local_host_keys: list[str] | None = None,
+    probe_bridge: bool = True,
+) -> dict[str, Any]:
+    """Build a strictly read-only adaptive setup plan with deterministic planHash and snapshot preconditions."""
+    bridge_clean = validate_ssh_target(bridge)
+    alias = validate_identifier(name or default_local_node_id(), label="tunnel alias")
+    lport = validate_port(local_port, label="localPort", allow_privileged=True)
+    rport = validate_port(remote_port, label="remotePort") if remote_port is not None else deterministic_candidate_port(f"{bridge_clean}:{alias}")
+    ssh_root = (ssh_dir or (Path.home() / ".ssh")).expanduser()
+    ssh_config = ssh_root / "config"
+    managed_conf = ssh_root / "hmux-tunnels.conf"
+    known_hosts = ssh_root / "hmux_known_hosts"
+
+    local_sshd = detect_local_sshd(lport)
+    conflict_scan = scan_ssh_config_conflicts(ssh_config, alias)
+    bridge_policy = probe_bridge_sshd_policy(bridge_clean) if probe_bridge else {
+        "ok": True,
+        "verdict": "skipped",
+        "bridgeOs": "unknown",
+        "directives": {},
+    }
+
+    local_user = local_sshd["user"]
+    peer_list = [validate_identifier(p, label="peer alias") for p in (peers or [])]
+
+    # Build managed ssh config blocks (strict host-key pinning, no TOFU).
+    managed_lines: list[str] = [
+        f"# Managed by hmux tunnel setup (alias={alias}, bridge={bridge_clean})",
+    ]
+    for peer in peer_list:
+        managed_lines.extend([
+            f"Host {peer}",
+            "    HostName 127.0.0.1",
+            f"    ProxyJump {bridge_clean}",
+            f"    HostKeyAlias {peer}",
+            "    CheckHostIP no",
+            "    IdentitiesOnly yes",
+            "    UpdateHostKeys no",
+            "    StrictHostKeyChecking yes",
+            f"    UserKnownHostsFile {_format_ssh_path(known_hosts)}",
+            "",
+        ])
+
+    # Snippets for both key directions (never mixing Direction 1 and Direction 2!).
+    bridge_host_block = "\n".join([
+        f"Host {alias}",
+        "    HostName 127.0.0.1",
+        f"    Port {rport}",
+        f"    User {local_user}",
+        f"    HostKeyAlias {alias}",
+        "    CheckHostIP no",
+        "    IdentitiesOnly yes",
+        "    UpdateHostKeys no",
+        "    StrictHostKeyChecking yes",
+        "    IdentityFile ~/.ssh/id_ed25519_hmux_bridge",
+        "    UserKnownHostsFile ~/.ssh/hmux_known_hosts",
+    ])
+    direction1_bridge_auth_snippet = (
+        f'# Direction 1 (local -> bridge tunnel key on {bridge_clean}:~/.ssh/authorized_keys):\n'
+        f'# MUST allow port forwarding and MUST NOT use bare `restrict` or `from="127.0.0.1"`.\n'
+        f'# Optional hardening on OpenSSH >= 7.8: permitlisten="127.0.0.1:{rport}" <LOCAL_PUBLIC_KEY>'
+    )
+    direction2_options = 'restrict,pty,from="127.0.0.1,::1,::ffff:127.0.0.1"'
+
+    # Preconditions & planned file mutations (stable fields only for planHash).
+    preconditions: list[dict[str, Any]] = [
+        _snapshot_file(ssh_config),
+        _snapshot_file(managed_conf),
+        _snapshot_file(Path(local_sshd["authorizedKeysPath"])),
+    ]
+    local_actions: list[dict[str, Any]] = []
+    remote_actions: list[dict[str, Any]] = []
+    manual_steps: list[dict[str, Any]] = []
+    warnings: list[str] = list(local_sshd.get("hints") or [])
+
+    if bridge_policy.get("verdict") == "confirmed_unsafe":
+        warnings.append(
+            f"Bridge '{bridge_clean}' has GatewayPorts yes in sshd_config; reverse forwards may bind publicly. "
+            "Remediation: set `GatewayPorts no` in bridge /etc/ssh/sshd_config and reload sshd."
+        )
+    elif bridge_policy.get("verdict") == "forwarding_disabled":
+        warnings.append(
+            f"Bridge '{bridge_clean}' has AllowTcpForwarding disabled; reverse tunnels will be rejected. "
+            "Remediation: set `AllowTcpForwarding yes` (or `remote`) in bridge /etc/ssh/sshd_config."
+        )
+
+    if peer_list:
+        if conflict_scan["canAutoEdit"]:
+            if not conflict_scan["hasManagedInclude"]:
+                local_actions.append({
+                    "kind": "prepend_include",
+                    "host": "local",
+                    "path": str(ssh_config),
+                    "includeLine": f"Include {_format_ssh_path(managed_conf)}",
+                    "backupPolicy": "timestamped_bak",
+                })
+            local_actions.append({
+                "kind": "write_managed_ssh_config",
+                "host": "local",
+                "path": str(managed_conf),
+                "content": "\n".join(managed_lines).rstrip() + "\n",
+                "backupPolicy": "timestamped_bak",
+            })
+        else:
+            warnings.append(
+                f"Existing ~/.ssh/config has conflicting Host or complex Match/Include rules; "
+                f"refusing automatic edit. Merge the printed snippet manually."
+            )
+            manual_steps.append({
+                "kind": "manual_ssh_config_merge",
+                "host": "local",
+                "path": str(ssh_config),
+                "reason": "conflicting_host_or_complex_match",
+                "snippet": "\n".join(managed_lines).rstrip(),
+            })
+
+    if bridge_pubkey:
+        auth_path = Path(local_sshd["authorizedKeysPath"])
+        auth_unreadable = False
+        try:
+            existing_auth = auth_path.read_text(encoding="utf-8", errors="replace") if auth_path.is_file() else ""
+        except PermissionError:
+            existing_auth = ""
+            auth_unreadable = True
+        auth_plan = plan_authorized_keys_append(existing_auth, bridge_pubkey, options_prefix=direction2_options)
+        if auth_plan["action"] == "conflict":
+            warnings.append(
+                f"Key blob already exists in {auth_path} (line {auth_plan['matchedLine']}) with different options "
+                f"({auth_plan['existingOptions']!r} vs {auth_plan['desiredOptions']!r}); refusing silent overwrite."
+            )
+            manual_steps.append({
+                "kind": "authorized_keys_conflict",
+                "host": "local",
+                "path": str(auth_path),
+                "line": auth_plan["line"],
+                "existingOptions": auth_plan["existingOptions"],
+            })
+        elif auth_plan["action"] == "append":
+            if local_sshd.get("requiresElevation") or auth_unreadable:
+                manual_steps.append({
+                    "kind": "windows_admin_authorized_keys",
+                    "host": "local",
+                    "path": str(auth_path),
+                    "requiresElevation": True,
+                    "snippet": _windows_admin_keys_ps_snippet(str(auth_path), auth_plan["line"]),
+                })
+            else:
+                local_actions.append({
+                    "kind": "append_authorized_keys",
+                    "host": "local",
+                    "path": str(auth_path),
+                    "line": auth_plan["line"],
+                    "sharedAdminAuthorizedKeys": bool(local_sshd.get("sharedAdminAuthorizedKeys")),
+                    "backupPolicy": "timestamped_bak",
+                })
+
+    remote_actions.append({
+        "kind": "bridge_host_block",
+        "host": bridge_clean,
+        "path": "~/.ssh/hmux-tunnels.conf",
+        "content": bridge_host_block + "\n",
+        "backupPolicy": "timestamped_bak",
+    })
+    if local_host_keys:
+        pinned_lines = []
+        for hk in sorted(set(x.strip() for x in local_host_keys if x.strip())):
+            parts = hk.split()
+            if len(parts) >= 3:
+                pinned_lines.append(f"{alias} {parts[1]} {parts[2]}")
+        if pinned_lines:
+            remote_actions.append({
+                "kind": "pin_bridge_known_hosts",
+                "host": bridge_clean,
+                "path": "~/.ssh/hmux_known_hosts",
+                "alias": alias,
+                "lines": pinned_lines,
+                "backupPolicy": "timestamped_bak",
+            })
+
+    # Stable canonical core for deterministic planHash (no timestamps!).
+    plan_core = {
+        "schemaVersion": TUNNEL_SCHEMA_VERSION,
+        "bridge": bridge_clean,
+        "alias": alias,
+        "remotePort": rport,
+        "localPort": lport,
+        "localUser": local_user,
+        "peers": peer_list,
+        "localActions": local_actions,
+        "remoteActions": remote_actions,
+        "manualSteps": manual_steps,
+        "preconditions": [
+            {"path": p["path"], "exists": p["exists"], "resolvedPath": p["resolvedPath"], "sha256": p["sha256"]}
+            for p in preconditions
+        ],
+    }
+    plan_hash = compute_plan_hash(plan_core)
+
+    return {
+        "schemaVersion": TUNNEL_SCHEMA_VERSION,
+        "bridge": bridge_clean,
+        "alias": alias,
+        "remotePort": rport,
+        "localPort": lport,
+        "localUser": local_user,
+        "peers": peer_list,
+        "planHash": plan_hash,
+        "localSshd": local_sshd,
+        "bridgePolicy": bridge_policy,
+        "sshConfigScan": conflict_scan,
+        "preconditions": preconditions,
+        "localActions": local_actions,
+        "remoteActions": remote_actions,
+        "manualSteps": manual_steps,
+        "warnings": warnings,
+        "snippets": {
+            "direction1BridgeAuthorizedKeys": direction1_bridge_auth_snippet,
+            "direction2LocalAuthorizedKeysOptions": direction2_options,
+            "bridgeSshConfig": bridge_host_block,
+            "localManagedSshConfig": "\n".join(managed_lines).rstrip(),
+        },
+        "requiresElevation": any(step.get("requiresElevation") for step in manual_steps),
+    }
+
+
+def _backup_file_if_exists(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bak = path.with_name(f"{path.name}.bak-{ts}")
+    shutil.copy2(path, bak)
+    return str(bak)
+
+
+def _detect_newline_and_bom(raw_bytes: bytes) -> tuple[bytes, str]:
+    bom = b"\xef\xbb\xbf" if raw_bytes.startswith(b"\xef\xbb\xbf") else b""
+    body = raw_bytes[len(bom):]
+    nl = "\r\n" if b"\r\n" in body else "\n"
+    return bom, nl
+
+
+def _verify_preconditions(preconditions: list[dict[str, Any]]) -> None:
+    for pre in preconditions:
+        cur = _snapshot_file(Path(pre["path"]))
+        if (
+            cur["exists"] != pre["exists"]
+            or cur["resolvedPath"] != pre["resolvedPath"]
+            or cur["sha256"] != pre["sha256"]
+        ):
+            raise TunnelUsageError(
+                f"Precondition mismatch for {pre['path']}: file changed since dry-run.",
+                remediation="Re-run `hmux tunnel setup --dry-run`, review the updated plan, and pass the new --accept-plan-hash.",
+                error_code="plan_mismatch",
+            )
+
+
+def _apply_local_setup_action(action: dict[str, Any]) -> dict[str, Any]:
+    path = Path(action["path"])
+    kind = action["kind"]
+    target = path.resolve() if path.exists() and _is_link(path) else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(target.parent, 0o700)
+    backup_path = _backup_file_if_exists(target)
+
+    if kind == "prepend_include":
+        raw = target.read_bytes() if target.is_file() else b""
+        bom, nl = _detect_newline_and_bom(raw)
+        existing = raw[len(bom):].decode("utf-8", errors="replace")
+        include_line = action["includeLine"]
+        if include_line not in existing.splitlines():
+            new_text = include_line + nl + (existing if existing else "")
+            tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_bytes(bom + new_text.encode("utf-8"))
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.chmod(tmp, 0o600)
+            atomic_replace(tmp, target)
+            return {"kind": kind, "path": str(target), "changed": True, "backupPath": backup_path}
+        return {"kind": kind, "path": str(target), "changed": False, "backupPath": backup_path}
+
+    if kind == "write_managed_ssh_config":
+        content = action["content"]
+        existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        if existing == content:
+            return {"kind": kind, "path": str(target), "changed": False, "backupPath": backup_path}
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+        atomic_replace(tmp, target)
+        return {"kind": kind, "path": str(target), "changed": True, "backupPath": backup_path}
+
+    if kind == "append_authorized_keys":
+        raw = target.read_bytes() if target.is_file() else b""
+        bom, nl = _detect_newline_and_bom(raw)
+        existing = raw[len(bom):].decode("utf-8", errors="replace")
+        line = action["line"]
+        if line in existing.splitlines():
+            return {"kind": kind, "path": str(target), "changed": False, "backupPath": backup_path}
+        prefix = existing
+        if prefix and not prefix.endswith(("\n", "\r")):
+            prefix += nl
+        new_bytes = bom + (prefix + line + nl).encode("utf-8")
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_bytes(new_bytes)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+        atomic_replace(tmp, target)
+        return {"kind": kind, "path": str(target), "changed": True, "backupPath": backup_path}
+
+    raise TunnelUsageError(f"Unsupported local setup action: {kind}")
+
+
+def verify_known_hosts_entry(known_hosts_path: Path, alias: str) -> bool:
+    """Verify `ssh-keygen -F <alias> -f <known_hosts>` hits a pinned entry."""
+    if not known_hosts_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [resolve_ssh_keygen_binary(), "-F", alias, "-f", str(known_hosts_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    except Exception:
+        return False
+
+
+def run_tunnel_setup(
+    *,
+    state_dir: Path,
+    bridge: str,
+    name: str | None = None,
+    remote_port: int | None = None,
+    local_port: int = 22,
+    peers: list[str] | None = None,
+    dry_run: bool = False,
+    yes: bool = False,
+    accept_plan_hash: str | None = None,
+    allow_remote_mutations: bool = False,
+    print_ssh_config: bool = False,
+    ssh_dir: Path | None = None,
+    bridge_pubkey: str | None = None,
+    local_host_keys: list[str] | None = None,
+    probe_bridge: bool = True,
+    interactive_tty: bool | None = None,
+    confirm_fn=None,
+) -> dict[str, Any]:
+    """Run adaptive tunnel setup with strict dry-run, deterministic planHash consent gate, and safe apply."""
+    plan = build_tunnel_setup_plan(
+        bridge=bridge,
+        name=name,
+        remote_port=remote_port,
+        local_port=local_port,
+        peers=peers,
+        ssh_dir=ssh_dir,
+        bridge_pubkey=bridge_pubkey,
+        local_host_keys=local_host_keys,
+        probe_bridge=probe_bridge,
+    )
+
+    if dry_run or print_ssh_config and not yes and not (sys.stdin.isatty() if interactive_tty is None else interactive_tty):
+        return {
+            "status": "dry_run",
+            "applied": False,
+            **plan,
+        }
+
+    is_tty = sys.stdin.isatty() if interactive_tty is None else bool(interactive_tty)
+    if not is_tty:
+        if not yes or not accept_plan_hash:
+            raise TunnelUsageError(
+                "Non-interactive `hmux tunnel setup` requires explicit consent with both --yes and --accept-plan-hash.",
+                remediation=(
+                    f"1) Run `hmux tunnel setup {plan['bridge']} --dry-run`, "
+                    f"2) explain every planned change to the user and get explicit approval, "
+                    f"3) run with `--yes --accept-plan-hash {plan['planHash']}`."
+                ),
+                error_code="consent_required",
+                details={"planHash": plan["planHash"]},
+            )
+        if not hmac.compare_digest(accept_plan_hash.strip(), plan["planHash"]):
+            raise TunnelUsageError(
+                f"Plan hash mismatch: expected {plan['planHash']}, got {accept_plan_hash.strip()}.",
+                remediation=f"Re-run --dry-run to inspect changes, then pass --accept-plan-hash {plan['planHash']}.",
+                error_code="plan_mismatch",
+                details={"expectedPlanHash": plan["planHash"]},
+            )
+    else:
+        if yes and accept_plan_hash and not hmac.compare_digest(accept_plan_hash.strip(), plan["planHash"]):
+            raise TunnelUsageError(
+                f"Plan hash mismatch: expected {plan['planHash']}, got {accept_plan_hash.strip()}.",
+                remediation=f"Re-run --dry-run and pass --accept-plan-hash {plan['planHash']}.",
+                error_code="plan_mismatch",
+            )
+        if not yes:
+            answer = confirm_fn(plan) if confirm_fn is not None else input(
+                f"Apply tunnel setup plan (planHash={plan['planHash']})? [y/N]: "
+            )
+            if str(answer or "").strip().lower() not in {"y", "yes"}:
+                return {"status": "aborted", "applied": False, **plan}
+
+    # Acquire lock and re-verify preconditions before mutating any local file.
+    lock_file = tunnels_dir(state_dir) / "setup.lock"
+    applied_local: list[dict[str, Any]] = []
+    applied_remote: list[dict[str, Any]] = []
+    backup_paths: list[str] = []
+    with FileLock(lock_file, timeout=15):
+        _verify_preconditions(plan["preconditions"])
+        for action in plan["localActions"]:
+            res = _apply_local_setup_action(action)
+            applied_local.append(res)
+            if res.get("backupPath"):
+                backup_paths.append(res["backupPath"])
+
+        # Save named tunnel profile so daily usage is simply `hmux tunnel up <alias>`.
+        save_profile(
+            state_dir,
+            plan["alias"],
+            {
+                "bridge": plan["bridge"],
+                "remotePort": plan["remotePort"],
+                "localPort": plan["localPort"],
+                "remoteUser": plan["localUser"],
+                "remoteOs": "windows" if os.name == "nt" else "posix",
+            },
+        )
+
+    pending_remote_manual = False
+    if plan["remoteActions"]:
+        if not allow_remote_mutations:
+            pending_remote_manual = True
+        else:
+            # Apply remote bridge changes via fixed stdin-fed python3 helper (falls back to manual snippets if no python3).
+            remote_res = _apply_bridge_setup_actions(plan["bridge"], plan["remoteActions"], plan["planHash"])
+            applied_remote = remote_res["actions"]
+            if not remote_res["ok"]:
+                pending_remote_manual = True
+                plan["warnings"].append(remote_res.get("error") or "Remote apply failed; apply bridge snippet manually.")
+
+    status = "incomplete" if plan["requiresElevation"] else ("changed" if any(a.get("changed") for a in applied_local) or applied_remote else "unchanged")
+    return {
+        "status": status,
+        "applied": True,
+        "backupPaths": backup_paths,
+        "appliedLocal": applied_local,
+        "appliedRemote": applied_remote,
+        "pendingRemoteManual": pending_remote_manual,
+        **plan,
+    }
+
+
+def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan_hash: str) -> dict[str, Any]:
+    """Fixed stdin-fed helper for --allow-remote-mutations on POSIX bridges."""
+    payload_json = json.dumps({"planHash": plan_hash, "actions": actions}, ensure_ascii=True)
+    helper = (
+        "import json, os, pathlib, shutil, sys, time\n"
+        "data = json.loads(sys.stdin.read())\n"
+        "ssh_dir = pathlib.Path.home() / '.ssh'\n"
+        "ssh_dir.mkdir(parents=True, exist_ok=True, mode=0o700)\n"
+        "results = []\n"
+        "for act in data['actions']:\n"
+        "    p = pathlib.Path(act['path']).expanduser()\n"
+        "    bak = None\n"
+        "    if p.is_file():\n"
+        "        bak = str(p) + '.bak-' + str(int(time.time()))\n"
+        "        shutil.copy2(p, bak)\n"
+        "    if act['kind'] == 'bridge_host_block':\n"
+        "        cur = p.read_text(encoding='utf-8', errors='replace') if p.is_file() else ''\n"
+        "        if act['content'] not in cur:\n"
+        "            p.write_text((cur.rstrip() + '\\n\\n' if cur.strip() else '') + act['content'], encoding='utf-8')\n"
+        "            os.chmod(p, 0o600)\n"
+        "            results.append({'kind': act['kind'], 'path': str(p), 'changed': True, 'backupPath': bak})\n"
+        "        else:\n"
+        "            results.append({'kind': act['kind'], 'path': str(p), 'changed': False, 'backupPath': bak})\n"
+        "        cfg = ssh_dir / 'config'\n"
+        "        cfg_cur = cfg.read_text(encoding='utf-8', errors='replace') if cfg.is_file() else ''\n"
+        "        inc = 'Include ~/.ssh/hmux-tunnels.conf'\n"
+        "        if inc not in cfg_cur.splitlines():\n"
+        "            if cfg.is_file():\n"
+        "                shutil.copy2(cfg, str(cfg) + '.bak-' + str(int(time.time())))\n"
+        "            cfg.write_text(inc + '\\n' + cfg_cur, encoding='utf-8')\n"
+        "            os.chmod(cfg, 0o600)\n"
+        "    elif act['kind'] == 'pin_bridge_known_hosts':\n"
+        "        cur_lines = p.read_text(encoding='utf-8', errors='replace').splitlines() if p.is_file() else []\n"
+        "        added = [ln for ln in act['lines'] if ln not in cur_lines]\n"
+        "        if added:\n"
+        "            p.write_text('\\n'.join(cur_lines + added) + '\\n', encoding='utf-8')\n"
+        "            os.chmod(p, 0o600)\n"
+        "        results.append({'kind': act['kind'], 'path': str(p), 'changed': bool(added), 'backupPath': bak})\n"
+        "print(json.dumps({'ok': True, 'actions': results}))\n"
+    )
+    argv = [
+        resolve_ssh_binary(),
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "--", bridge,
+        "python3", "-c", helper,
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=payload_json.encode("utf-8"),
+            capture_output=True,
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except Exception as exc:
+        return {"ok": False, "actions": [], "error": f"Bridge remote apply failed: {exc}"}
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        return {"ok": False, "actions": [], "error": f"Bridge remote apply failed (rc={proc.returncode}): {err}"}
+    try:
+        return json.loads(proc.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1])
+    except Exception as exc:
+        return {"ok": False, "actions": [], "error": f"Invalid bridge helper output: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Bridge-side Independent Ephemeral Tunnel Registry (tunnel.register / deregister)
+# ---------------------------------------------------------------------------
+
+def _registry_path(state_dir: Path) -> Path:
+    return tunnels_dir(state_dir) / "registered-nodes.json"
+
+
+def _registry_lock(state_dir: Path) -> Path:
+    return tunnels_dir(state_dir) / "registered-nodes.lock"
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _spec_fingerprint(spec: dict[str, Any]) -> str:
+    core = {
+        "target": spec.get("target"),
+        "remoteOs": spec.get("remoteOs"),
+        "sshOptions": list(spec.get("sshOptions") or []),
+        "tunnelPort": spec.get("tunnelPort"),
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def register_ephemeral_tunnel(
+    *,
+    state_dir: Path,
+    configured_nodes: dict[str, dict[str, Any]],
+    allow_tunnel_registration: bool,
+    authorized_slots: dict[str, dict[str, Any]],
+    name: str,
+    remote_port: int,
+    remote_user: str,
+    remote_os: str = "auto",
+    bridge_ssh_alias: str | None = None,
+    request_id: str | None = None,
+    epoch: int = 1,
+    ssh_config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Bridge-side handler for narrow `tunnel.register` RPC.
+
+    Never mutates user config.json; writes only to `<stateDir>/tunnels/registered-nodes.json`.
+    """
+    node_name = validate_node_name(name)
+    port = validate_port(remote_port, label="remotePort")
+    user_clean = (remote_user or "").strip()
+    if not user_clean or any(ch.isspace() or ord(ch) < 32 for ch in user_clean):
+        raise TunnelUsageError("Invalid remoteUser for tunnel registration")
+    ros = (remote_os or "auto").strip().lower()
+    if ros not in {"auto", "posix", "windows"}:
+        raise TunnelUsageError("remoteOs must be auto, posix, or windows")
+
+    if not allow_tunnel_registration:
+        raise TunnelUsageError(
+            "Bridge node has allowTunnelRegistration disabled.",
+            remediation="Enable on bridge with `hmux config set --allow-tunnel-registration true`, or register manually with `hmux node add`.",
+            error_code="tunnel_registration_disabled",
+        )
+    if node_name in configured_nodes:
+        raise TunnelUsageError(
+            f"Node '{node_name}' is already hand-configured in bridge config.json; refusing to overwrite.",
+            remediation="Choose a different --register-as name or use the existing configured node directly.",
+            error_code="node_conflict",
+        )
+
+    slot = authorized_slots.get(node_name)
+    if authorized_slots and slot is None:
+        raise TunnelUsageError(
+            f"Node '{node_name}' is not in bridge tunnelAuthorizedSlots.",
+            remediation="Add an authorized slot for this node in bridge config.json or clear tunnelAuthorizedSlots.",
+            error_code="slot_unauthorized",
+        )
+    if slot:
+        if slot.get("remotePort") is not None and int(slot["remotePort"]) != port:
+            raise TunnelUsageError(f"Port {port} does not match authorized slot port {slot['remotePort']} for '{node_name}'")
+        if slot.get("remoteUser") is not None and slot["remoteUser"] != user_clean:
+            raise TunnelUsageError(f"User '{user_clean}' does not match authorized slot user '{slot['remoteUser']}' for '{node_name}'")
+
+    effective_alias = (slot or {}).get("bridgeSshAlias") or bridge_ssh_alias
+    if effective_alias:
+        effective_alias = validate_ssh_target(effective_alias)
+        # Verify the alias actually exists on bridge ~/.ssh/config (prevent arbitrary target redirection).
+        cfg_p = ssh_config_path or (Path.home() / ".ssh" / "config")
+        scan = scan_ssh_config_conflicts(cfg_p, effective_alias, managed_include_name="__none__")
+        if not scan["conflicts"] and not (slot and slot.get("bridgeSshAlias") == effective_alias):
+            raise TunnelUsageError(
+                f"Bridge SSH alias '{effective_alias}' was not found in bridge SSH config.",
+                remediation=f"Configure `Host {effective_alias}` on the bridge first (e.g. via `hmux tunnel setup`), or omit --bridge-ssh-alias.",
+                error_code="alias_not_found",
+            )
+        node_spec: dict[str, Any] = {
+            "transport": "ssh",
+            "target": effective_alias,
+            "remoteOs": (slot or {}).get("remoteOs") or ros,
+            "ephemeralTunnel": True,
+            "tunnelPort": port,
+            "sshMultiplex": False,
+        }
+    else:
+        known_hosts = (slot or {}).get("knownHostsFile") or str(Path.home() / ".ssh" / "hmux_known_hosts")
+        host_key_alias = (slot or {}).get("hostKeyAlias") or node_name
+        node_spec = {
+            "transport": "ssh",
+            "target": "127.0.0.1",
+            "remoteOs": (slot or {}).get("remoteOs") or ros,
+            "ephemeralTunnel": True,
+            "tunnelPort": port,
+            "sshMultiplex": False,
+            "sshOptions": [
+                f"Port={port}",
+                f"User={user_clean}",
+                f"HostKeyAlias={host_key_alias}",
+                "CheckHostIP=no",
+                f"UserKnownHostsFile={known_hosts}",
+                "StrictHostKeyChecking=yes",
+                "IdentitiesOnly=yes",
+                "UpdateHostKeys=no",
+            ],
+        }
+
+    fingerprint = _spec_fingerprint(node_spec)
+    reg_path = _registry_path(state_dir)
+    with FileLock(_registry_lock(state_dir), timeout=15):
+        raw = read_json(reg_path)
+        data = dict(raw) if isinstance(raw, dict) else {"schemaVersion": TUNNEL_SCHEMA_VERSION, "nodes": {}, "meta": {}}
+        nodes = dict(data.get("nodes") or {})
+        meta = dict(data.get("meta") or {})
+
+        existing_meta = meta.get(node_name)
+        if isinstance(existing_meta, dict):
+            # Support idempotent lost-response recovery bound to (requestId, epoch).
+            if request_id and existing_meta.get("requestId") == request_id and existing_meta.get("epoch") == int(epoch):
+                new_token = f"htok-{uuid.uuid4().hex}"
+                existing_meta["tokenHash"] = _hash_token(new_token)
+                meta[node_name] = existing_meta
+                atomic_json(reg_path, {"schemaVersion": TUNNEL_SCHEMA_VERSION, "nodes": nodes, "meta": meta})
+                return {
+                    "registered": True,
+                    "recovered": True,
+                    "node": node_name,
+                    "registrationToken": new_token,
+                    "fingerprint": existing_meta["fingerprint"],
+                    "spec": nodes[node_name],
+                }
+            if existing_meta.get("fingerprint") != fingerprint:
+                raise TunnelUsageError(
+                    f"Ephemeral tunnel node '{node_name}' is already registered with a different spec.",
+                    remediation="Run `hmux tunnel down` on the owning host or deregister the stale tunnel first.",
+                    error_code="tunnel_spec_conflict",
+                )
+
+        token = f"htok-{uuid.uuid4().hex}"
+        nodes[node_name] = node_spec
+        meta[node_name] = {
+            "tokenHash": _hash_token(token),
+            "fingerprint": fingerprint,
+            "requestId": request_id,
+            "epoch": int(epoch),
+            "registeredAt": time.time(),
+        }
+        atomic_json(reg_path, {"schemaVersion": TUNNEL_SCHEMA_VERSION, "nodes": nodes, "meta": meta})
+
+    return {
+        "registered": True,
+        "recovered": False,
+        "node": node_name,
+        "registrationToken": token,
+        "fingerprint": fingerprint,
+        "spec": node_spec,
+    }
+
+
+def deregister_ephemeral_tunnel(
+    *,
+    state_dir: Path,
+    name: str,
+    registration_token: str,
+    fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Bridge-side handler for narrow `tunnel.deregister` RPC requiring valid token + optional fingerprint."""
+    node_name = validate_node_name(name)
+    token = (registration_token or "").strip()
+    if not token:
+        raise TunnelUsageError("tunnel.deregister requires registrationToken")
+    reg_path = _registry_path(state_dir)
+    with FileLock(_registry_lock(state_dir), timeout=15):
+        raw = read_json(reg_path)
+        if not isinstance(raw, dict):
+            return {"deregistered": False, "node": node_name, "reason": "not_found"}
+        nodes = dict(raw.get("nodes") or {})
+        meta = dict(raw.get("meta") or {})
+        entry = meta.get(node_name)
+        if not isinstance(entry, dict):
+            return {"deregistered": False, "node": node_name, "reason": "not_found"}
+        if not hmac.compare_digest(entry.get("tokenHash") or "", _hash_token(token)):
+            raise TunnelUsageError(
+                f"Invalid registrationToken for tunnel node '{node_name}'",
+                error_code="invalid_token",
+            )
+        if fingerprint and entry.get("fingerprint") != fingerprint:
+            raise TunnelUsageError(
+                f"Spec fingerprint mismatch for tunnel node '{node_name}'",
+                error_code="fingerprint_mismatch",
+            )
+        nodes.pop(node_name, None)
+        meta.pop(node_name, None)
+        atomic_json(reg_path, {"schemaVersion": TUNNEL_SCHEMA_VERSION, "nodes": nodes, "meta": meta})
+    return {"deregistered": True, "node": node_name}
+
+
+# ---------------------------------------------------------------------------
+# Tunnel Lifecycle: up / down / status / list / _tunnel-watch
+# ---------------------------------------------------------------------------
+
+def _write_isolated_ssh_config(
+    state_dir: Path,
+    name: str,
+    bridge: str,
+    ssh_options: list[str],
+) -> Path:
+    cfg_path = tunnels_dir(state_dir) / f"{name}.ssh_config"
+    lines = [
+        f"Host {bridge}",
+        "    BatchMode yes",
+        "    ExitOnForwardFailure yes",
+        "    ServerAliveInterval 15",
+        "    ServerAliveCountMax 3",
+        "    ControlMaster no",
+        "    ControlPath none",
+    ]
+    for opt in ssh_options:
+        k, v = opt.split("=", 1)
+        lines.append(f"    {k} {v}")
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(cfg_path, 0o600)
+    return cfg_path
+
+
+def build_tunnel_ssh_argv(
+    *,
+    bridge: str,
+    remote_port: int,
+    local_port: int,
+    ssh_options: list[str] | None = None,
+    isolated_config_path: Path | None = None,
+) -> list[str]:
+    argv = [
+        resolve_ssh_binary(),
+        "-N",
+        "-T",
+    ]
+    if isolated_config_path is not None:
+        argv.extend(["-F", str(isolated_config_path)])
+    else:
+        argv.extend([
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "LogLevel=ERROR",
+        ])
+        for opt in ssh_options or []:
+            argv.extend(["-o", opt])
+    argv.extend([
+        "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}",
+        "--", bridge,
+    ])
+    return argv
+
+
+def _spawn_detached(argv: list[str], log_path: Path) -> tuple[int, float]:
+    _rotate_log_if_large(log_path)
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW on Windows; CREATE_NO_WINDOW
+        # suppresses console window popups cleanly while CREATE_NEW_PROCESS_GROUP detaches signals.
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    with log_path.open("ab") as err_fh:
+        proc = subprocess.Popen(argv, stderr=err_fh, **kwargs)
+    created = time.time()
+    with suppress(Exception):
+        created = psutil.Process(proc.pid).create_time()
+    return proc.pid, created
+
+
+def _spawn_tunnel_process(
+    *,
+    state_dir: Path,
+    name: str,
+    bridge: str,
+    remote_port: int,
+    local_port: int,
+    ssh_options: list[str],
+    isolated_ssh_config: bool,
+) -> tuple[int, float, list[str]]:
+    iso_path = _write_isolated_ssh_config(state_dir, name, bridge, ssh_options) if isolated_ssh_config else None
+    argv = build_tunnel_ssh_argv(
+        bridge=bridge,
+        remote_port=remote_port,
+        local_port=local_port,
+        ssh_options=ssh_options,
+        isolated_config_path=iso_path,
+    )
+    pid, created = _spawn_detached(argv, _tunnel_log_path(state_dir, name))
+    return pid, created, argv
+
+
+def _build_watcher_argv(state_dir: Path, name: str, config_path: Path | None) -> list[str]:
+    run_py = Path(__file__).resolve().parents[2] / "scripts" / "run.py"
+    argv = [sys.executable, "-I", "-B", str(run_py), "--state-dir", str(state_dir)]
+    if config_path is not None:
+        argv.extend(["--config-file", str(config_path)])
+    argv.extend(["_tunnel-watch", "--name", name])
+    return argv
+
+
+async def tunnel_up(
+    *,
+    state_dir: Path,
+    target: str | None = None,
+    bridge: str | None = None,
+    name: str | None = None,
+    remote_port: int | None = None,
+    local_port: int | None = None,
+    ssh_options: list[str] | None = None,
+    unsafe_ssh_options: bool = False,
+    isolated_ssh_config: bool = False,
+    allow_non_loopback: bool = False,
+    skip_bridge_checks: bool = False,
+    reconnect: bool = False,
+    register_as: str | None = None,
+    bridge_ssh_alias: str | None = None,
+    require_register: bool = False,
+    remote_user: str | None = None,
+    remote_os: str = "auto",
+    connect_timeout: float = 8.0,
+    config_path: Path | None = None,
+    local_node_id: str | None = None,
+    # Injectable hooks for testing
+    check_local_port_fn=check_local_port_listening,
+    probe_bridge_fn=probe_bridge_sshd_policy,
+    verify_loopback_fn=verify_bridge_loopback_listeners,
+    spawn_fn=_spawn_tunnel_process,
+    bridge_rpc_fn=None,
+) -> dict[str, Any]:
+    """Start an on-demand loopback-only OpenSSH -R reverse tunnel."""
+    profiles = load_profiles(state_dir)
+    profile = profiles.get(target) if (target and target in profiles) else None
+    eff_bridge = bridge or (profile["bridge"] if profile else target)
+    if not eff_bridge:
+        raise TunnelUsageError(
+            "Specify a saved tunnel profile name or a bridge SSH host.",
+            remediation="Run `hmux tunnel up <bridge> --remote-port <PORT>` or save a profile via `hmux tunnel setup <bridge>`.",
+        )
+    eff_bridge = validate_ssh_target(eff_bridge)
+    eff_name = validate_identifier(
+        name or (profile["name"] if profile else (target if profile else eff_bridge)),
+        label="tunnel name",
+    )
+    eff_rport = remote_port if remote_port is not None else (profile.get("remotePort") if profile else None)
+    if eff_rport is None:
+        raise TunnelUsageError(
+            f"No --remote-port specified and no saved profile port found for '{eff_name}'.",
+            remediation=(
+                f"Pass `--remote-port <PORT>` (for example, {deterministic_candidate_port(eff_bridge + ':' + eff_name)}), "
+                f"or run `hmux tunnel setup {eff_bridge}` to save a profile."
+            ),
+        )
+    eff_rport = validate_port(eff_rport, label="remotePort")
+    eff_lport = validate_port(
+        local_port if local_port is not None else int((profile or {}).get("localPort", 22)),
+        label="localPort",
+        allow_privileged=True,
+    )
+    validated_opts = validate_tunnel_ssh_options(
+        list(ssh_options or (profile or {}).get("sshOptions") or []),
+        allow_unsafe=unsafe_ssh_options,
+    )
+    eff_user = remote_user or (profile or {}).get("remoteUser") or getpass.getuser()
+    eff_os = remote_os if remote_os != "auto" else (profile or {}).get("remoteOs") or ("windows" if os.name == "nt" else "posix")
+
+    warnings: list[str] = []
+
+    # Check if user ~/.ssh/config has inherited forwards on this bridge (warn, don't brick).
+    if not isolated_ssh_config:
+        scan = scan_ssh_config_conflicts(Path.home() / ".ssh" / "config", eff_bridge)
+        if scan["inheritedForwards"]:
+            warnings.append(
+                f"~/.ssh/config Host '{eff_bridge}' has {len(scan['inheritedForwards'])} inherited Forward directive(s); "
+                "remove them from ~/.ssh/config or pass --isolated-ssh-config for strict isolation."
+            )
+
+    # 1. Local sshd listening preflight.
+    if not check_local_port_fn(eff_lport):
+        local_info = detect_local_sshd(eff_lport)
+        hint = " ".join(local_info.get("hints") or [])
+        raise TunnelUsageError(
+            f"Local sshd is not listening on 127.0.0.1:{eff_lport}.",
+            remediation=hint or f"Start local sshd on port {eff_lport} before opening a reverse tunnel.",
+            error_code="local_sshd_not_listening",
+        )
+
+    # 2. Pre-flight bridge sshd policy check (non-root friendly: unverifiable warns & proceeds to post-bind check).
+    if not skip_bridge_checks:
+        policy = probe_bridge_fn(eff_bridge, ssh_options=validated_opts)
+        verdict = policy.get("verdict")
+        if verdict == "confirmed_unsafe" and not allow_non_loopback:
+            raise TunnelUsageError(
+                f"Bridge '{eff_bridge}' has `GatewayPorts yes`, which may expose port {eff_rport} beyond loopback.",
+                remediation="Set `GatewayPorts no` in bridge /etc/ssh/sshd_config and reload sshd.",
+                override_flag="--allow-non-loopback (or --skip-bridge-checks)",
+                error_code="bridge_gateway_ports_unsafe",
+            )
+        if verdict == "forwarding_disabled":
+            raise TunnelUsageError(
+                f"Bridge '{eff_bridge}' has AllowTcpForwarding disabled.",
+                remediation="Set `AllowTcpForwarding yes` (or `remote`) in bridge /etc/ssh/sshd_config.",
+                override_flag="--skip-bridge-checks",
+                error_code="bridge_forwarding_disabled",
+            )
+        if verdict == "unverifiable":
+            warnings.append(
+                f"Could not read bridge sshd policy on '{eff_bridge}' (normal for non-root bridge accounts); "
+                "verifying actual bound address post-bind."
+            )
+
+    state_path = _tunnel_state_path(state_dir, eff_name)
+    log_path = _tunnel_log_path(state_dir, eff_name)
+    with FileLock(_tunnel_lock_path(state_dir, eff_name), timeout=15):
+        existing = read_json(state_path)
+        if isinstance(existing, dict) and _process_matches_tunnel(
+            existing.get("pid"),
+            existing.get("created"),
+            remote_port=int(existing.get("remotePort") or eff_rport),
+            local_port=int(existing.get("localPort") or eff_lport),
+        ):
+            return {
+                "status": "already_running",
+                "warnings": warnings,
+                **existing,
+            }
+        epoch = int((existing or {}).get("epoch") or 0) + 1
+        pid, created, argv = spawn_fn(
+            state_dir=state_dir,
+            name=eff_name,
+            bridge=eff_bridge,
+            remote_port=eff_rport,
+            local_port=eff_lport,
+            ssh_options=validated_opts,
+            isolated_ssh_config=isolated_ssh_config,
+        )
+
+        # Wait briefly for SSH handshake & check liveness.
+        deadline = time.monotonic() + min(max(connect_timeout, 0.5), 10.0)
+        alive = False
+        while time.monotonic() < deadline:
+            if not psutil.pid_exists(pid):
+                tail = _tail_log(log_path)
+                raise TunnelUsageError(
+                    f"SSH reverse tunnel exited immediately (bridge={eff_bridge}, port={eff_rport}): {tail or 'no stderr'}",
+                    remediation="Verify `ssh -o BatchMode=yes <bridge> true` works and remote port is free.",
+                    error_code="tunnel_start_failed",
+                )
+            alive = True
+            if time.monotonic() >= deadline - max(min(connect_timeout, 10.0) - 0.8, 0.0):
+                break
+            await asyncio.sleep(0.15)
+
+        if not alive:
+            raise TunnelUsageError(f"Tunnel process {pid} failed to stay alive", error_code="tunnel_start_failed")
+
+        # 3. Post-bind IPv4/IPv6 loopback verification.
+        bind_check: dict[str, Any] | None = None
+        if not skip_bridge_checks:
+            bind_check = verify_loopback_fn(eff_bridge, eff_rport, ssh_options=validated_opts)
+            if bind_check.get("nonLoopback") and not allow_non_loopback:
+                _terminate_pid_tree(pid, created, remote_port=eff_rport, local_port=eff_lport)
+                addrs = ", ".join(x["address"] for x in bind_check["nonLoopback"])
+                raise TunnelUsageError(
+                    f"Tunnel port {eff_rport} bound outside loopback on bridge '{eff_bridge}' ({addrs}); torn down for safety.",
+                    remediation="Set `GatewayPorts no` in bridge /etc/ssh/sshd_config and reload sshd.",
+                    override_flag="--allow-non-loopback",
+                    error_code="non_loopback_bind",
+                )
+            if not bind_check.get("verified") and not bind_check.get("nonLoopback"):
+                warnings.append(
+                    f"Could not observe listening socket on bridge port {eff_rport} yet "
+                    f"({bind_check.get('error') or 'no tool output'}); check `hmux tunnel status --name {eff_name}`."
+                )
+
+        record: dict[str, Any] = {
+            "schemaVersion": TUNNEL_SCHEMA_VERSION,
+            "name": eff_name,
+            "bridge": eff_bridge,
+            "remotePort": eff_rport,
+            "localPort": eff_lport,
+            "pid": pid,
+            "created": created,
+            "supervisorPid": None,
+            "supervisorCreated": None,
+            "epoch": epoch,
+            "desired": "running",
+            "sshOptions": validated_opts,
+            "isolatedSshConfig": isolated_ssh_config,
+            "allowNonLoopback": allow_non_loopback,
+            "skipBridgeChecks": skip_bridge_checks,
+            "remoteUser": eff_user,
+            "remoteOs": eff_os,
+            "bridgeSshAlias": bridge_ssh_alias,
+            "registeredAs": None,
+            "registrationToken": None,
+            "registrationFingerprint": None,
+            "logPath": str(log_path),
+            "startedAt": time.time(),
+            "status": "running",
+            "lastError": None,
+            "argv": argv,
+        }
+
+        # 4. Optional bridge registration via narrow `tunnel.register` RPC.
+        if register_as:
+            reg_req_id = f"treg-{eff_name}-{epoch}"
+            try:
+                reg_res = await _call_bridge_register(
+                    bridge=eff_bridge,
+                    ssh_options=validated_opts,
+                    name=register_as,
+                    remote_port=eff_rport,
+                    remote_user=eff_user,
+                    remote_os=eff_os,
+                    bridge_ssh_alias=bridge_ssh_alias,
+                    request_id=reg_req_id,
+                    epoch=epoch,
+                    origin_node=local_node_id or default_local_node_id(),
+                    bridge_rpc_fn=bridge_rpc_fn,
+                )
+                record["registeredAs"] = register_as
+                record["registrationToken"] = reg_res.get("registrationToken")
+                record["registrationFingerprint"] = reg_res.get("fingerprint")
+            except Exception as exc:
+                if require_register:
+                    _terminate_pid_tree(pid, created, remote_port=eff_rport, local_port=eff_lport)
+                    raise TunnelUsageError(
+                        f"Tunnel started but bridge registration failed (--require-register): {exc}",
+                        remediation="Upgrade bridge to v0.8.0+ and set `hmux config set --allow-tunnel-registration true`, or omit --require-register.",
+                        error_code="register_failed",
+                    ) from exc
+                warnings.append(f"Bridge registration skipped/failed ({exc}); tunnel remains running unregistered.")
+
+        atomic_json(state_path, record)
+
+        if reconnect:
+            watch_argv = _build_watcher_argv(state_dir, eff_name, config_path)
+            sup_pid, sup_created = _spawn_detached(watch_argv, log_path)
+            record["supervisorPid"] = sup_pid
+            record["supervisorCreated"] = sup_created
+            atomic_json(state_path, record)
+
+    return _public_tunnel_record(record, warnings=warnings, bind_check=bind_check)
+
+
+async def _call_bridge_register(
+    *,
+    bridge: str,
+    ssh_options: list[str],
+    name: str,
+    remote_port: int,
+    remote_user: str,
+    remote_os: str,
+    bridge_ssh_alias: str | None,
+    request_id: str,
+    epoch: int,
+    origin_node: str,
+    bridge_rpc_fn=None,
+) -> dict[str, Any]:
+    if bridge_rpc_fn is not None:
+        ping = await bridge_rpc_fn("ping", {})
+        caps = (ping.get("capabilities") or {}).get("tunnelOps") or []
+        if "tunnel.register" not in caps:
+            raise TunnelUsageError(
+                f"Bridge '{bridge}' (version {ping.get('version', 'unknown')}) does not support tunnel.register.",
+                remediation="Upgrade bridge to v0.8.0+ or register manually with `hmux node add`.",
+            )
+        return await bridge_rpc_fn(
+            "tunnel.register",
+            {
+                "name": name,
+                "remotePort": remote_port,
+                "remoteUser": remote_user,
+                "remoteOs": remote_os,
+                "bridgeSshAlias": bridge_ssh_alias,
+                "epoch": epoch,
+            },
+            request_id=request_id,
+        )
+
+    from .nodes import NodeSpec
+    from .rpc import SshTransport
+
+    spec = NodeSpec(name=bridge, transport="ssh", target=bridge, ssh_options=tuple(ssh_options), ssh_multiplex=False)
+    transport = SshTransport(spec)
+    ping = await transport.call("ping", {}, origin_node=origin_node, timeout=15.0)
+    caps = (ping.get("capabilities") or {}).get("tunnelOps") or []
+    if "tunnel.register" not in caps:
+        raise TunnelUsageError(
+            f"Bridge '{bridge}' (version {ping.get('version', 'unknown')}) does not support tunnel.register.",
+            remediation="Upgrade bridge to v0.8.0+ or register manually with `hmux node add`.",
+        )
+    return await transport.call(
+        "tunnel.register",
+        {
+            "name": name,
+            "remotePort": remote_port,
+            "remoteUser": remote_user,
+            "remoteOs": remote_os,
+            "bridgeSshAlias": bridge_ssh_alias,
+            "epoch": epoch,
+        },
+        request_id=request_id,
+        origin_node=origin_node,
+        mutating=True,
+        timeout=20.0,
+    )
+
+
+async def _call_bridge_deregister(
+    *,
+    bridge: str,
+    ssh_options: list[str],
+    name: str,
+    registration_token: str,
+    fingerprint: str | None,
+    origin_node: str,
+    bridge_rpc_fn=None,
+) -> dict[str, Any]:
+    payload = {
+        "name": name,
+        "registrationToken": registration_token,
+        "fingerprint": fingerprint,
+    }
+    if bridge_rpc_fn is not None:
+        return await bridge_rpc_fn("tunnel.deregister", payload)
+    from .nodes import NodeSpec
+    from .rpc import SshTransport
+
+    spec = NodeSpec(name=bridge, transport="ssh", target=bridge, ssh_options=tuple(ssh_options), ssh_multiplex=False)
+    return await SshTransport(spec).call(
+        "tunnel.deregister",
+        payload,
+        origin_node=origin_node,
+        mutating=True,
+        timeout=15.0,
+    )
+
+
+def _public_tunnel_record(
+    record: dict[str, Any],
+    *,
+    warnings: list[str] | None = None,
+    bind_check: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Never expose registrationToken in stdout/status/list output."""
+    out = {k: v for k, v in record.items() if k not in {"registrationToken", "argv"}}
+    if warnings:
+        out["warnings"] = warnings
+    if bind_check is not None:
+        out["loopbackVerification"] = bind_check
+    return out
+
+
+def tunnel_status(state_dir: Path, name: str | None = None) -> dict[str, Any]:
+    """Read-only status check across one or all locally tracked tunnels."""
+    root = tunnels_dir(state_dir)
+    if name is not None:
+        rec = read_json(_tunnel_state_path(state_dir, name))
+        if not isinstance(rec, dict):
+            return {"name": name, "status": "stopped", "running": False}
+        return _inspect_tunnel_record(rec)
+    return tunnel_list(state_dir)
+
+
+def _inspect_tunnel_record(rec: dict[str, Any]) -> dict[str, Any]:
+    rport = int(rec.get("remotePort") or 0)
+    lport = int(rec.get("localPort") or 22)
+    ssh_alive = _process_matches_tunnel(rec.get("pid"), rec.get("created"), remote_port=rport, local_port=lport)
+    sup_alive = _process_matches_tunnel(
+        rec.get("supervisorPid"), rec.get("supervisorCreated"), remote_port=rport, local_port=lport, is_supervisor=True
+    )
+    status = rec.get("status") or "stopped"
+    if status == "deregister_pending":
+        eff_status = "deregister_pending"
+    elif ssh_alive:
+        eff_status = "running"
+    elif sup_alive:
+        eff_status = "reconnecting"
+    else:
+        eff_status = "stale" if rec.get("desired") == "running" else "stopped"
+    pub = _public_tunnel_record(rec)
+    pub["status"] = eff_status
+    pub["running"] = ssh_alive
+    pub["supervisorRunning"] = sup_alive
+    if rec.get("logPath"):
+        tail = _tail_log(Path(rec["logPath"]), 512)
+        if tail:
+            pub["logTail"] = tail
+    return pub
+
+
+def tunnel_list(state_dir: Path) -> dict[str, Any]:
+    root = tunnels_dir(state_dir)
+    items: list[dict[str, Any]] = []
+    for path in sorted(root.glob("*.json")):
+        if path.name in {"profiles.json", "registered-nodes.json"}:
+            continue
+        try:
+            rec = read_json(path)
+        except Exception:
+            continue
+        if isinstance(rec, dict) and rec.get("name"):
+            items.append(_inspect_tunnel_record(rec))
+    return {"tunnels": items, "profiles": list(load_profiles(state_dir).keys())}
+
+
+async def tunnel_down(
+    *,
+    state_dir: Path,
+    name: str | None = None,
+    all_tunnels: bool = False,
+    unregister: bool = True,
+    local_node_id: str | None = None,
+    bridge_rpc_fn=None,
+) -> dict[str, Any]:
+    if not all_tunnels and not name:
+        raise TunnelUsageError("Specify a tunnel name or pass --all")
+    names = [item["name"] for item in tunnel_list(state_dir)["tunnels"]] if all_tunnels else [validate_identifier(str(name), label="tunnel name")]
+    results: list[dict[str, Any]] = []
+    any_pending = False
+
+    for tname in names:
+        state_path = _tunnel_state_path(state_dir, tname)
+        with FileLock(_tunnel_lock_path(state_dir, tname), timeout=15):
+            rec = read_json(state_path)
+            if not isinstance(rec, dict):
+                results.append({"name": tname, "stopped": False, "status": "not_found"})
+                continue
+            rport = int(rec.get("remotePort") or 0)
+            lport = int(rec.get("localPort") or 22)
+            # Write desired=stopped + bump epoch BEFORE killing so reconnect watcher cannot race.
+            rec["desired"] = "stopped"
+            rec["epoch"] = int(rec.get("epoch") or 0) + 1
+            atomic_json(state_path, rec)
+
+            sup_killed = _terminate_pid_tree(
+                rec.get("supervisorPid"), rec.get("supervisorCreated"), remote_port=rport, local_port=lport, is_supervisor=True
+            )
+            ssh_killed = _terminate_pid_tree(
+                rec.get("pid"), rec.get("created"), remote_port=rport, local_port=lport, is_supervisor=False
+            )
+
+            dereg_ok = True
+            dereg_err: str | None = None
+            if unregister and rec.get("registeredAs") and rec.get("registrationToken"):
+                try:
+                    await _call_bridge_deregister(
+                        bridge=rec["bridge"],
+                        ssh_options=list(rec.get("sshOptions") or []),
+                        name=rec["registeredAs"],
+                        registration_token=rec["registrationToken"],
+                        fingerprint=rec.get("registrationFingerprint"),
+                        origin_node=local_node_id or default_local_node_id(),
+                        bridge_rpc_fn=bridge_rpc_fn,
+                    )
+                except Exception as exc:
+                    dereg_ok = False
+                    dereg_err = str(exc)
+
+            if dereg_ok:
+                with suppress(OSError):
+                    state_path.unlink(missing_ok=True)
+                iso = tunnels_dir(state_dir) / f"{tname}.ssh_config"
+                with suppress(OSError):
+                    iso.unlink(missing_ok=True)
+                results.append({
+                    "name": tname,
+                    "stopped": True,
+                    "sshKilled": ssh_killed,
+                    "supervisorKilled": sup_killed,
+                    "deregistered": bool(unregister and rec.get("registeredAs")),
+                    "status": "stopped",
+                })
+            else:
+                # Preserve tombstone so cleanup can be retried; never silently lose registration cleanup.
+                any_pending = True
+                rec["status"] = "deregister_pending"
+                rec["pid"] = None
+                rec["supervisorPid"] = None
+                rec["lastError"] = dereg_err
+                atomic_json(state_path, rec)
+                results.append({
+                    "name": tname,
+                    "stopped": True,
+                    "sshKilled": ssh_killed,
+                    "supervisorKilled": sup_killed,
+                    "deregistered": False,
+                    "status": "deregister_pending",
+                    "error": dereg_err,
+                })
+
+    if not all_tunnels and len(results) == 1:
+        return results[0]
+    return {
+        "status": "deregister_pending" if any_pending else "stopped",
+        "results": results,
+    }
+
+
+async def run_tunnel_watcher(state_dir: Path, name: str, *, backoff_initial: float = 2.0, backoff_max: float = 30.0) -> dict[str, Any]:
+    """Epoch-guarded reconnect supervisor for `hmux tunnel up --reconnect`."""
+    state_path = _tunnel_state_path(state_dir, name)
+    lock_path = _tunnel_lock_path(state_dir, name)
+    backoff = backoff_initial
+
+    while True:
+        rec = read_json(state_path)
+        if not isinstance(rec, dict) or rec.get("desired") != "running":
+            return {"name": name, "status": "stopped"}
+        my_epoch = int(rec.get("epoch") or 0)
+        rport = int(rec.get("remotePort") or 0)
+        lport = int(rec.get("localPort") or 22)
+        if _process_matches_tunnel(rec.get("pid"), rec.get("created"), remote_port=rport, local_port=lport):
+            backoff = backoff_initial
+            await asyncio.sleep(1.5)
+            continue
+
+        # Check permanent errors in stderr log before restarting.
+        tail = _tail_log(Path(rec.get("logPath") or _tunnel_log_path(state_dir, name))).lower()
+        if any(marker in tail for marker in _PERMANENT_SSH_ERRORS):
+            with FileLock(lock_path, timeout=10):
+                cur = read_json(state_path)
+                if isinstance(cur, dict) and int(cur.get("epoch") or 0) == my_epoch:
+                    cur["status"] = "failed"
+                    cur["desired"] = "stopped"
+                    cur["lastError"] = tail[-400:]
+                    atomic_json(state_path, cur)
+            return {"name": name, "status": "failed", "error": tail[-400:]}
+
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2.0, backoff_max)
+
+        with FileLock(lock_path, timeout=10):
+            cur = read_json(state_path)
+            if not isinstance(cur, dict) or cur.get("desired") != "running" or int(cur.get("epoch") or 0) != my_epoch:
+                return {"name": name, "status": "stopped"}
+            pid, created, argv = _spawn_tunnel_process(
+                state_dir=state_dir,
+                name=name,
+                bridge=cur["bridge"],
+                remote_port=rport,
+                local_port=lport,
+                ssh_options=list(cur.get("sshOptions") or []),
+                isolated_ssh_config=bool(cur.get("isolatedSshConfig")),
+            )
+            cur["pid"] = pid
+            cur["created"] = created
+            cur["argv"] = argv
+            cur["status"] = "running"
+            atomic_json(state_path, cur)
+
+
+# ---------------------------------------------------------------------------
+# Text Formatters
+# ---------------------------------------------------------------------------
+
+def format_tunnel_setup_text(data: dict[str, Any]) -> str:
+    lines = [
+        f"Tunnel Setup [{data.get('status')}] | alias={data.get('alias')} | bridge={data.get('bridge')} | port=127.0.0.1:{data.get('remotePort')} -> 127.0.0.1:{data.get('localPort')}",
+        f"planHash: {data.get('planHash')}",
+    ]
+    local_sshd = data.get("localSshd") or {}
+    lines.append(
+        f"Local sshd ({local_sshd.get('os')}): listening={local_sshd.get('listening')} | "
+        f"authorized_keys={local_sshd.get('authorizedKeysPath')}"
+    )
+    if data.get("localActions"):
+        lines.append("Local actions:")
+        for act in data["localActions"]:
+            lines.append(f"  - {act['kind']}: {act['path']}")
+    if data.get("remoteActions"):
+        lines.append("Bridge actions (applied only with --allow-remote-mutations):")
+        for act in data["remoteActions"]:
+            lines.append(f"  - {act['kind']}: {act['host']}:{act['path']}")
+    if data.get("manualSteps"):
+        lines.append("Manual steps required:")
+        for step in data["manualSteps"]:
+            lines.append(f"  - {step['kind']} ({step.get('path', '')})")
+            if step.get("snippet"):
+                lines.append(step["snippet"])
+    if data.get("warnings"):
+        lines.append("Warnings:")
+        for w in data["warnings"]:
+            lines.append(f"  ! {w}")
+    snippets = data.get("snippets") or {}
+    if snippets.get("bridgeSshConfig"):
+        lines.append("\n--- Bridge ~/.ssh/hmux-tunnels.conf snippet ---")
+        lines.append(snippets["bridgeSshConfig"])
+    if snippets.get("direction1BridgeAuthorizedKeys"):
+        lines.append("\n--- Key Direction 1 (local -> bridge) ---")
+        lines.append(snippets["direction1BridgeAuthorizedKeys"])
+    return "\n".join(lines)
+
+
+def format_tunnel_list_text(data: dict[str, Any]) -> str:
+    tunnels = data.get("tunnels") or []
+    profiles = data.get("profiles") or []
+    lines = [f"Tunnels ({len(tunnels)} tracked) | Saved profiles: {', '.join(profiles) if profiles else '(none)'}"]
+    if not tunnels:
+        lines.append("(no active tunnels; start one with `hmux tunnel up <profile_or_bridge> --remote-port <PORT>`)")
+        return "\n".join(lines)
+    for item in tunnels:
+        reg = f" | registeredAs={item['registeredAs']}" if item.get("registeredAs") else ""
+        lines.append(
+            f"- {item['name']} [{item['status']}] {item['bridge']} "
+            f"127.0.0.1:{item['remotePort']} -> 127.0.0.1:{item['localPort']} "
+            f"(pid={item.get('pid')}, sup={item.get('supervisorPid')}){reg}"
+        )
+    return "\n".join(lines)

@@ -4,6 +4,23 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.8.0] - 2026-12-08
+
+### Added
+- **On-demand loopback-only OpenSSH reverse tunnel manager (`hmux tunnel`)**: adds `tunnel setup / up / down / status / list` plus detached `_tunnel-watch` reconnect supervisor and narrow bridge `tunnel.register` / `tunnel.deregister` RPCs without deploying any persistent public relay daemon or OS auto-start service.
+  - Safe-by-default with concrete fix guidance and explicit user override flags: respects `~/.ssh/config` by default (opt-in `--isolated-ssh-config` via minimal `-F` config without `ClearAllForwardings=yes`), pre-flight bridge `sshd -T` policy inspection (`GatewayPorts` / `AllowTcpForwarding`) + cross-OS post-bind IPv4/IPv6 loopback verification (Linux `ss → netstat → /proc/net/tcp + /proc/net/tcp6`, macOS `lsof → netstat`, Windows `Get-NetTCPConnection → netstat`), positive `--ssh-option` allowlist with `--unsafe-ssh-options`, and `--allow-non-loopback` / `--skip-bridge-checks` overrides.
+  - Adaptive `tunnel setup` with read-only `--dry-run`, deterministic `planHash` consent gate (`--yes --accept-plan-hash <hash>` in non-TTY mode, separate `--allow-remote-mutations`), Direction 1 vs Direction 2 key separation, Windows `administrators_authorized_keys` detection with SID `icacls` (`*S-1-5-18`, `*S-1-5-32-544`) and exit code `4` (`incomplete`) when non-elevated.
+  - Independent ephemeral bridge registry (`<stateDir>/tunnels/registered-nodes.json`, merged read-only into `NodeRegistry`, never mutating `config.json` or overwriting manual nodes), opt-in via `hmux config set --allow-tunnel-registration true`, SHA-256 token hashing, lost-response recovery bound to `(requestId, epoch)`, and `deregister_pending` tombstone on unreachable bridge teardown.
+- **Equal Layer 1 multi-harness `SessionDriver` architecture (`codex`, `claude`, `pi`, `agy`, `dsh`)**:
+  - Unified `(command, harness)` routing across `create`, `send`, `list` (including `list --harness all`), `read`, `status`, `interrupt`, `fork`, and `wait` while keeping legacy Codex `app-server` SSOT (`sessionId == threadId`, zero mirrored overlay) and v0.7.x RPC ops 100% compatible.
+  - Zero Codex dependency for non-Codex harnesses locally and over remote SSH `driver.*` RPCs (`driver.create/send/list/read/status/interrupt/fork/wait_peek/wait_commit`); `ping` advertises `capabilities: {harnesses, driverOps, tunnelOps}`.
+  - Detached `_driver-run` executor with `0600` temp prompt handoff (immediately unlinked), binary UTF-8 LF `stdin`, strict `stderr` isolation (`stderr.log`), exclusive `(harness, nativeStorageRoot, nativeSessionId)` locks, dual-PID lifecycle + Windows Job Object (`KILL_ON_JOB_CLOSE`) / POSIX `setsid` + `killpg` cleanup, `--permission-mode` (`permission_denied` vs `waitingForInput`), and crash-safe 3-state receipts preserved by `hmux gc`.
+  - Lease-safe multiplexed `hmux wait` sharing ONE `CursorStore.lease` across Codex threads, driver sessions (`CursorStore.sessions`), and inboxes with `--wake-on-marker` support and parameterized remote `SshTransport.call_wait(op=...)`.
+  - Missing-harness isolation across `harness doctor`, `node inventory`, `ping`, and `list --harness all`, with fail-fast `HarnessNotInstalledError` / `UnsupportedCapabilityError` (exit code `2`) and independent `agy` binary discovery separate from Google `gemini` CLI.
+
+### Documentation
+- Add standalone bilingual guides [docs/tunnel.md](docs/tunnel.md) / [docs/zh-CN/tunnel.md](docs/zh-CN/tunnel.md) and [docs/drivers.md](docs/drivers.md) / [docs/zh-CN/drivers.md](docs/zh-CN/drivers.md), keeping daily `SKILL.md` files lean with 1-line conditional footer links, and register all new docs in both `pyproject.toml` and `scripts/install.py`.
+
 ## [0.7.1] - 2026-12-08
 
 ### Changed

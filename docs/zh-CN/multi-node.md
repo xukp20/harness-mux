@@ -17,7 +17,7 @@
 | **3. Agent Harness** | `harness`（`codex` / `claude` / `gemini` / `dsh` / `pi` / `script`） | 宿主机 Agent 运行时；`mail`/`inbox` 跨 harness 通用，原生线程控制面向 Codex |
 | **4. 会话 vs 逻辑地址** | `threadId`/`instanceId` vs `agent@node`/`channel`/`scope` | 瞬态会话实例 vs 归属于某个 `bus` 的稳定第 2 层地址 |
 
-接入每台宿主机前请先参考 [Harness 配置指南](harnesses/README.md)。
+接入每台宿主机前请先参考 [Harness 配置指南](harnesses/README.md)。若 NAT 后主机需要经由跳板机按需拉起反向 SSH 隧道，请参阅 [按需 SSH 反向隧道指南](tunnel.md)；如需本地或跨机驱动非 Codex CLI 会话（`--harness claude|pi|agy|dsh`），请参阅 [多 Harness 第 1 层驱动指南](drivers.md)。
 
 ## 2. 统一路由模型：Node 与 Bus
 
