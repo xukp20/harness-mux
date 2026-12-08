@@ -72,6 +72,13 @@ from .tunnel import (
     tunnel_status,
     tunnel_up,
 )
+from .tunnel_autostart import (
+    autostart_status,
+    format_autostart_text,
+    install_tunnel_autostart,
+    run_tunnel_service_foreground,
+    uninstall_tunnel_autostart,
+)
 
 
 class UsageFailure(RuntimeFailure):
@@ -405,6 +412,42 @@ def parser():
     tlist = tun.add_parser("list", help="List tracked reverse tunnels and saved profiles")
     tlist.add_argument("--format", choices=["json", "text"], default="json")
 
+    tauto = tun.add_parser("autostart", help="Opt-in user-level OS autostart for persistent reverse tunnels").add_subparsers(
+        dest="autostart_command", required=True
+    )
+    tainst = tauto.add_parser("install", help="Preview or install user-level OS autostart (launchd / Task Scheduler / systemd --user)")
+    tainst.add_argument("target", nargs="?", help="Saved profile name or bridge SSH host")
+    tainst.add_argument("--bridge", help="Explicit bridge SSH host")
+    tainst.add_argument("--name", help="Service & tunnel name")
+    tainst.add_argument("--remote-port", type=int, help="Loopback port on bridge (1024-65535)")
+    tainst.add_argument("--local-port", type=int, help="Local sshd port (default: 22)")
+    tainst.add_argument("--ssh-option", dest="ssh_options", action="append", default=[], help="OpenSSH -o Key=Value option")
+    tainst.add_argument("--unsafe-ssh-options", action="store_true", help="Allow SSH options outside default safe allowlist")
+    tainst.add_argument("--isolated-ssh-config", action="store_true", help="Use minimal isolated -F SSH config")
+    tainst.add_argument("--allow-non-loopback", action="store_true", help="Allow startup even if bridge permits non-loopback GatewayPorts")
+    tainst.add_argument("--skip-bridge-checks", action="store_true", help="Skip bridge sshd/listener verification")
+    tainst.add_argument("--register-as", help="Auto-register ephemeral node on bridge on connect/reconnect")
+    tainst.add_argument("--bridge-ssh-alias", help="Bridge-side ~/.ssh/config alias to register as target")
+    tainst.add_argument("--remote-user", help="Local OS username peers SSH in as")
+    tainst.add_argument("--remote-os", choices=["auto", "posix", "windows"], default="auto")
+    tainst.add_argument("--dry-run", action="store_true", help="Preview generated plist/XML/systemd unit and planHash without installing")
+    tainst.add_argument("--yes", action="store_true", help="Confirm installation non-interactively")
+    tainst.add_argument("--accept-plan-hash", help="Optional exact planHash verified against --dry-run")
+    tainst.add_argument("--no-start", action="store_true", help="Install autostart without starting immediately")
+    tainst.add_argument("--format", choices=["json", "text"], default="json")
+
+    tauninst = tauto.add_parser("uninstall", help="Stop and completely remove a user-level tunnel autostart service")
+    tauninst.add_argument("name", help="Tunnel autostart name to remove")
+    tauninst.add_argument("--keep-registered", action="store_true", help="Skip bridge tunnel.deregister RPC")
+    tauninst.add_argument("--format", choices=["json", "text"], default="json")
+
+    tastatus = tauto.add_parser("status", help="Inspect status of one or all tunnel autostart services")
+    tastatus.add_argument("name", nargs="?", help="Optional tunnel autostart name")
+    tastatus.add_argument("--format", choices=["json", "text"], default="json")
+
+    talist = tauto.add_parser("list", help="List configured tunnel autostart services")
+    talist.add_argument("--format", choices=["json", "text"], default="json")
+
     q = commands.add_parser("reply")
     target(q)
     q.add_argument("--source", required=True)
@@ -416,6 +459,8 @@ def parser():
     commands.add_parser("_watch", help=argparse.SUPPRESS).add_argument("path", type=Path)
     twatch = commands.add_parser("_tunnel-watch", help=argparse.SUPPRESS)
     twatch.add_argument("--name", required=True)
+    tsvc = commands.add_parser("_tunnel-service", help=argparse.SUPPRESS)
+    tsvc.add_argument("--name", required=True)
     commands.add_parser("_driver-run", help=argparse.SUPPRESS).add_argument("path", type=Path)
     return p
 
@@ -505,6 +550,8 @@ def _render_output(args, result) -> str:
     if args.command == "tunnel":
         if args.tunnel_command == "setup":
             return format_tunnel_setup_text(result)
+        if args.tunnel_command == "autostart":
+            return format_autostart_text(result)
         if args.tunnel_command in {"list", "status"} and "tunnels" in result:
             return format_tunnel_list_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
@@ -728,6 +775,41 @@ async def _run_tunnel_command(args) -> dict:
         )
     if tcmd == "status":
         return tunnel_status(state_dir, name=args.name)
+    if tcmd == "autostart":
+        acmd = args.autostart_command
+        if acmd == "install":
+            return install_tunnel_autostart(
+                state_dir=state_dir,
+                target=args.target,
+                bridge=args.bridge,
+                name=args.name,
+                remote_port=args.remote_port,
+                local_port=args.local_port,
+                ssh_options=args.ssh_options or None,
+                unsafe_ssh_options=args.unsafe_ssh_options,
+                isolated_ssh_config=args.isolated_ssh_config,
+                allow_non_loopback=args.allow_non_loopback,
+                skip_bridge_checks=args.skip_bridge_checks,
+                register_as=args.register_as,
+                bridge_ssh_alias=args.bridge_ssh_alias,
+                remote_user=args.remote_user,
+                remote_os=args.remote_os,
+                config_path=cfg_path,
+                dry_run=args.dry_run,
+                yes=args.yes,
+                accept_plan_hash=args.accept_plan_hash,
+                start_now=not args.no_start,
+            )
+        if acmd == "uninstall":
+            return await uninstall_tunnel_autostart(
+                state_dir=state_dir,
+                name=args.name,
+                unregister=not args.keep_registered,
+                local_node_id=local_node_id,
+            )
+        if acmd == "status":
+            return autostart_status(state_dir, name=args.name)
+        return autostart_status(state_dir)
     return tunnel_list(state_dir)
 
 
@@ -1104,6 +1186,16 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             bus_only=False,
         )
         return run_tunnel_watcher(resolved["effectiveStateDir"], args.name)
+    if command == "_tunnel-service":
+        resolved = resolve_state_dir(
+            home=args.home,
+            state_dir=getattr(args, "state_dir", None),
+            bus_dir=getattr(args, "bus_dir", None),
+            config_path=args.config_file,
+            bus_only=False,
+        )
+        cfg_path = Path(args.config_file).expanduser().resolve() if args.config_file else None
+        return await run_tunnel_service_foreground(resolved["effectiveStateDir"], args.name, config_path=cfg_path)
     if command == "_driver-run":
         return run_driver_worker(args.path)
     if command == "rpc":

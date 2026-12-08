@@ -65,6 +65,30 @@ hmux tunnel down --all
 
 若执行 `tunnel down` 时桥接端暂时不可达，`hmux` 会立即终止本地隧道进程并记录 `deregister_pending` 墓碑（退出码 `1`），待网络恢复后可再次清理。
 
+### 4. 可选：开机/登录长期自动重连（`hmux tunnel autostart`）
+
+`hmux tunnel` 默认保持纯按需模式（零开机自启服务）。如果你希望 macOS、Windows 或 Linux 工作站在登录后自动拉起回环反向隧道，并在合盖休眠唤醒、Wi-Fi 切换或桥接重启后自动重连（无需 root / 管理员权限），可显式启用 `hmux tunnel autostart`：
+
+- **macOS**：用户级 `launchd` LaunchAgent（`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`）
+- **Windows**：用户级计划任务（`\HarnessMux\Tunnel-<name>`，`LeastPrivilege`、`Hidden=true`、`pythonw.exe` 零弹窗、电池供电不中断）
+- **Linux**：用户级 `systemd --user` 服务（`~/.config/systemd/user/hmux-tunnel-<name>.service`）
+
+```bash
+# 先执行只读预览，检查生成的 plist / XML / systemd 单元及 planHash
+hmux tunnel autostart install win-laptop --dry-run --format text
+
+# 显式确认安装并立即启动（同样支持 --register-as、--isolated-ssh-config 等参数）
+hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
+  --yes --accept-plan-hash <PLAN_HASH>
+
+# 查看自启服务与底层隧道实时状态
+hmux tunnel autostart list --format text
+hmux tunnel autostart status win-laptop
+
+# 一键彻底卸载：停服务、删系统配置、关隧道并注销桥接临时节点（零残留）
+hmux tunnel autostart uninstall win-laptop
+```
+
 ## 常用覆盖与排查参数
 
 | 参数 | 适用场景 |

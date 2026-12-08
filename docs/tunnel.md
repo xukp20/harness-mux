@@ -65,6 +65,30 @@ hmux tunnel down --all
 
 If the bridge is unreachable during `tunnel down`, `hmux` stops the local tunnel immediately and writes a `deregister_pending` tombstone (exit code `1`) so you can clean up the stale bridge entry once reachable.
 
+### 4. Optional Persistent Auto-Start on Login (`hmux tunnel autostart`)
+
+By default, `hmux tunnel` stays strictly on-demand (zero background OS services). If you want a workstation (macOS, Windows, or Linux) to automatically reconnect its loopback reverse tunnel at login and recover across sleep/wake or Wi-Fi changes without root/Administrator elevation, you can opt in via `hmux tunnel autostart`:
+
+- **macOS**: user-level `launchd` LaunchAgent (`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`)
+- **Windows**: user-level Task Scheduler task (`\HarnessMux\Tunnel-<name>`, `LeastPrivilege`, `Hidden=true`, `pythonw.exe` zero-popup, battery-safe)
+- **Linux**: user-level `systemd --user` service (`~/.config/systemd/user/hmux-tunnel-<name>.service`)
+
+```bash
+# Always preview the generated plist / XML / systemd unit and planHash first
+hmux tunnel autostart install win-laptop --dry-run --format text
+
+# Install & start immediately (supports --register-as, --isolated-ssh-config, etc.)
+hmux tunnel autostart install win-laptop --register-as win-laptop --remote-os windows \
+  --yes --accept-plan-hash <PLAN_HASH>
+
+# Inspect OS service state + live tunnel status
+hmux tunnel autostart list --format text
+hmux tunnel autostart status win-laptop
+
+# Stop service, remove OS registration, tear down tunnel, and deregister bridge node cleanly
+hmux tunnel autostart uninstall win-laptop
+```
+
 ## Common Override & Troubleshooting Flags
 
 | Flag | When to use |
