@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import plistlib
-import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -57,7 +57,7 @@ def test_autostart_dry_run_renders_valid_artifacts_for_all_three_os(tmp_path: Pa
     )
     assert mac_plan["planHash"] == mac_plan2["planHash"]
 
-    # 2. Windows Task Scheduler UTF-16 XML (user-level LeastPrivilege, Hidden=true, battery-safe)
+    # 2. Windows HKCU Run registry entry (zero Admin required, zero console popup via pythonw.exe)
     win_plan = ta.install_tunnel_autostart(
         state_dir=state_dir,
         bridge="k8s-gpu",
@@ -68,15 +68,10 @@ def test_autostart_dry_run_renders_valid_artifacts_for_all_three_os(tmp_path: Pa
         platform_override="windows",
         home=fake_home,
     )
-    assert win_plan["manager"] == "task-scheduler"
-    assert win_plan["serviceId"] == "\\HarnessMux\\Tunnel-win-pc"
-    root = ET.fromstring(win_plan["artifactContent"])
-    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
-    assert root.find(".//t:RunLevel", ns).text == "LeastPrivilege"
-    assert root.find(".//t:Hidden", ns).text == "true"
-    assert root.find(".//t:DisallowStartIfOnBatteries", ns).text == "false"
-    assert root.find(".//t:StopIfGoingOnBatteries", ns).text == "false"
-    assert "_tunnel-service" in root.find(".//t:Arguments", ns).text
+    assert win_plan["manager"] == "hkcu-run"
+    assert win_plan["serviceId"] == "HarnessMuxTunnel-win-pc"
+    assert "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" in win_plan["artifactContent"]
+    assert "_tunnel-service" in win_plan["artifactContent"]
 
     # 3. Linux systemd --user service unit
     lin_plan = ta.install_tunnel_autostart(
@@ -188,35 +183,17 @@ def test_autostart_install_status_uninstall_macos_windows_linux_mocked(tmp_path:
     )
     assert uninst2["alreadyAbsent"] is True
 
-    # 2. Windows install -> status -> uninstall
-    win_tasks: dict[str, bool] = {}
+    # 2. Windows HKCU Run install -> status -> uninstall
+    win_reg: dict[str, str] = {}
 
-    def _win_run(argv: list[str], **_kw):
-        if argv[:2] == ["schtasks", "/Create"]:
-            tn = argv[argv.index("/TN") + 1]
-            win_tasks[tn] = False
-            return (0, "SUCCESS", "")
-        if argv[:2] == ["schtasks", "/Run"]:
-            tn = argv[argv.index("/TN") + 1]
-            win_tasks[tn] = True
-            return (0, "SUCCESS", "")
-        if argv[:2] == ["schtasks", "/Query"]:
-            tn = argv[argv.index("/TN") + 1]
-            if tn not in win_tasks:
-                return (1, "", "ERROR: The system cannot find the file specified.")
-            return (0, f"Status: {'Running' if win_tasks[tn] else 'Ready'}\n", "")
-        if argv[:2] == ["schtasks", "/End"]:
-            tn = argv[argv.index("/TN") + 1]
-            if tn in win_tasks:
-                win_tasks[tn] = False
-            return (0, "", "")
-        if argv[:2] == ["schtasks", "/Delete"]:
-            tn = argv[argv.index("/TN") + 1]
-            if tn in win_tasks:
-                del win_tasks[tn]
-                return (0, "SUCCESS", "")
-            return (1, "", "ERROR: The system cannot find the file specified.")
-        return (0, "", "")
+    def _win_set(name: str, cmd: str) -> None:
+        win_reg[name] = cmd
+
+    def _win_get(name: str) -> str | None:
+        return win_reg.get(name)
+
+    def _win_del(name: str) -> bool:
+        return win_reg.pop(name, None) is not None
 
     w_inst = ta.install_tunnel_autostart(
         state_dir=state_dir,
@@ -226,15 +203,16 @@ def test_autostart_install_status_uninstall_macos_windows_linux_mocked(tmp_path:
         yes=True,
         platform_override="windows",
         home=fake_home,
-        run_cmd_fn=_win_run,
+        winreg_set_fn=_win_set,
+        win_spawn_fn=lambda argv, log_path: (99999999, 1.0),
     )
     assert w_inst["installed"] is True and w_inst["started"] is True
-    assert "\\HarnessMux\\Tunnel-win-auto" in win_tasks
-    # Temp XML must have been cleaned up immediately
-    assert not list((state_dir / "tunnels").glob(".autostart-*.xml"))
+    assert "HarnessMuxTunnel-win-auto" in win_reg
 
-    w_st = ta.autostart_status(state_dir, name="win-auto", platform_override="windows", home=fake_home, run_cmd_fn=_win_run)
-    assert w_st["installed"] is True and w_st["active"] is True
+    w_st = ta.autostart_status(
+        state_dir, name="win-auto", platform_override="windows", home=fake_home, winreg_get_fn=_win_get
+    )
+    assert w_st["installed"] is True
 
     w_un = asyncio.run(
         ta.uninstall_tunnel_autostart(
@@ -242,11 +220,11 @@ def test_autostart_install_status_uninstall_macos_windows_linux_mocked(tmp_path:
             name="win-auto",
             platform_override="windows",
             home=fake_home,
-            run_cmd_fn=_win_run,
+            winreg_delete_fn=_win_del,
         )
     )
     assert w_un["removedService"] is True
-    assert "\\HarnessMux\\Tunnel-win-auto" not in win_tasks
+    assert "HarnessMuxTunnel-win-auto" not in win_reg
 
     # 3. Linux container without systemd --user bus degrades gracefully with warning (never crashes)
     def _no_systemd(argv: list[str], **_kw):

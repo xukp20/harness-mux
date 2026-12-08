@@ -5,6 +5,7 @@ import asyncio
 from contextlib import suppress
 import hashlib
 import json
+import locale
 import os
 from pathlib import Path
 import plistlib
@@ -15,7 +16,8 @@ import sys
 import tempfile
 import time
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape
+
+import psutil
 
 from .config import default_local_node_id, validate_tunnel_ssh_options
 from .state import atomic_json, private_dir, read_json
@@ -33,6 +35,7 @@ from .tunnel import (
 
 _SAFE_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+WINDOWS_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def validate_autostart_name(raw: str) -> str:
@@ -131,8 +134,8 @@ def render_macos_launchagent_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
 
 
-def windows_task_name(name: str) -> str:
-    return f"\\HarnessMux\\Tunnel-{name}"
+def windows_run_value_name(name: str) -> str:
+    return f"HarnessMuxTunnel-{name}"
 
 
 def _windows_arg_quote(arg: str) -> str:
@@ -142,51 +145,104 @@ def _windows_arg_quote(arg: str) -> str:
     return arg
 
 
-def render_windows_task_xml(*, name: str, argv: list[str]) -> str:
-    cmd = argv[0]
-    args = " ".join(_windows_arg_quote(a) for a in argv[1:])
-    desc = f"Harness Mux loopback-only SSH reverse tunnel autostart ({name})"
+def render_windows_run_command(*, argv: list[str]) -> str:
+    return " ".join(_windows_arg_quote(a) for a in argv)
+
+
+def render_windows_reg_preview(*, name: str, command: str) -> str:
+    val_name = windows_run_value_name(name)
+    escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
     return (
-        '<?xml version="1.0" encoding="UTF-16"?>\n'
-        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
-        "  <RegistrationInfo>\n"
-        f"    <Description>{xml_escape(desc)}</Description>\n"
-        "  </RegistrationInfo>\n"
-        "  <Triggers>\n"
-        "    <LogonTrigger>\n"
-        "      <Enabled>true</Enabled>\n"
-        "    </LogonTrigger>\n"
-        "  </Triggers>\n"
-        "  <Principals>\n"
-        '    <Principal id="Author">\n'
-        "      <LogonType>InteractiveToken</LogonType>\n"
-        "      <RunLevel>LeastPrivilege</RunLevel>\n"
-        "    </Principal>\n"
-        "  </Principals>\n"
-        "  <Settings>\n"
-        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
-        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
-        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
-        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
-        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
-        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
-        "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
-        "    <Enabled>true</Enabled>\n"
-        "    <Hidden>true</Hidden>\n"
-        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
-        "    <RestartOnFailure>\n"
-        "      <Interval>PT1M</Interval>\n"
-        "      <Count>999</Count>\n"
-        "    </RestartOnFailure>\n"
-        "  </Settings>\n"
-        "  <Actions Context=\"Author\">\n"
-        "    <Exec>\n"
-        f"      <Command>{xml_escape(cmd)}</Command>\n"
-        f"      <Arguments>{xml_escape(args)}</Arguments>\n"
-        "    </Exec>\n"
-        "  </Actions>\n"
-        "</Task>\n"
+        "Windows Registry Editor Version 5.00\n\n"
+        f"[HKEY_CURRENT_USER\\{WINDOWS_RUN_REG_PATH}]\n"
+        f'"{val_name}"="{escaped_cmd}"\n'
     )
+
+
+def _winreg_set_run_value(value_name: str, command: str) -> None:
+    import winreg
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH) as key:
+        winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+
+
+def _winreg_get_run_value(value_name: str) -> str | None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, value_name)
+            return str(val) if val is not None else None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+def _winreg_delete_run_value(value_name: str) -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, value_name)
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def _pid_alive_matching(pid: int | None, expected_created: float | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running():
+            return False
+        if expected_created is not None and abs(float(proc.create_time()) - float(expected_created)) > 3.0:
+            return False
+        return True
+    except (psutil.Error, OSError):
+        return False
+
+
+def _spawn_windows_service_process(argv: list[str], log_path: Path) -> tuple[int, float]:
+    private_dir(log_path.parent)
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    )
+    with log_path.open("ab") as fh:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=fh,
+            creationflags=flags if os.name == "nt" else 0,
+        )
+    created = time.time()
+    with suppress(Exception):
+        created = float(psutil.Process(proc.pid).create_time())
+    return proc.pid, created
+
+
+def _stop_windows_service_process(pid: int | None, expected_created: float | None) -> bool:
+    if not _pid_alive_matching(pid, expected_created):
+        return False
+    assert pid is not None
+    try:
+        proc = psutil.Process(pid)
+        children = proc.children(recursive=True)
+        for ch in children:
+            with suppress(psutil.Error):
+                ch.terminate()
+        with suppress(psutil.Error):
+            proc.terminate()
+        _, alive = psutil.wait_procs([*children, proc], timeout=2.5)
+        for p in alive:
+            with suppress(psutil.Error):
+                p.kill()
+        return True
+    except psutil.Error:
+        return False
 
 
 def linux_systemd_unit_name(name: str) -> str:
@@ -225,12 +281,13 @@ def render_linux_systemd_unit(*, name: str, argv: list[str], log_path: Path) -> 
 
 
 def _default_run_cmd(argv: list[str], *, timeout: float = 20.0) -> tuple[int, str, str]:
+    enc = locale.getpreferredencoding(False) if os.name == "nt" else "utf-8"
     proc = subprocess.run(
         argv,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding=enc,
         errors="replace",
         timeout=timeout,
         creationflags=_WIN_NO_WINDOW,
@@ -299,10 +356,11 @@ def build_autostart_plan(
         artifact_content = render_macos_launchagent_plist(name=eff_name, argv=argv, log_path=log_path)
         manager = "launchd"
     elif plat == "windows":
-        service_id = windows_task_name(eff_name)
-        artifact_path = None
-        artifact_content = render_windows_task_xml(name=eff_name, argv=argv)
-        manager = "task-scheduler"
+        service_id = windows_run_value_name(eff_name)
+        artifact_path = f"HKCU\\{WINDOWS_RUN_REG_PATH}\\{service_id}"
+        win_cmd = render_windows_run_command(argv=argv)
+        artifact_content = render_windows_reg_preview(name=eff_name, command=win_cmd)
+        manager = "hkcu-run"
     else:
         service_id = linux_systemd_unit_name(eff_name)
         artifact_path = str(linux_systemd_unit_path(eff_name, home=home))
@@ -343,6 +401,7 @@ def build_autostart_plan(
         "artifactPath": artifact_path,
         "specPath": str(_autostart_spec_path(state_dir, eff_name)),
         "logPath": str(log_path),
+        "argv": argv,
         "spec": spec,
         "artifactContent": artifact_content,
     }
@@ -375,6 +434,8 @@ def install_tunnel_autostart(
     interactive_tty: bool | None = None,
     confirm_fn=None,
     run_cmd_fn=_default_run_cmd,
+    winreg_set_fn=_winreg_set_run_value,
+    win_spawn_fn=_spawn_windows_service_process,
 ) -> dict[str, Any]:
     """Preview or install a user-level OS autostart service for a reverse tunnel."""
     plan = build_autostart_plan(
@@ -479,27 +540,25 @@ def install_tunnel_autostart(
             activated = True
 
     elif plat == "windows":
-        tmp_dir = private_dir(tunnels_dir(state_dir))
-        tmp_xml = tmp_dir / f".autostart-{eff_name}.xml"
-        tmp_xml.write_bytes(plan["artifactContent"].encode("utf-16"))
+        win_cmd = render_windows_run_command(argv=plan["argv"])
         try:
-            rc, out, err = run_cmd_fn(["schtasks", "/Create", "/TN", service_id, "/XML", str(tmp_xml), "/F"])
-            if rc != 0:
-                raise TunnelUsageError(
-                    f"Windows Task Scheduler registration failed (rc={rc}): {(err or out).strip()}",
-                    remediation="Ensure Task Scheduler service is running and you have permission to create user tasks.",
-                    error_code="autostart_install_failed",
-                )
-            activated = True
-            if start_now:
-                rc_run, out_run, err_run = run_cmd_fn(["schtasks", "/Run", "/TN", service_id])
-                if rc_run == 0:
-                    started = True
-                else:
-                    warnings.append(f"Task registered, but immediate /Run returned rc={rc_run}: {(err_run or out_run).strip()}")
-        finally:
-            with suppress(OSError):
-                tmp_xml.unlink(missing_ok=True)
+            winreg_set_fn(service_id, win_cmd)
+        except OSError as exc:
+            raise TunnelUsageError(
+                f"Failed to register Windows HKCU Run entry '{service_id}': {exc}",
+                error_code="autostart_install_failed",
+            ) from exc
+        activated = True
+        if start_now:
+            # Stop any previously spawned Windows service PID for this name before launching fresh
+            prev = read_json(_autostart_spec_path(state_dir, eff_name))
+            if isinstance(prev, dict):
+                _stop_windows_service_process(prev.get("servicePid"), prev.get("serviceCreated"))
+            spid, screated = win_spawn_fn(plan["argv"], Path(plan["logPath"]))
+            spec_record["servicePid"] = spid
+            spec_record["serviceCreated"] = screated
+            atomic_json(_autostart_spec_path(state_dir, eff_name), spec_record)
+            started = True
 
     else:
         unit_path = Path(plan["artifactPath"])
@@ -552,6 +611,7 @@ async def uninstall_tunnel_autostart(
     platform_override: str | None = None,
     home: Path | None = None,
     run_cmd_fn=_default_run_cmd,
+    winreg_delete_fn=_winreg_delete_run_value,
     bridge_rpc_fn=None,
 ) -> dict[str, Any]:
     """Stop & completely remove a user-level OS autostart service and tear down its live tunnel."""
@@ -575,13 +635,10 @@ async def uninstall_tunnel_autostart(
             plist_path.unlink()
             removed_service = True
     elif plat == "windows":
-        service_id = windows_task_name(eff_name)
-        run_cmd_fn(["schtasks", "/End", "/TN", service_id])
-        rc_del, out_del, err_del = run_cmd_fn(["schtasks", "/Delete", "/TN", service_id, "/F"])
-        if rc_del == 0:
-            removed_service = True
-        elif "cannot find" not in (err_del + out_del).lower() and "系统找不到" not in (err_del + out_del):
-            warnings.append(f"schtasks /Delete returned rc={rc_del}: {(err_del or out_del).strip()}")
+        service_id = windows_run_value_name(eff_name)
+        if isinstance(spec, dict):
+            _stop_windows_service_process(spec.get("servicePid"), spec.get("serviceCreated"))
+        removed_service = bool(winreg_delete_fn(service_id))
     else:
         service_id = linux_systemd_unit_name(eff_name)
         unit_path = linux_systemd_unit_path(eff_name, home=home)
@@ -627,7 +684,13 @@ async def uninstall_tunnel_autostart(
 
 
 def _probe_os_service(
-    plat: str, service_id: str, artifact_path: str | None, *, run_cmd_fn=_default_run_cmd
+    plat: str,
+    service_id: str,
+    artifact_path: str | None,
+    *,
+    spec: dict[str, Any] | None = None,
+    run_cmd_fn=_default_run_cmd,
+    winreg_get_fn=_winreg_get_run_value,
 ) -> dict[str, Any]:
     if plat == "macos":
         exists = bool(artifact_path and Path(artifact_path).is_file())
@@ -635,11 +698,11 @@ def _probe_os_service(
         rc, out, _ = run_cmd_fn(["launchctl", "print", f"gui/{uid}/{service_id}"])
         return {"installed": exists, "active": rc == 0 and "state = running" in out.lower()}
     if plat == "windows":
-        rc, out, _ = run_cmd_fn(["schtasks", "/Query", "/TN", service_id, "/FO", "LIST", "/V"])
-        if rc != 0:
-            return {"installed": False, "active": False}
-        low = out.lower()
-        return {"installed": True, "active": ("running" in low) or ("正在运行" in out)}
+        reg_val = winreg_get_fn(service_id)
+        svc_alive = _pid_alive_matching(
+            (spec or {}).get("servicePid"), (spec or {}).get("serviceCreated")
+        )
+        return {"installed": reg_val is not None, "active": svc_alive}
     exists = bool(artifact_path and Path(artifact_path).is_file())
     rc, out, _ = run_cmd_fn(["systemctl", "--user", "is-active", service_id])
     return {"installed": exists, "active": rc == 0 and out.strip() == "active"}
@@ -652,6 +715,7 @@ def autostart_status(
     platform_override: str | None = None,
     home: Path | None = None,
     run_cmd_fn=_default_run_cmd,
+    winreg_get_fn=_winreg_get_run_value,
 ) -> dict[str, Any]:
     root = tunnels_dir(state_dir)
     specs: list[dict[str, Any]] = []
@@ -665,14 +729,14 @@ def autostart_status(
             sid = (
                 macos_launchagent_label(eff_name)
                 if plat == "macos"
-                else (windows_task_name(eff_name) if plat == "windows" else linux_systemd_unit_name(eff_name))
+                else (windows_run_value_name(eff_name) if plat == "windows" else linux_systemd_unit_name(eff_name))
             )
             art = (
                 str(macos_launchagent_path(eff_name, home=home))
                 if plat == "macos"
-                else (None if plat == "windows" else str(linux_systemd_unit_path(eff_name, home=home)))
+                else (f"HKCU\\{WINDOWS_RUN_REG_PATH}\\{sid}" if plat == "windows" else str(linux_systemd_unit_path(eff_name, home=home)))
             )
-            os_state = _probe_os_service(plat, sid, art, run_cmd_fn=run_cmd_fn)
+            os_state = _probe_os_service(plat, sid, art, run_cmd_fn=run_cmd_fn, winreg_get_fn=winreg_get_fn)
             return {
                 "name": eff_name,
                 "platform": plat,
@@ -691,7 +755,9 @@ def autostart_status(
     for spec in specs:
         plat = detect_autostart_platform(platform_override or spec.get("platform"))
         sid = spec["serviceId"]
-        os_state = _probe_os_service(plat, sid, spec.get("artifactPath"), run_cmd_fn=run_cmd_fn)
+        os_state = _probe_os_service(
+            plat, sid, spec.get("artifactPath"), spec=spec, run_cmd_fn=run_cmd_fn, winreg_get_fn=winreg_get_fn
+        )
         row = {
             "name": spec["name"],
             "bridge": spec["bridge"],

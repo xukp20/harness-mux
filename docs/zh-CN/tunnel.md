@@ -70,7 +70,7 @@ hmux tunnel down --all
 `hmux tunnel` 默认保持纯按需模式（零开机自启服务）。如果你希望 macOS、Windows 或 Linux 工作站在登录后自动拉起回环反向隧道，并在合盖休眠唤醒、Wi-Fi 切换或桥接重启后自动重连（无需 root / 管理员权限），可显式启用 `hmux tunnel autostart`：
 
 - **macOS**：用户级 `launchd` LaunchAgent（`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`）
-- **Windows**：用户级计划任务（`\HarnessMux\Tunnel-<name>`，`LeastPrivilege`、`Hidden=true`、`pythonw.exe` 零弹窗、电池供电不中断）
+- **Windows**：用户级注册表自启项（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HarnessMuxTunnel-<name>`，无需管理员权限、`pythonw.exe` 零弹窗）
 - **Linux**：用户级 `systemd --user` 服务（`~/.config/systemd/user/hmux-tunnel-<name>.service`）
 
 ```bash

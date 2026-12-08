@@ -70,7 +70,7 @@ If the bridge is unreachable during `tunnel down`, `hmux` stops the local tunnel
 By default, `hmux tunnel` stays strictly on-demand (zero background OS services). If you want a workstation (macOS, Windows, or Linux) to automatically reconnect its loopback reverse tunnel at login and recover across sleep/wake or Wi-Fi changes without root/Administrator elevation, you can opt in via `hmux tunnel autostart`:
 
 - **macOS**: user-level `launchd` LaunchAgent (`~/Library/LaunchAgents/io.harness-mux.tunnel.<name>.plist`)
-- **Windows**: user-level Task Scheduler task (`\HarnessMux\Tunnel-<name>`, `LeastPrivilege`, `Hidden=true`, `pythonw.exe` zero-popup, battery-safe)
+- **Windows**: user-level `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry (`HarnessMuxTunnel-<name>`, zero Administrator rights required, `pythonw.exe` zero-popup)
 - **Linux**: user-level `systemd --user` service (`~/.config/systemd/user/hmux-tunnel-<name>.service`)
 
 ```bash
