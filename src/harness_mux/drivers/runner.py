@@ -478,6 +478,51 @@ def spawn_detached_turn(
     }
 
 
+_GENERIC_ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
+_GENERIC_TEXT_KEYS = ("response", "result", "text", "text_delta", "delta", "output")
+
+
+def _extract_generic_json_fallback(raw_line: str) -> tuple[str | None, str | None, bool]:
+    """Shallow (depth <= 2) schema-drift fallback for unrecognized JSON frames.
+
+    Returns `(native_session_id, fallback_text, is_json)`.
+    Never depends on volatile internal event names or tool schemas.
+    """
+    try:
+        obj = json.loads(raw_line)
+    except json.JSONDecodeError:
+        return (None, None, False)
+    if not isinstance(obj, dict):
+        return (None, None, True)
+
+    found_id: str | None = None
+    found_text: str | None = None
+
+    def _scan(mapping: dict[str, Any], depth: int) -> None:
+        nonlocal found_id, found_text
+        role = str(mapping.get("role") or mapping.get("step_type") or "").lower()
+        is_user_frame = role in {"user", "user_input", "system"}
+        if found_id is None:
+            for k in _GENERIC_ID_KEYS:
+                val = mapping.get(k)
+                if isinstance(val, str) and val.strip():
+                    found_id = val.strip()
+                    break
+        if found_text is None and not is_user_frame:
+            for k in _GENERIC_TEXT_KEYS:
+                val = mapping.get(k)
+                if isinstance(val, str) and val.strip():
+                    found_text = val
+                    break
+        if depth < 2 and (found_id is None or found_text is None):
+            for v in mapping.values():
+                if isinstance(v, dict):
+                    _scan(v, depth + 1)
+
+    _scan(obj, 0)
+    return (found_id, found_text, True)
+
+
 def _parse_frame_for_harness(harness: str, raw_line: str) -> dict[str, Any] | None:
     """Delegate frame parsing to the matching driver's static parser."""
     from .registry import parse_harness_frame
@@ -557,6 +602,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     final_status = "failed"
     final_error: str | None = None
     last_text_chunks: list[str] = []
+    fallback_json_texts: list[str] = []
+    raw_plain_lines: list[str] = []
+    raw_plain_bytes = 0
     final_result_text: str | None = None
     discovered_native_id: str | None = spec.get("nativeSessionId")
     exit_code: int | None = None
@@ -662,6 +710,15 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                     continue
                 parsed = _parse_frame_for_harness(harness, line)
                 if not parsed:
+                    fb_id, fb_text, is_json = _extract_generic_json_fallback(line)
+                    if fb_id and not discovered_native_id:
+                        discovered_native_id = fb_id
+                        store.update_session(harness, session_id, {"nativeSessionId": discovered_native_id})
+                    if fb_text:
+                        fallback_json_texts.append(fb_text)
+                    elif not is_json and raw_plain_bytes < 8192:
+                        raw_plain_lines.append(line)
+                        raw_plain_bytes += len(line.encode("utf-8", errors="ignore"))
                     continue
                 if parsed.get("nativeSessionId") and not discovered_native_id:
                     discovered_native_id = str(parsed["nativeSessionId"])
@@ -731,7 +788,14 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     if cur.get("status") == "interrupted":
         final_status = "interrupted"
 
+    schema_fallback = False
     preview_text = (final_result_text or "\n".join(ch for ch in last_text_chunks if ch)).strip()
+    if not preview_text and fallback_json_texts:
+        preview_text = "\n".join(ch for ch in fallback_json_texts if ch).strip()
+        schema_fallback = bool(preview_text)
+    if not preview_text and raw_plain_lines:
+        preview_text = "\n".join(raw_plain_lines).strip()
+        schema_fallback = bool(preview_text)
     preview = preview_text[-2000:] if preview_text else None
     store.update_session(
         harness,
@@ -748,6 +812,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             "lastExitCode": exit_code,
             "lastError": final_error,
             **({"lastAssistantPreview": preview} if preview else {}),
+            **({"schemaFallback": True} if schema_fallback else {}),
         },
     )
 
@@ -775,6 +840,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 "text": preview_text or None,
                 "summary": (preview_text[:200] if preview_text else (final_error or f"Turn {turn_id} {final_status}")),
                 **({"error": final_error} if final_error else {}),
+                **({"schemaFallback": True} if schema_fallback else {}),
             },
         )
 

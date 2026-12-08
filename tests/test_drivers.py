@@ -66,11 +66,16 @@ def _write_mock_pi(path: Path) -> Path:
         """import json, sys
 args = sys.argv[1:]
 prompt = sys.stdin.read()
-sid = args[args.index("--session-id") + 1] if "--session-id" in args else "pi-fallback"
+fork_src = args[args.index("--fork") + 1] if "--fork" in args else None
+if "--session" in args:
+    sid = args[args.index("--session") + 1]
+elif fork_src:
+    sid = f"{fork_src}-fork"
+else:
+    sid = "pi-native-001"
 provider = args[args.index("--provider") + 1] if "--provider" in args else None
 model = args[args.index("--model") + 1] if "--model" in args else None
 thinking = args[args.index("--thinking") + 1] if "--thinking" in args else None
-fork_src = args[args.index("--fork") + 1] if "--fork" in args else None
 print(json.dumps({"type": "session", "id": sid}), flush=True)
 payload = json.dumps({"echo": prompt, "provider": provider, "model": model, "thinking": thinking, "fork": fork_src}, ensure_ascii=False)
 print(json.dumps({"type": "message_end", "sessionId": sid, "message": {"role": "assistant", "content": [{"type": "text", "text": payload}]}}), flush=True)
@@ -449,3 +454,41 @@ def test_three_state_receipts_and_gc_retention(tmp_path: Path):
     # Rotated session logs & old stderr cleaned while session.json preserved!
     assert res["sessionLogsRemoved"] >= 2
     assert (sdir / "session.json").exists()
+
+
+def test_schema_drift_fallback_recovers_future_json_and_plain_text(tmp_path: Path):
+    """Future unknown CLI JSON schema or plain-text stdout must never silently lose ID or response."""
+    state_dir = tmp_path / "state"
+    future_json_bin = tmp_path / "mock_future_agy.py"
+    future_json_bin.write_text(
+        """import json
+print(json.dumps({"future_envelope_v99": {"conversation_id": "future-conv-999", "response": "FUTURE_SCHEMA_OK"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    plain_bin = tmp_path / "mock_plain_dsh.py"
+    plain_bin.write_text(
+        """import sys
+_ = sys.stdin.read()
+print("PLAIN_TEXT_FALLBACK_OK", flush=True)
+""",
+        encoding="utf-8",
+    )
+    reg = DriverRegistry(
+        state_dir,
+        drivers_config={
+            "agy": {"binary": str(future_json_bin)},
+            "dsh": {"binary": str(plain_bin)},
+        },
+    )
+    r_json = asyncio.run(reg.get("agy").create(message="hi", wait=True, timeout=20.0))
+    assert r_json["status"] == "completed"
+    assert r_json["nativeSessionId"] == "future-conv-999"
+    assert r_json["lastAssistantPreview"] == "FUTURE_SCHEMA_OK"
+    assert reg.store.read_session("agy", r_json["sessionId"]).get("schemaFallback") is True
+
+    r_plain = asyncio.run(reg.get("dsh").create(message="hi", wait=True, timeout=20.0))
+    assert r_plain["status"] == "completed"
+    assert r_plain["lastAssistantPreview"] == "PLAIN_TEXT_FALLBACK_OK"
+    assert reg.store.read_session("dsh", r_plain["sessionId"]).get("schemaFallback") is True
+

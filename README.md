@@ -47,14 +47,16 @@
   <img src="assets/diagrams/en/supported-harnesses.png" alt="Supported Agent Harnesses: Codex, Claude Code, Gemini/AGY, DSH, Pi, and Shell/CI" width="100%" />
 </p>
 
-| Harness | Layer 2 Bus (`mail` / `inbox`) | Live Wakeup & Integration | Setup Guide |
-| --- | --- | --- | --- |
-| **Codex** | Full (`agent-mailbox`) | Native background shell + Layer 1 multi-provider RPC | [docs/harnesses/codex.md](docs/harnesses/codex.md) |
-| **Claude Code** | Full (`agent-mailbox`) | Built-in background Bash tool + external Codex control | [docs/harnesses/claude.md](docs/harnesses/claude.md) |
-| **Gemini / AGY** | Full (`agent-mailbox`) | Built-in async command + external Codex control | [docs/harnesses/gemini.md](docs/harnesses/gemini.md) |
-| **DSH** | Full (`agent-mailbox`) | Built-in background bash + `--add-dir` sandbox whitelist | [docs/harnesses/dsh.md](docs/harnesses/dsh.md) |
-| **Pi** | Full (`agent-mailbox`) | Optional `npm:pi-async@0.5.4` extension for idle wakeups | [docs/harnesses/pi.md](docs/harnesses/pi.md) |
-| **Shell / CI / Custom** | Full (`hmux` CLI) | Blocking `hmux wait --inbox` + pluggable harness adapters | [docs/harnesses/README.md](docs/harnesses/README.md) |
+| Harness | Layer 2 Bus (`mail` / `inbox`) | Live Wakeup & Integration | Verified CLI Versions (Ref) | Setup Guide |
+| --- | --- | --- | --- | --- |
+| **Codex** | Full (`agent-mailbox`) | Native background shell + Layer 1 multi-provider RPC | `0.162.0` – `0.174.0` (Win/Linux/macOS) | [docs/harnesses/codex.md](docs/harnesses/codex.md) |
+| **Claude Code** | Full (`agent-mailbox`) | Built-in background Bash tool + Layer 1 detached driver | `2.1.337` – `2.1.339` (Win/Linux/macOS) | [docs/harnesses/claude.md](docs/harnesses/claude.md) |
+| **Gemini / AGY** | Full (`agent-mailbox`) | Built-in async command + Layer 1 detached `agy` driver | `agy 1.5.26` (Win/Linux/macOS) | [docs/harnesses/gemini.md](docs/harnesses/gemini.md) |
+| **DSH** | Full (`agent-mailbox`) | Built-in background bash + `--add-dir` sandbox + Layer 1 driver | `0.2.2-rc.5` (Win/Linux/macOS) | [docs/harnesses/dsh.md](docs/harnesses/dsh.md) |
+| **Pi** | Full (`agent-mailbox`) | Optional `npm:pi-async@0.5.4` + Layer 1 multi-provider driver | `0.73.0`, `1.8.0` (Win/Linux/macOS) | [docs/harnesses/pi.md](docs/harnesses/pi.md) |
+| **Shell / CI / Custom** | Full (`hmux` CLI) | Blocking `hmux wait --inbox` + pluggable harness adapters | Any POSIX / PowerShell | [docs/harnesses/README.md](docs/harnesses/README.md) |
+
+> *Verified CLI Versions are live-tested reference baselines, not hard version locks. Layer 2 (`mail` / `inbox` / `wait --inbox`) has zero harness-protocol coupling, and Layer 1 detached drivers include shallow generic JSON + raw stdout fallback (`schemaFallback`) to remain resilient across upstream CLI updates.*
 
 Run `hmux harness list --format text` or `hmux harness doctor --format text` for a read-only check across all five harnesses, and `hmux harness setup <name>` to preview guided setup with automatic backup and `--revert` rollback.
 

@@ -54,7 +54,9 @@ class PiDriver(DetachedCliDriver):
         return str((Path.home() / ".pi").resolve())
 
     def initial_native_session_id(self, session_id: str) -> str | None:
-        return str(uuid.uuid4())
+        # Omit --session on first turn so Pi (both 0.73.x and 1.8.x) mints its own session UUID
+        # and emits it in {"type":"session","id":"..."}.
+        return None
 
     def build_cli_args(
         self,
@@ -70,8 +72,9 @@ class PiDriver(DetachedCliDriver):
         args = ["-p", "--mode", "json"]
         if fork_from_native_id:
             args.extend(["--fork", fork_from_native_id])
-        if session.get("nativeSessionId"):
-            args.extend(["--session-id", str(session["nativeSessionId"])])
+        elif not is_first_turn and session.get("nativeSessionId"):
+            # `--session <id>` works across both Pi 0.73.x and Pi 1.8.x (unlike newer-only `--session-id`).
+            args.extend(["--session", str(session["nativeSessionId"])])
         if provider:
             args.extend(["--provider", provider])
         if model:

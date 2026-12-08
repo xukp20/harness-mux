@@ -15,13 +15,15 @@
 
 ## 驱动能力矩阵
 
-| Harness | 传输方式 | `create` / `send` / `read` / `status` / `interrupt` | `fork` | `--provider` | `--effort` | `--permission-mode` | 二进制环境变量 / 配置覆盖 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `codex` | `app-server`（SSOT） | 支持 | 支持 | 支持 | 支持 | 不支持 | `--binary` / `drivers.codex.binary` |
-| `claude` | 独立 CLI（`-p --output-format stream-json`） | 支持 | 支持（`--fork-session`） | 不支持 | 不支持 | 支持 | `HMUX_CLAUDE_BINARY` / `drivers.claude.binary` |
-| `pi` | 独立 CLI（`-p --mode json --session-id`） | 支持 | 支持（`--fork`） | 支持 | 支持（`--thinking`） | 不支持 | `HMUX_PI_BINARY` / `drivers.pi.binary` |
-| `agy`（别名 `gemini`） | 独立 CLI（`--output-format stream-json -p`） | 支持 | 不支持 | 不支持 | 支持 | 支持（`--mode`） | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
-| `dsh` | 独立 CLI（`--profile headless --json -`） | 支持 | 不支持 | 不支持 | 不支持 | 支持 | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+| Harness | 传输方式 | `create` / `send` / `read` / `status` / `interrupt` | `fork` | `--provider` | `--effort` | `--permission-mode` | 已实测版本参考 | 二进制环境变量 / 配置覆盖 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| `codex` | `app-server`（SSOT） | 支持 | 支持 | 支持 | 支持 | 不支持 | `0.162.0` – `0.174.0` | `--binary` / `drivers.codex.binary` |
+| `claude` | 独立 CLI（`-p --output-format stream-json`） | 支持 | 支持（`--fork-session`） | 不支持 | 不支持 | 支持 | `2.1.337` – `2.1.339` | `HMUX_CLAUDE_BINARY` / `drivers.claude.binary` |
+| `pi` | 独立 CLI（`-p --mode json --session`） | 支持 | 支持（`--fork`） | 支持 | 支持（`--thinking`） | 不支持 | `0.73.0`、`1.8.0` | `HMUX_PI_BINARY` / `drivers.pi.binary` |
+| `agy`（别名 `gemini`） | 独立 CLI（`--output-format stream-json -p`） | 支持 | 不支持 | 不支持 | 支持 | 支持（`--mode`） | `1.5.26` | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
+| `dsh` | 独立 CLI（`--profile headless --json -`） | 支持 | 不支持 | 不支持 | 不支持 | 支持 | `0.2.2-rc.5` | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+
+> **跨版本抗漂移机制**：独立 CLI 驱动只依赖 4 个最小稳定信号（进程退出码、会话 ID、回复文本、终态错误/权限状态），并内置浅层通用 JSON 提取与有界纯文本 stdout 兜底（`schemaFallback: true`），即使上游 CLI 升级改动事件结构也不会静默丢输出。
 
 > 缺失隔离与快速失败：`hmux harness doctor`、`hmux node inventory` 与 `hmux list --harness all` 独立探测各 harness，某个 CLI 缺失绝不影响其余 harness。显式指定未安装的 `--harness <name>` 会以退出码 `2` 快速失败（`HarnessNotInstalledError`）；调用某驱动不支持的能力（如在 `claude` 传 `--provider` 或对 `agy`/`dsh` 执行 `fork`）会以退出码 `2` 快速失败（`UnsupportedCapabilityError`）。
 

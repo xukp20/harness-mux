@@ -15,13 +15,15 @@ Starting in `v0.8.0`, `hmux` treats every supported CLI agent runtime (`codex`, 
 
 ## Driver Capability Matrix
 
-| Harness | Transport | `create` / `send` / `read` / `status` / `interrupt` | `fork` | `--provider` | `--effort` | `--permission-mode` | Binary Env / Config Override |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `codex` | `app-server` (SSOT) | Yes | Yes | Yes | Yes | No | `--binary` / `drivers.codex.binary` |
-| `claude` | detached CLI (`-p --output-format stream-json`) | Yes | Yes (`--fork-session`) | No | No | Yes | `HMUX_CLAUDE_BINARY` / `drivers.claude.binary` |
-| `pi` | detached CLI (`-p --mode json --session-id`) | Yes | Yes (`--fork`) | Yes | Yes (`--thinking`) | No | `HMUX_PI_BINARY` / `drivers.pi.binary` |
-| `agy` (`gemini` alias) | detached CLI (`--output-format stream-json -p`) | Yes | No | No | Yes | Yes (`--mode`) | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
-| `dsh` | detached CLI (`--profile headless --json -`) | Yes | No | No | No | Yes | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+| Harness | Transport | `create` / `send` / `read` / `status` / `interrupt` | `fork` | `--provider` | `--effort` | `--permission-mode` | Verified Versions (Ref) | Binary Env / Config Override |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| `codex` | `app-server` (SSOT) | Yes | Yes | Yes | Yes | No | `0.162.0` – `0.174.0` | `--binary` / `drivers.codex.binary` |
+| `claude` | detached CLI (`-p --output-format stream-json`) | Yes | Yes (`--fork-session`) | No | No | Yes | `2.1.337` – `2.1.339` | `HMUX_CLAUDE_BINARY` / `drivers.claude.binary` |
+| `pi` | detached CLI (`-p --mode json --session`) | Yes | Yes (`--fork`) | Yes | Yes (`--thinking`) | No | `0.73.0`, `1.8.0` | `HMUX_PI_BINARY` / `drivers.pi.binary` |
+| `agy` (`gemini` alias) | detached CLI (`--output-format stream-json -p`) | Yes | No | No | Yes | Yes (`--mode`) | `1.5.26` | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
+| `dsh` | detached CLI (`--profile headless --json -`) | Yes | No | No | No | Yes | `0.2.2-rc.5` | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+
+> **Resilience across upstream CLI versions**: Detached drivers only rely on 4 minimal signals (OS exit code, session/conversation ID, assistant text, and terminal error/permission state) and include a shallow generic JSON + bounded plain-text stdout fallback (`schemaFallback: true`) so future CLI format updates never silently drop output.
 
 > Missing-harness isolation: `hmux harness doctor`, `hmux node inventory`, and `hmux list --harness all` probe each harness independently without failing if another binary is missing. Explicitly targeting an uninstalled harness (`--harness <name>`) fails fast with exit code `2` (`HarnessNotInstalledError`); requesting an unsupported capability (such as `--provider` on `claude` or `fork` on `agy`/`dsh`) fails fast with exit code `2` (`UnsupportedCapabilityError`).
 

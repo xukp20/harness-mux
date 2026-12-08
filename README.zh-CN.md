@@ -47,14 +47,16 @@
   <img src="assets/diagrams/zh-CN/supported-harnesses.png" alt="已接入的 Agent Harness 列表：Codex、Claude Code、Gemini/AGY、DSH、Pi 与本地脚本" width="100%" />
 </p>
 
-| Harness | Layer 2 总线（`mail` / `inbox`） | 实时唤醒与集成方式 | 独立配置手册 |
-| --- | --- | --- | --- |
-| **Codex** | 完整支持（`agent-mailbox`） | 原生后台 shell + Layer 1 多 Provider RPC | [docs/zh-CN/harnesses/codex.md](docs/zh-CN/harnesses/codex.md) |
-| **Claude Code** | 完整支持（`agent-mailbox`） | 内置后台 Bash 工具 + 外部直驱 Codex | [docs/zh-CN/harnesses/claude.md](docs/zh-CN/harnesses/claude.md) |
-| **Gemini / AGY** | 完整支持（`agent-mailbox`） | 内置异步后台命令 + 外部直驱 Codex | [docs/zh-CN/harnesses/gemini.md](docs/zh-CN/harnesses/gemini.md) |
-| **DSH** | 完整支持（`agent-mailbox`） | 内置后台 bash + `--add-dir` 沙箱白名单 | [docs/zh-CN/harnesses/dsh.md](docs/zh-CN/harnesses/dsh.md) |
-| **Pi** | 完整支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` 扩展实现空闲唤醒 | [docs/zh-CN/harnesses/pi.md](docs/zh-CN/harnesses/pi.md) |
-| **Shell / CI / 自定义** | 完整支持（`hmux` CLI） | 阻塞式 `hmux wait --inbox` + 插件式 Adapter | [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md) |
+| Harness | Layer 2 总线（`mail` / `inbox`） | 实时唤醒与集成方式 | 已实测版本参考 | 独立配置手册 |
+| --- | --- | --- | --- | --- |
+| **Codex** | 完整支持（`agent-mailbox`） | 原生后台 shell + Layer 1 多 Provider RPC | `0.162.0` – `0.174.0`（Win/Linux/macOS） | [docs/zh-CN/harnesses/codex.md](docs/zh-CN/harnesses/codex.md) |
+| **Claude Code** | 完整支持（`agent-mailbox`） | 内置后台 Bash 工具 + Layer 1 独立驱动 | `2.1.337` – `2.1.339`（Win/Linux/macOS） | [docs/zh-CN/harnesses/claude.md](docs/zh-CN/harnesses/claude.md) |
+| **Gemini / AGY** | 完整支持（`agent-mailbox`） | 内置异步后台命令 + Layer 1 独立 `agy` 驱动 | `agy 1.5.26`（Win/Linux/macOS） | [docs/zh-CN/harnesses/gemini.md](docs/zh-CN/harnesses/gemini.md) |
+| **DSH** | 完整支持（`agent-mailbox`） | 内置后台 bash + `--add-dir` 沙箱 + Layer 1 驱动 | `0.2.2-rc.5`（Win/Linux/macOS） | [docs/zh-CN/harnesses/dsh.md](docs/zh-CN/harnesses/dsh.md) |
+| **Pi** | 完整支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` + Layer 1 多 Provider 驱动 | `0.73.0`、`1.8.0`（Win/Linux/macOS） | [docs/zh-CN/harnesses/pi.md](docs/zh-CN/harnesses/pi.md) |
+| **Shell / CI / 自定义** | 完整支持（`hmux` CLI） | 阻塞式 `hmux wait --inbox` + 插件式 Adapter | 任意 POSIX / PowerShell | [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md) |
+
+> *“已实测版本参考”仅记录三端实机验证通过的基线版本，并非硬性版本锁。Layer 2（`mail` / `inbox` / `wait --inbox`）与各 Harness 协议完全解耦；Layer 1 独立驱动仅提取极简稳定信号，并内置浅层通用 JSON + 原始 stdout 兜底（`schemaFallback`），可平滑应对上游 CLI 版本演进。*
 
 执行 `hmux harness list --format text` 或 `hmux harness doctor --format text` 即可对五端进行**纯只读体检**；执行 `hmux harness setup <name>` 可预览变更，显式确认后带时间戳备份写入并随时支持 `--revert` 回滚。
 
