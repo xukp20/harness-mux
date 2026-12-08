@@ -1025,11 +1025,11 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         return await transport.call(command, rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
     if command == "read":
-        rpc_args = {"thread": args.thread, "name": args.name, "provider": args.provider}
+        rpc_args = {"thread": args.thread or getattr(args, "session", None), "name": args.name, "provider": args.provider}
         return await transport.call("read", rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
     if command == "interrupt":
-        rpc_args = {"thread": args.thread, "name": args.name, "provider": args.provider, "turn": args.turn}
+        rpc_args = {"thread": args.thread or getattr(args, "session", None), "name": args.name, "provider": args.provider, "turn": args.turn}
         return await transport.call(
             "interrupt", rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=45.0,
@@ -1043,7 +1043,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             )
         rpc_args: dict = {
             "provider": getattr(args, "provider", None),
-            "thread": getattr(args, "thread", None),
+            "thread": getattr(args, "thread", None) or getattr(args, "session", None),
             "name": getattr(args, "name", None),
             "title": getattr(args, "title", None),
             "cwd": getattr(args, "cwd", None),
@@ -1199,7 +1199,15 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     if command == "_driver-run":
         return run_driver_worker(args.path)
     if command == "rpc":
-        raise SystemExit(await run_rpc_stdio())
+        rpc_defaults = {
+            "home": args.home,
+            "binary": args.binary,
+            "appSocket": args.app_socket,
+            "configFile": args.config_file,
+            "stateDir": getattr(args, "state_dir", None),
+            "busDir": getattr(args, "bus_dir", None),
+        }
+        raise SystemExit(await run_rpc_stdio(defaults=rpc_defaults))
     if command == "tunnel":
         return await _run_tunnel_command(args)
 
@@ -1770,11 +1778,12 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             doorbell_mode=args.doorbell,
         )
     source = None
+    codex_thread = getattr(args, "thread", None) or getattr(args, "session", None)
     if command == "fork":
-        source = await tasks.resolve(args.thread, args.name, ensure_catalog=True)
+        source = await tasks.resolve(codex_thread, args.name, ensure_catalog=True)
     elif command != "create":
         row = await tasks.resolve(
-            args.thread,
+            codex_thread,
             args.name,
             args.provider,
             ensure_catalog=(command in {"resume", "send"}),

@@ -284,3 +284,55 @@ def test_packaging_manifests_and_skill_footer_links():
             assert rel in wheel_docs, f"Skill link {rel} missing from pyproject.toml"
             assert f'"{rel}"' in install_src, f"Skill link {rel} missing from scripts/install.py"
 
+
+def test_format_inventory_text_handles_dict_harnesses_and_rpc_global_flags(tmp_path: Path):
+    """Regression: format_inventory_text accepts dict harnesses; `hmux --bus-dir ... rpc` honors global CLI flags."""
+    txt = nodes.format_inventory_text({
+        "nodes": [{
+            "node": "win-1",
+            "ok": True,
+            "os": "windows",
+            "version": "0.8.0",
+            "harnesses": {
+                "codex": {"harness": "codex", "installed": True, "capabilities": {"transport": "app-server"}},
+                "dsh": {"harness": "dsh", "installed": False, "capabilities": {"transport": "detached-cli"}},
+            },
+            "driverSessions": [{"sessionId": "s1", "harness": "claude", "status": "completed", "title": "demo"}],
+            "servers": [],
+            "threads": [],
+            "presence": [],
+            "inboxChannels": [],
+            "mailScopes": [],
+        }]
+    })
+    assert "codex(ok,L1)" in txt
+    assert "dsh(missing,L1)" in txt
+    assert "Driver Sessions: 1" in txt
+
+    # Verify global CLI flags flow into `hmux rpc` even when envelope args omit them
+    import subprocess, sys, os
+    state_dir = tmp_path / "iso-state"
+    bus_dir = tmp_path / "iso-bus"
+    cfg_path = tmp_path / "iso-config.json"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HMUX_", "CPR_"))}
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "harness_mux.cli",
+            "--config-file", str(cfg_path),
+            "--state-dir", str(state_dir),
+            "--bus-dir", str(bus_dir),
+            "rpc",
+        ],
+        input=(json.dumps({"protoVersion": 1, "op": "ping", "args": {}}) + "\n").encode("utf-8"),
+        capture_output=True,
+        env=env,
+        timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp["ok"] is True
+    assert Path(resp["result"]["busDir"]).resolve() == bus_dir.resolve()
+    assert Path(resp["result"]["stateDir"]).resolve() == state_dir.resolve()
+
+

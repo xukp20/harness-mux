@@ -351,7 +351,14 @@ class Tasks:
         message_id = message_id or str(uuid.uuid4())
         async with self.connection(row, start=True) as (ep, c):
             await self._resume(c, row)
-            current = (await c.request("thread/read", {"threadId": row["id"], "includeTurns": True}))["thread"]
+            try:
+                current = (await c.request("thread/read", {"threadId": row["id"], "includeTurns": True}))["thread"]
+            except RpcError as err:
+                msg = str(err).lower()
+                if any(tok in msg for tok in ("list_turns", "not materialized", "includeturns")):
+                    current = {"id": row["id"], "turns": []}
+                else:
+                    raise
             active = active_turn(current)
             delivery = "steer" if mode == "followup" and active else mode
             if delivery == "followup":

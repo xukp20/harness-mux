@@ -11,6 +11,16 @@ from .base import DriverCapabilities
 from .detached import DetachedCliDriver
 
 
+_DSH_PERMISSION_MODE_MAP: dict[str, str | None] = {
+    "default": None,  # Omit --permission-mode so DSH uses its configured profile default
+    "plan": "read-only",
+    "accept-edits": "workspace-write",
+    "workspace-write": "workspace-write",
+    "auto": "full-access",
+    "bypass": "full-access",
+}
+
+
 class DshDriver(DetachedCliDriver):
     name = "dsh"
     env_binary_var = "HMUX_DSH_BINARY"
@@ -54,7 +64,9 @@ class DshDriver(DetachedCliDriver):
         return str((Path.home() / ".dsh").resolve())
 
     def initial_native_session_id(self, session_id: str) -> str | None:
-        return str(uuid.uuid4())
+        # DSH rejects unknown --session-id on first turn; omit it so DSH mints a fresh Session ID
+        # and emits it in {"type":"session","sessionId":"session-..."}.
+        return None
 
     def build_cli_args(
         self,
@@ -68,12 +80,12 @@ class DshDriver(DetachedCliDriver):
         permission_mode: str | None = None,
     ) -> list[str]:
         args = ["--profile", "headless", "--json"]
-        if session.get("nativeSessionId"):
+        if not is_first_turn and session.get("nativeSessionId"):
             args.extend(["--session-id", str(session["nativeSessionId"])])
-        if model:
-            args.extend(["--model", model])
         if permission_mode:
-            args.extend(["--permission-mode", permission_mode])
+            mapped = _DSH_PERMISSION_MODE_MAP.get(permission_mode, permission_mode)
+            if mapped:
+                args.extend(["--permission-mode", mapped])
         # Trailing `-` reads binary UTF-8 LF prompt from stdin (strictly isolated from argv).
         args.append("-")
         return args
@@ -124,6 +136,52 @@ class DshDriver(DetachedCliDriver):
                 "nativeSessionId": session_id,
                 "error": err,
                 "summary": err[:200],
+            }
+
+        if ftype == "final":
+            reason = obj.get("reason") if isinstance(obj.get("reason"), dict) else {}
+            rkind = str(reason.get("kind") or "").lower()
+            text = obj.get("text") or obj.get("result") or obj.get("output")
+            if rkind == "error":
+                err_obj = reason.get("error")
+                if isinstance(err_obj, dict):
+                    err = str(err_obj.get("message") or err_obj.get("code") or err_obj)
+                else:
+                    err = str(err_obj or obj.get("error") or "Dsh turn failed")
+                if "permission" in err.lower() or "denied" in err.lower():
+                    return {
+                        "kind": "permission_denied",
+                        "nativeSessionId": session_id,
+                        "error": err,
+                        "summary": err[:200],
+                    }
+                return {
+                    "kind": "turn_failed",
+                    "nativeSessionId": session_id,
+                    "error": err,
+                    "summary": err[:200],
+                }
+            if rkind in {"permission_denied", "denied"}:
+                err = str(reason.get("message") or "Dsh permission denied")
+                return {
+                    "kind": "permission_denied",
+                    "nativeSessionId": session_id,
+                    "error": err,
+                    "summary": err[:200],
+                }
+            if rkind in {"approval_required", "waiting_for_input"}:
+                err = str(reason.get("message") or "Dsh waiting for input")
+                return {
+                    "kind": "waitingForInput",
+                    "nativeSessionId": session_id,
+                    "error": err,
+                    "summary": err[:200],
+                }
+            return {
+                "kind": "turn_completed",
+                "nativeSessionId": session_id,
+                "text": str(text) if text else None,
+                "summary": (str(text).strip()[:200] if text else "Completed"),
             }
 
         if ftype in {"result", "done", "completed"}:

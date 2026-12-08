@@ -93,10 +93,11 @@ prompt = args[p_idx + 1]
 resume_id = args[args.index("--resume") + 1] if "--resume" in args else None
 mode = args[args.index("--mode") + 1] if "--mode" in args else None
 sid = resume_id or "agy-native-99"
-print(json.dumps({"type": "init", "session_id": sid}), flush=True)
 out = json.dumps({"echo": prompt, "resume": resume_id, "mode": mode}, ensure_ascii=False)
-print(json.dumps({"type": "message", "role": "assistant", "session_id": sid, "content": out}), flush=True)
-print(json.dumps({"type": "result", "session_id": sid, "status": "ok", "response": out}), flush=True)
+# Emit real Agy 1.5.26+ {"event": ...} nested stream-json frames!
+print(json.dumps({"event": "init", "conversation_id": sid, "init": {"permission_mode": mode}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": out}}), flush=True)
+print(json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": out}}), flush=True)
 """,
         encoding="utf-8",
     )
@@ -111,11 +112,17 @@ assert "--profile" in args and "headless" in args and "--json" in args and args[
 sys.stderr.write("SOCKS all_proxy=socks5h://127.0.0.1:1080 diagnostic\\n")
 sys.stderr.flush()
 prompt = sys.stdin.read()
-sid = args[args.index("--session-id") + 1] if "--session-id" in args else "dsh-1"
-print(json.dumps({"type": "init", "session_id": sid}), flush=True)
-out = json.dumps({"echo": prompt, "sid": sid}, ensure_ascii=False)
-print(json.dumps({"type": "assistant", "session_id": sid, "text": out}), flush=True)
-print(json.dumps({"type": "result", "session_id": sid, "result": out}), flush=True)
+perm = args[args.index("--permission-mode") + 1] if "--permission-mode" in args else None
+assert perm in (None, "read-only", "workspace-write", "full-access"), f"Unexpected DSH preset: {perm}"
+if "--session-id" in args:
+    sid = args[args.index("--session-id") + 1]
+    assert sid == "session-dsh-real-01", f"First turn must not pass unknown --session-id, got {sid}"
+else:
+    sid = "session-dsh-real-01"
+out = json.dumps({"echo": prompt, "sid": sid, "perm": perm}, ensure_ascii=False)
+# Emit real DSH 0.2.2-rc.5 frames (`session` + `final`)!
+print(json.dumps({"type": "session", "sessionId": sid}), flush=True)
+print(json.dumps({"type": "final", "sessionId": sid, "reason": {"kind": "completed"}, "text": out}), flush=True)
 """,
         encoding="utf-8",
     )
@@ -269,12 +276,28 @@ def test_pi_agy_dsh_drivers_and_capability_guards(tmp_path: Path, monkeypatch):
     with pytest.raises(UnsupportedCapabilityError):
         asyncio.run(reg.get("agy").create(provider="openai", message="nope"))
 
-    # 3. Dsh: binary UTF-8 stdin `-` + stderr isolation; rejects fork
+    # 3. Dsh: first turn omits --session-id & captures sessionId, default permission omits preset, 2nd turn resumes!
     dsh_res = asyncio.run(
-        reg.get("dsh").create(title="dsh-job", message="hello dsh\r\nline2", wait=True, timeout=20.0)
+        reg.get("dsh").create(
+            title="dsh-job",
+            permission_mode="default",
+            message="hello dsh\r\nline2",
+            wait=True,
+            timeout=20.0,
+        )
     )
     assert dsh_res["status"] == "completed"
-    assert json.loads(dsh_res["lastAssistantPreview"])["echo"] == "hello dsh\nline2"
+    assert dsh_res["nativeSessionId"] == "session-dsh-real-01"
+    dsh_p1 = json.loads(dsh_res["lastAssistantPreview"])
+    assert dsh_p1["echo"] == "hello dsh\nline2"
+    assert dsh_p1["perm"] is None
+    dsh_turn2 = asyncio.run(
+        reg.get("dsh").send(dsh_res["sessionId"], "second dsh", permission_mode="accept-edits", wait=True, timeout=20.0)
+    )
+    assert dsh_turn2["status"] == "completed"
+    dsh_p2 = json.loads(dsh_turn2["lastAssistantPreview"])
+    assert dsh_p2["sid"] == "session-dsh-real-01"
+    assert dsh_p2["perm"] == "workspace-write"
     dsh_read = asyncio.run(reg.get("dsh").read(dsh_res["sessionId"]))
     assert "SOCKS all_proxy" in dsh_read.get("stderrTail", "")
     with pytest.raises(UnsupportedCapabilityError):

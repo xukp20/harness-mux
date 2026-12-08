@@ -263,12 +263,14 @@ def format_inventory_text(data: dict[str, Any]) -> str:
             lines.append(f"    - {th.get('id')} [{th.get('modelProvider', '?')}] {title}")
         if len(threads) > 10:
             lines.append(f"    ... (+{len(threads) - 10} more)")
-        harnesses = item.get("harnesses") or []
+        harnesses_raw = item.get("harnesses") or []
+        harnesses = list(harnesses_raw.values()) if isinstance(harnesses_raw, dict) else list(harnesses_raw)
         if harnesses:
             h_summary = ", ".join(
                 f"{h.get('harness')}({'ok' if h.get('installed') else 'missing'}"
-                f"{',L1' if h.get('layer1Supported') else ''})"
+                f"{',L1' if (h.get('layer1Supported') or bool(h.get('capabilities'))) else ''})"
                 for h in harnesses
+                if isinstance(h, dict)
             )
             lines.append(f"  Harnesses: {h_summary}")
         driver_sessions = item.get("driverSessions") or []

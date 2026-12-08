@@ -11,10 +11,13 @@ from .detached import DetachedCliDriver
 
 _AGY_PERMISSION_MODE_MAP = {
     "default": "accept-edits",
+    "accept-edits": "accept-edits",
     "acceptEdits": "accept-edits",
+    "workspace-write": "accept-edits",
     "plan": "plan",
     "auto": "auto",
     "dontAsk": "auto",
+    "bypass": "auto",
     "bypassPermissions": "auto",
 }
 
@@ -98,8 +101,22 @@ class AgyDriver(DetachedCliDriver):
         if not isinstance(obj, dict):
             return None
 
-        session_id = obj.get("session_id") or obj.get("sessionId") or obj.get("conversation_id") or obj.get("conversationId")
-        ftype = obj.get("type")
+        # Real Agy 1.5.26+ emits {"event": "init"|"step_update"|"result"|"error", ...} with nested payloads;
+        # also support flat {"type": ...} frames for backward compatibility.
+        step_update = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else None
+        result_obj = obj.get("result") if isinstance(obj.get("result"), dict) else None
+        init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else None
+
+        session_id = (
+            obj.get("conversation_id")
+            or obj.get("conversationId")
+            or obj.get("session_id")
+            or obj.get("sessionId")
+            or (step_update.get("conversation_id") if step_update else None)
+            or (result_obj.get("conversation_id") if result_obj else None)
+            or (init_obj.get("conversation_id") if init_obj else None)
+        )
+        ftype = obj.get("event") or obj.get("type")
 
         if ftype in {"init", "system", "session"}:
             return {
@@ -107,6 +124,32 @@ class AgyDriver(DetachedCliDriver):
                 "nativeSessionId": session_id,
                 "summary": f"Agy session initialized ({session_id or 'ok'})",
             }
+
+        if ftype == "step_update" and step_update is not None:
+            step_type = str(step_update.get("step_type") or "").lower()
+            state = str(step_update.get("state") or "").upper()
+            delta = step_update.get("text_delta") or step_update.get("text") or step_update.get("content")
+            if state in {"WAITING", "WAITING_FOR_INPUT", "PENDING_APPROVAL"}:
+                return {
+                    "kind": "waitingForInput",
+                    "nativeSessionId": session_id,
+                    "error": str(step_update.get("message") or "Agy waiting for input"),
+                    "summary": str(step_update.get("message") or "Agy waiting for input")[:200],
+                }
+            if step_type in {"agent_response", "assistant", "message"} and isinstance(delta, str) and delta:
+                return {
+                    "kind": "assistant_delta",
+                    "nativeSessionId": session_id,
+                    "text": delta,
+                    "summary": delta.strip()[:200] or "delta",
+                }
+            if session_id:
+                return {
+                    "kind": "system_event",
+                    "nativeSessionId": session_id,
+                    "summary": f"Agy step {step_type or 'update'} ({state or 'ok'})",
+                }
+            return None
 
         if ftype in {"message", "assistant", "delta"}:
             role = obj.get("role")
@@ -136,25 +179,26 @@ class AgyDriver(DetachedCliDriver):
             }
 
         if ftype == "result":
-            status = str(obj.get("status") or "").lower()
-            is_err = bool(obj.get("is_error")) or status in {"error", "failed"}
-            text = obj.get("response") or obj.get("result") or obj.get("text")
+            payload = result_obj if result_obj is not None else obj
+            status = str(payload.get("status") or "").lower()
+            is_err = bool(payload.get("is_error")) or status in {"error", "failed", "failure"}
+            text = payload.get("response") or (payload.get("result") if not isinstance(payload.get("result"), dict) else None) or payload.get("text")
             if status == "permission_denied":
                 return {
                     "kind": "permission_denied",
                     "nativeSessionId": session_id,
-                    "error": str(obj.get("error") or text or "Permission denied"),
-                    "summary": str(obj.get("error") or text or "Permission denied")[:200],
+                    "error": str(payload.get("error") or text or "Permission denied"),
+                    "summary": str(payload.get("error") or text or "Permission denied")[:200],
                 }
             if status in {"waiting_for_input", "waitingforinput", "approval_required"}:
                 return {
                     "kind": "waitingForInput",
                     "nativeSessionId": session_id,
-                    "error": str(obj.get("error") or text or "Waiting for input"),
+                    "error": str(payload.get("error") or text or "Waiting for input"),
                     "summary": str(text or "Waiting for input")[:200],
                 }
             if is_err:
-                err = str(obj.get("error") or text or "Agy turn failed")
+                err = str(payload.get("error") or payload.get("message") or text or "Agy turn failed")
                 return {
                     "kind": "turn_failed",
                     "nativeSessionId": session_id,
@@ -165,11 +209,15 @@ class AgyDriver(DetachedCliDriver):
                 "kind": "turn_completed",
                 "nativeSessionId": session_id,
                 "text": str(text) if text else None,
-                "summary": (str(text)[:200] if text else "Completed"),
+                "summary": (str(text).strip()[:200] if text else "Completed"),
             }
 
         if ftype == "error":
-            err = str(obj.get("error") or obj.get("message") or "Agy error")
+            err_obj = obj.get("error")
+            if isinstance(err_obj, dict):
+                err = str(err_obj.get("message") or err_obj.get("code") or err_obj)
+            else:
+                err = str(err_obj or obj.get("message") or "Agy error")
             return {
                 "kind": "turn_failed",
                 "nativeSessionId": session_id,

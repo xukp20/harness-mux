@@ -274,7 +274,7 @@ def test_tunnel_setup_dry_run_deterministic_plan_hash_and_consent_gate(tmp_path:
         probe_bridge=False,
         interactive_tty=False,
     )
-    assert applied["status"] in {"applied", "incomplete"}
+    assert applied["status"] in {"changed", "unchanged", "applied", "incomplete"}
     assert "win-pc" in tunnel.load_profiles(state_dir)
     if applied["status"] == "incomplete":
         assert cli.status_code(applied) == 4

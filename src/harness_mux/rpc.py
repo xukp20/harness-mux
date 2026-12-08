@@ -623,6 +623,7 @@ async def dispatch_rpc_request(
     cancel_event: asyncio.Event | None = None,
     commit_callbacks: list | None = None,
     delivery_checks: list | None = None,
+    defaults: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a single validated RPC envelope locally on the receiving node."""
     proto = envelope.get("protoVersion")
@@ -631,9 +632,14 @@ async def dispatch_rpc_request(
             f"Unsupported RPC protoVersion {proto}; this node supports version {PROTO_VERSION}"
         )
     op = str(envelope.get("op") or "").strip()
-    args = envelope.get("args") or {}
-    if not isinstance(args, dict):
+    raw_args = envelope.get("args") or {}
+    if not isinstance(raw_args, dict):
         raise ConfigUsageError("RPC args must be a JSON object")
+    args = dict(raw_args)
+    if defaults:
+        for k, v in defaults.items():
+            if v is not None and args.get(k) is None:
+                args[k] = v
     request_id = envelope.get("requestId") or str(uuid.uuid4())
     sender = envelope.get("sender")
     external = bool(envelope.get("external"))
@@ -697,6 +703,7 @@ async def dispatch_rpc_request(
         args.get("appSocket"),
         state_dir=args.get("stateDir"),
         bus_dir=args.get("busDir"),
+        config_path=args.get("configFile"),
         require_binary=needs_binary,
         bus_only=not needs_binary and (op.startswith(("inbox.", "mail.")) or op in {"wait", "commit", "bus.probe", "ping"}),
         resolve_legacy_state=op == "commit" and not str(args.get("token") or "").strip().startswith("cmt-bus-"),
@@ -1072,7 +1079,7 @@ async def _ensure_server(runtime: Runtime, provider: str) -> dict[str, Any]:
     return asdict(await runtime.endpoint(provider))
 
 
-async def run_rpc_stdio() -> int:
+async def run_rpc_stdio(*, defaults: dict[str, Any] | None = None) -> int:
     """Entrypoint for `hmux rpc`: read one UTF-8 JSON line from stdin, write one JSON response to stdout."""
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
@@ -1101,7 +1108,11 @@ async def run_rpc_stdio() -> int:
         commit_callbacks: list = []
         delivery_checks: list = []
         result = await dispatch_rpc_request(
-            envelope, cancel_event=cancel_event, commit_callbacks=commit_callbacks, delivery_checks=delivery_checks,
+            envelope,
+            cancel_event=cancel_event,
+            commit_callbacks=commit_callbacks,
+            delivery_checks=delivery_checks,
+            defaults=defaults,
         )
         output = json.dumps({"ok": True, "protoVersion": PROTO_VERSION, "result": result}, ensure_ascii=True)
         for check in delivery_checks:
