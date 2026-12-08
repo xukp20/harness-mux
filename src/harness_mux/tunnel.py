@@ -2782,6 +2782,7 @@ async def _register_with_pending_recovery(
         ),
         None,
     )
+    reused_pending = matched_entry is not None
     if matched_entry is not None:
         reg_req_id = matched_entry["requestId"]
         recovery_secret = matched_entry["recoverySecret"]
@@ -2817,7 +2818,9 @@ async def _register_with_pending_recovery(
             bridge_rpc_fn=bridge_rpc_fn,
         )
     except Exception as exc:
-        if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
+        # Only clear a brand-new entry on pre-commit rejection; a reused entry came from an earlier
+        # ambiguous attempt that may already be committed on the bridge even if policy later changed.
+        if not reused_pending and getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
             _remove_pending_entry(pending_path, reg_req_id)
         raise
     # Caller removes `(pending_path, reg_req_id)` ONLY after durably persisting registrationToken to active state.

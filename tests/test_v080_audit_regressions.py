@@ -2915,3 +2915,134 @@ def test_round8_final_3_cases(tmp_path: Path, monkeypatch):
         )
         pi_markers.extend(e for e in em if e["kind"] == "session_marker")
     assert len(pi_markers) == 1, f"Pi message_update+message_end+turn_end emitted duplicate wakes: {pi_markers}"
+
+
+def test_round9_final_2_cases(tmp_path: Path, monkeypatch):
+    from harness_mux.drivers.pi import PiDriver
+
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+
+    # 1. B3: Bridge commits registration & drops reply -> policy later toggles allow_tunnel_registration=False ->
+    #    retry returns `tunnel_registration_disabled`, MUST preserve reused pending recovery record so `tunnel_down`
+    #    can still cleanly deregister the committed registration!
+    st_cli, st_br = tmp_path / "r9-cli", tmp_path / "r9-br"
+    policy_state = {"allow": True, "dropped_once": False}
+
+    async def _bridge_toggle_rpc(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            res = tunnel.register_ephemeral_tunnel(
+                state_dir=st_br,
+                configured_nodes={},
+                allow_tunnel_registration=policy_state["allow"],
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r9",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            if not policy_state["dropped_once"]:
+                policy_state["dropped_once"] = True
+                raise RuntimeError("response dropped after commit")
+            return res
+        if op == "tunnel.deregister":
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_br,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken") or "",
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node="cli-r9",
+            )
+        return {}
+
+    # Attempt 1: commits on bridge, then drops response
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli,
+                bridge="b-r9",
+                name="toggle-rec",
+                remote_port=22991,
+                register_as="win-r9",
+                require_register=True,
+                local_node_id="cli-r9",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55911, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_toggle_rpc,
+            )
+        )
+    assert "win-r9" in (state.read_json(tunnel._registry_path(st_br)) or {}).get("nodes", {})
+    assert tunnel._pending_register_path(st_cli, "toggle-rec").exists()
+
+    # Bridge disables new registrations before client retries the same binding!
+    policy_state["allow"] = False
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli,
+                bridge="b-r9",
+                name="toggle-rec",
+                remote_port=22991,
+                register_as="win-r9",
+                require_register=True,
+                local_node_id="cli-r9",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55912, 20.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_toggle_rpc,
+            )
+        )
+    # Reused pending record MUST survive the retry rejection!
+    assert tunnel._pending_register_path(st_cli, "toggle-rec").exists()
+    down_r9 = asyncio.run(
+        tunnel.tunnel_down(state_dir=st_cli, name="toggle-rec", local_node_id="cli-r9", bridge_rpc_fn=_bridge_toggle_rpc)
+    )
+    assert down_r9["status"] == "stopped" and down_r9["deregistered"] is True
+    assert "win-r9" not in (state.read_json(tunnel._registry_path(st_br)) or {}).get("nodes", {})
+    assert not tunnel._pending_register_path(st_cli, "toggle-rec").exists()
+
+    # 2. M9b: Two distinct Pi messages in one turn — Message 1 (`READY: draft`), Message 2 (`READY` + `: final`) ->
+    #    wakes ONCE for Message 1 and ONCE for Message 2 (2 total wakes, zero dropped, zero duplicates)!
+    pi_two_msgs = [
+        json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "READY: draft"}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "READY: draft"}]}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "READY"}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": ": final"}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "READY: final"}]}}),
+        json.dumps({"type": "turn_end", "text": "READY: final"}),
+    ]
+    st_pi2 = SessionOverlayStore(tmp_path / "r9-pi2")
+    s_pi2 = st_pi2.create_session("pi", title="pi-two-msgs", cwd=str(tmp_path))
+    sid_pi2 = s_pi2["sessionId"]
+    w_pi2: dict = {}
+    emitted_markers: list[dict] = []
+    for raw_line in pi_two_msgs:
+        parsed = PiDriver.parse_frame(raw_line)
+        if parsed is None:
+            continue
+        parsed["turnId"] = "t1"
+        st_pi2.append_event("pi", sid_pi2, parsed)
+        em, _ = drv_wait.evaluate_driver_sessions(
+            st_pi2,
+            [{"harness": "pi", "sessionId": sid_pi2}],
+            node_id="local",
+            working_sessions=w_pi2,
+            markers=["READY"],
+            marker_mode="substring",
+        )
+        emitted_markers.extend(e for e in em if e["kind"] == "session_marker")
+    assert len(emitted_markers) == 2, f"Expected exactly 2 wakes across 2 Pi messages, got {emitted_markers}"
+    assert emitted_markers[0]["summary"] == "READY: draft"
+    assert emitted_markers[1]["summary"] == "READY"
