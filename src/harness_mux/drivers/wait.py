@@ -298,27 +298,37 @@ def evaluate_driver_sessions(
                     exact_key = f"{turn_key}:{matched_marker}:{matched_line}"
                     if marker_mode == "substring":
                         pos_key = f"{turn_key}:{matched_marker}:L{m_line_idx}"
-                        if exact_key in seen_marker_keys:
-                            continue
-                        if pos_key in seen_marker_keys:
-                            prev_line = matched_marker_lines.get(pos_key)
-                            if is_stream_ev:
-                                # Same streaming line growing in place: track updated line and suppress duplicate wake.
+                        if is_stream_ev:
+                            if pos_key in seen_marker_keys:
+                                # Same streaming line growing in place: update its text in place without
+                                # adding new history entries (prevents self-eviction on long streamed lines).
                                 matched_marker_lines[pos_key] = matched_line
-                                seen_marker_keys.add(exact_key)
-                                marker_keys_order.append(exact_key)
                                 continue
-                            if prev_line is not None and (
-                                matched_line.startswith(prev_line) or prev_line.startswith(matched_line)
+                            seen_marker_keys.add(pos_key)
+                            marker_keys_order.append(pos_key)
+                            matched_marker_lines[pos_key] = matched_line
+                        else:
+                            if exact_key in seen_marker_keys:
+                                continue
+                            pos_prefix = f"{turn_key}:{matched_marker}:L"
+                            if any(
+                                k.startswith(pos_prefix) and v == matched_line
+                                for k, v in matched_marker_lines.items()
                             ):
-                                seen_marker_keys.add(exact_key)
-                                marker_keys_order.append(exact_key)
                                 continue
-                        seen_marker_keys.add(pos_key)
-                        marker_keys_order.append(pos_key)
-                        seen_marker_keys.add(exact_key)
-                        marker_keys_order.append(exact_key)
-                        matched_marker_lines[pos_key] = matched_line
+                            if pos_key in seen_marker_keys:
+                                prev_line = matched_marker_lines.get(pos_key)
+                                if prev_line is not None and (
+                                    matched_line.startswith(prev_line) or prev_line.startswith(matched_line)
+                                ):
+                                    matched_marker_lines[pos_key] = matched_line
+                                    continue
+                            seen_marker_keys.add(exact_key)
+                            marker_keys_order.append(exact_key)
+                            if pos_key not in seen_marker_keys:
+                                seen_marker_keys.add(pos_key)
+                                marker_keys_order.append(pos_key)
+                                matched_marker_lines[pos_key] = matched_line
                     else:
                         if exact_key in seen_marker_keys:
                             continue

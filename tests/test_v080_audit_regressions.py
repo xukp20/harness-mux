@@ -2352,10 +2352,12 @@ def test_round6_final_4_fixes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(rpc, "SshTransport", _FakeIsoTransport)
     # Also verify recreating the isolated config if it was somehow deleted before `tunnel_down`!
     iso_path.unlink()
+    pending_iso_expected = tunnel._pending_iso_config_path(st_iso_cli, "iso-drop")
     down_iso = asyncio.run(tunnel.tunnel_down(state_dir=st_iso_cli, name="iso-drop", local_node_id="cli-r6"))
     assert down_iso["status"] == "stopped" and down_iso["deregistered"] is True
-    assert len(seen_specs) == 1 and seen_specs[0].ssh_config_file == str(iso_path)
+    assert len(seen_specs) == 1 and seen_specs[0].ssh_config_file == str(pending_iso_expected)
     assert not tunnel._pending_register_path(st_iso_cli, "iso-drop").exists()
+    assert not pending_iso_expected.exists()
     assert not iso_path.exists()
     assert "win-iso-drop" not in (state.read_json(tunnel._registry_path(st_iso_br)) or {}).get("nodes", {})
 
@@ -2484,3 +2486,216 @@ def test_round6_final_4_fixes(tmp_path: Path, monkeypatch):
         st_bl, [{"harness": "claude", "sessionId": sid3}], node_id="local", working_sessions=w3, markers=["READY"], marker_mode="substring"
     )
     assert [e["marker"] for e in em3b if e["kind"] == "session_marker"] == ["READY"]
+
+
+def test_round7_final_2_fixes(tmp_path: Path, monkeypatch):
+    # 1. B3a: Restarting same tunnel name with different SSH Port=22152 (no register) MUST NOT redirect
+    #    pending deregistration away from original Port=22151!
+    st_cli, st_br_22151 = tmp_path / "r7-b3a-cli", tmp_path / "r7-b3a-br"
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+
+    async def _bridge_22151_drop(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            tunnel.register_ephemeral_tunnel(
+                state_dir=st_br_22151,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r7",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            raise RuntimeError("response lost on 22151")
+        return {}
+
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli,
+                bridge="b-port",
+                name="reuse-name",
+                remote_port=22981,
+                ssh_options=["Port=22151"],
+                isolated_ssh_config=True,
+                register_as="win-port-1",
+                require_register=True,
+                local_node_id="cli-r7",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55801, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_22151_drop,
+            )
+        )
+    # Restart SAME tunnel name WITHOUT registration on a DIFFERENT SSH port (22152) -> overwrites active ssh_config!
+    up2 = asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_cli,
+            bridge="b-port",
+            name="reuse-name",
+            remote_port=22982,
+            ssh_options=["Port=22152"],
+            isolated_ssh_config=True,
+            local_node_id="cli-r7",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (55802, 20.0, ["ssh"]),
+        )
+    )
+    assert up2["status"] == "running"
+    assert "Port 22152" in tunnel._tunnel_iso_config_path(st_cli, "reuse-name").read_text(encoding="utf-8")
+
+    # Now `tunnel_down` MUST build a dedicated pending isolated SSH config with `Port 22151` (NOT 22152)!
+    observed_configs: list[tuple[str, str]] = []
+
+    class _PortCheckingTransport:
+        def __init__(self, spec: nodes.NodeSpec):
+            self.spec = spec
+
+        async def call(self, op, payload, *, origin_node=None, **kw):
+            assert op == "tunnel.deregister"
+            assert self.spec.ssh_config_file is not None
+            cfg_txt = Path(self.spec.ssh_config_file).read_text(encoding="utf-8")
+            observed_configs.append((self.spec.ssh_config_file, cfg_txt))
+            if "Port 22151" not in cfg_txt:
+                return {"deregistered": False, "node": payload["name"], "reason": "not_found"}
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_br_22151,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken") or "",
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node=origin_node,
+            )
+
+    monkeypatch.setattr(rpc, "SshTransport", _PortCheckingTransport)
+    down_reused = asyncio.run(tunnel.tunnel_down(state_dir=st_cli, name="reuse-name", local_node_id="cli-r7"))
+    assert down_reused["status"] == "stopped" and down_reused["deregistered"] is True
+    assert len(observed_configs) == 1
+    assert "Port 22151" in observed_configs[0][1] and "Port 22152" not in observed_configs[0][1]
+    assert "win-port-1" not in (state.read_json(tunnel._registry_path(st_br_22151)) or {}).get("nodes", {})
+    assert not tunnel._pending_register_path(st_cli, "reuse-name").exists()
+
+    # 2. B3b: Pending registration on old bridge + active tunnel of SAME name on replacement bridge ->
+    #    `tunnel_down --all` stops active tunnel AND deregisters old bridge pending registration!
+    st_cli2, st_br_old, st_br_new = tmp_path / "r7-b3b-cli", tmp_path / "r7-b3b-old", tmp_path / "r7-b3b-new"
+    calls_by_bridge: list[str] = []
+
+    class _TwoBridgeTransport:
+        def __init__(self, spec: nodes.NodeSpec):
+            self.spec = spec
+
+        async def call(self, op, payload, *, origin_node=None, **kw):
+            calls_by_bridge.append(f"{self.spec.target}:{op}")
+            target_st = st_br_old if self.spec.target == "bridge-old" else st_br_new
+            if op == "tunnel.deregister":
+                return tunnel.deregister_ephemeral_tunnel(
+                    state_dir=target_st,
+                    name=payload["name"],
+                    registration_token=payload.get("registrationToken") or "",
+                    fingerprint=payload.get("fingerprint"),
+                    request_id=payload.get("recoveryRequestId"),
+                    epoch=payload.get("epoch"),
+                    recovery_secret=payload.get("recoverySecret"),
+                    origin_node=origin_node,
+                )
+            return {}
+
+    async def _old_bridge_drop(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            tunnel.register_ephemeral_tunnel(
+                state_dir=st_br_old,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r7b",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            raise RuntimeError("response dropped on bridge-old")
+        return {}
+
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli2,
+                bridge="bridge-old",
+                name="shared-nm",
+                remote_port=22983,
+                register_as="win-old",
+                require_register=True,
+                local_node_id="cli-r7b",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55803, 10.0, ["ssh"]),
+                bridge_rpc_fn=_old_bridge_drop,
+            )
+        )
+    # Start replacement tunnel with SAME name on `bridge-new` (unregistered)
+    asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_cli2,
+            bridge="bridge-new",
+            name="shared-nm",
+            remote_port=22984,
+            local_node_id="cli-r7b",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (55804, 20.0, ["ssh"]),
+        )
+    )
+    monkeypatch.setattr(rpc, "SshTransport", _TwoBridgeTransport)
+    down_all2 = asyncio.run(tunnel.tunnel_down(state_dir=st_cli2, all_tunnels=True, local_node_id="cli-r7b"))
+    assert down_all2["status"] == "stopped"
+    assert "bridge-old:tunnel.deregister" in calls_by_bridge
+    assert "win-old" not in (state.read_json(tunnel._registry_path(st_br_old)) or {}).get("nodes", {})
+    assert not tunnel._pending_register_path(st_cli2, "shared-nm").exists()
+
+    # 3. M9b: 200 streaming continuations on a single line containing `READY` MUST NOT evict its own dedup key!
+    st_long = SessionOverlayStore(tmp_path / "r7-m9b")
+    s_long = st_long.create_session("claude", title="long-stream", cwd=str(tmp_path))
+    sid_long = s_long["sessionId"]
+    w_long: dict = {}
+    full_chunks = ["READY"] + [f" c{i}" for i in range(200)]
+    total_marker_events: list[dict] = []
+    for chunk in full_chunks:
+        st_long.append_event("claude", sid_long, {"kind": "assistant_delta", "turnId": "t1", "text": chunk})
+        em, _ = drv_wait.evaluate_driver_sessions(
+            st_long,
+            [{"harness": "claude", "sessionId": sid_long}],
+            node_id="local",
+            working_sessions=w_long,
+            markers=["READY"],
+            marker_mode="substring",
+        )
+        total_marker_events.extend(e for e in em if e["kind"] == "session_marker")
+    assert len(total_marker_events) == 1, f"Expected 1 marker across 200 deltas, got {len(total_marker_events)}"
+    st_long.append_event("claude", sid_long, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "".join(full_chunks)})
+    em_final, _ = drv_wait.evaluate_driver_sessions(
+        st_long,
+        [{"harness": "claude", "sessionId": sid_long}],
+        node_id="local",
+        working_sessions=w_long,
+        markers=["READY"],
+        marker_mode="substring",
+    )
+    assert [e for e in em_final if e["kind"] == "session_marker"] == []
