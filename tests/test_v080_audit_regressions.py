@@ -2274,3 +2274,213 @@ def test_round5_final_5_fixes(tmp_path: Path, monkeypatch):
     )
     assert [e for e in em_sub2 if e["kind"] == "session_marker"] == [], f"Duplicate substring marker emitted: {em_sub2}"
     assert w_sub[f"local:claude:{sid_sub}"].get("ackedTurnId") == "t1"
+
+
+def test_round6_final_4_fixes(tmp_path: Path, monkeypatch):
+    # 1. B3a: Pending-only cleanup preserves & uses `--isolated-ssh-config` (`-F`), even across rollback or missing file
+    st_iso_cli, st_iso_br = tmp_path / "r6-iso-cli", tmp_path / "r6-iso-br"
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+
+    async def _bridge_drop_iso(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            tunnel.register_ephemeral_tunnel(
+                state_dir=st_iso_br,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r6",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            raise RuntimeError("response lost after bridge commit")
+        return {}
+
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_iso_cli,
+                bridge="b-iso",
+                name="iso-drop",
+                remote_port=22971,
+                isolated_ssh_config=True,
+                register_as="win-iso-drop",
+                require_register=True,
+                local_node_id="cli-r6",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55701, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_drop_iso,
+            )
+        )
+    iso_path = tunnel._tunnel_iso_config_path(st_iso_cli, "iso-drop")
+    assert not tunnel._tunnel_state_path(st_iso_cli, "iso-drop").exists()
+    assert tunnel._pending_register_path(st_iso_cli, "iso-drop").exists()
+    assert iso_path.is_file(), "Rollback must preserve isolated SSH config while pending registration remains"
+
+    # Spy on SshTransport to verify REAL tunnel_down passes `spec.ssh_config_file` (`-F <iso_path>`)!
+    seen_specs: list[nodes.NodeSpec] = []
+
+    class _FakeIsoTransport:
+        def __init__(self, spec: nodes.NodeSpec):
+            self.spec = spec
+            seen_specs.append(spec)
+
+        async def call(self, op, payload, *, origin_node=None, mutating=False, timeout=15.0, **kw):
+            assert op == "tunnel.deregister"
+            assert self.spec.ssh_config_file and Path(self.spec.ssh_config_file).is_file()
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_iso_br,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken") or "",
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node=origin_node,
+            )
+
+    monkeypatch.setattr(rpc, "SshTransport", _FakeIsoTransport)
+    # Also verify recreating the isolated config if it was somehow deleted before `tunnel_down`!
+    iso_path.unlink()
+    down_iso = asyncio.run(tunnel.tunnel_down(state_dir=st_iso_cli, name="iso-drop", local_node_id="cli-r6"))
+    assert down_iso["status"] == "stopped" and down_iso["deregistered"] is True
+    assert len(seen_specs) == 1 and seen_specs[0].ssh_config_file == str(iso_path)
+    assert not tunnel._pending_register_path(st_iso_cli, "iso-drop").exists()
+    assert not iso_path.exists()
+    assert "win-iso-drop" not in (state.read_json(tunnel._registry_path(st_iso_br)) or {}).get("nodes", {})
+
+    # 2. B3b: `tunnel_down --all` includes pending-only registration records!
+    st_all_cli, st_all_br = tmp_path / "r6-all-cli", tmp_path / "r6-all-br"
+
+    async def _bridge_all_rpc(op, payload, *, request_id=None):
+        if op == "ping":
+            return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+        if op == "tunnel.register":
+            tunnel.register_ephemeral_tunnel(
+                state_dir=st_all_br,
+                configured_nodes={},
+                allow_tunnel_registration=True,
+                authorized_slots={},
+                name=payload["name"],
+                remote_port=payload["remotePort"],
+                remote_user=payload["remoteUser"],
+                remote_os=payload.get("remoteOs", "auto"),
+                request_id=request_id,
+                epoch=payload["epoch"],
+                origin_node="cli-r6-all",
+                registration_token=payload.get("registrationToken"),
+                recovery_secret=payload.get("recoverySecret"),
+            )
+            raise RuntimeError("response lost")
+        if op == "tunnel.deregister":
+            return tunnel.deregister_ephemeral_tunnel(
+                state_dir=st_all_br,
+                name=payload["name"],
+                registration_token=payload.get("registrationToken") or "",
+                fingerprint=payload.get("fingerprint"),
+                request_id=payload.get("recoveryRequestId"),
+                epoch=payload.get("epoch"),
+                recovery_secret=payload.get("recoverySecret"),
+                origin_node="cli-r6-all",
+            )
+        return {}
+
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_all_cli,
+                bridge="b-all",
+                name="pending-only-all",
+                remote_port=22972,
+                register_as="win-all-drop",
+                require_register=True,
+                local_node_id="cli-r6-all",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55702, 10.0, ["ssh"]),
+                bridge_rpc_fn=_bridge_all_rpc,
+            )
+        )
+    down_all = asyncio.run(
+        tunnel.tunnel_down(state_dir=st_all_cli, all_tunnels=True, local_node_id="cli-r6-all", bridge_rpc_fn=_bridge_all_rpc)
+    )
+    assert down_all["status"] == "stopped"
+    assert len(down_all["results"]) == 1
+    assert down_all["results"][0]["name"] == "pending-only-all"
+    assert down_all["results"][0]["deregistered"] is True
+    assert not tunnel._pending_register_path(st_all_cli, "pending-only-all").exists()
+    assert "win-all-drop" not in (state.read_json(tunnel._registry_path(st_all_br)) or {}).get("nodes", {})
+
+    # 3. M1: `Host = alias` (spaced `=`) is replaced in place without leaving old stale port active!
+    spaced_cfg = (
+        "Host = win-spaced\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 22901\n"
+        "Host = neighbor-spaced\n"
+        "    HostName 127.0.0.1\n"
+        "    Port 21200\n"
+        "Match = host other\n"
+        "    User bob\n"
+    )
+    up_sp = tunnel._upsert_ssh_host_block(spaced_cfg, "win-spaced", "Host win-spaced\n    HostName 127.0.0.1\n    Port 22995\n")
+    assert "Port 22901" not in up_sp, f"Old stale block remained: {up_sp}"
+    assert "Port 22995" in up_sp
+    assert "Host = neighbor-spaced" in up_sp and "Port 21200" in up_sp
+    assert "Match = host other" in up_sp and "User bob" in up_sp
+
+    # 4. M9b: Blank line before marker keeps identical line indices between stream and terminal summary,
+    #    AND genuinely different terminal text on the same line still wakes!
+    st_bl = SessionOverlayStore(tmp_path / "r6-m9b")
+    s1 = st_bl.create_session("claude", title="blank-line-1", cwd=str(tmp_path))
+    sid1 = s1["sessionId"]
+    st_bl.append_event("claude", sid1, {"kind": "assistant_delta", "turnId": "t1", "text": "Working\n\nREADY, pre"})
+    w1: dict = {}
+    em1, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid1}], node_id="local", working_sessions=w1, markers=["READY"], marker_mode="substring"
+    )
+    assert [e["marker"] for e in em1 if e["kind"] == "session_marker"] == ["READY"]
+    st_bl.append_event("claude", sid1, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "Working\n\nREADY, prepared"})
+    em2, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid1}], node_id="local", working_sessions=w1, markers=["READY"], marker_mode="substring"
+    )
+    assert [e for e in em2 if e["kind"] == "session_marker"] == [], f"Blank line caused duplicate wake: {em2}"
+
+    # Identical full text with blank line in stream & terminal
+    s2 = st_bl.create_session("claude", title="blank-line-2", cwd=str(tmp_path))
+    sid2 = s2["sessionId"]
+    st_bl.append_event("claude", sid2, {"kind": "assistant_delta", "turnId": "t1", "text": "Working\n\nREADY, prepared"})
+    w2: dict = {}
+    em2a, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid2}], node_id="local", working_sessions=w2, markers=["READY"], marker_mode="substring"
+    )
+    assert [e["marker"] for e in em2a if e["kind"] == "session_marker"] == ["READY"]
+    st_bl.append_event("claude", sid2, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "Working\n\nREADY, prepared"})
+    em2b, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid2}], node_id="local", working_sessions=w2, markers=["READY"], marker_mode="substring"
+    )
+    assert [e for e in em2b if e["kind"] == "session_marker"] == []
+
+    # Distinct terminal text at same line index MUST NOT be suppressed
+    s3 = st_bl.create_session("claude", title="distinct-term", cwd=str(tmp_path))
+    sid3 = s3["sessionId"]
+    st_bl.append_event("claude", sid3, {"kind": "assistant_delta", "turnId": "t1", "text": "READY: draft"})
+    w3: dict = {}
+    em3a, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid3}], node_id="local", working_sessions=w3, markers=["READY"], marker_mode="substring"
+    )
+    assert [e["marker"] for e in em3a if e["kind"] == "session_marker"] == ["READY"]
+    st_bl.append_event("claude", sid3, {"kind": "turn_completed", "turnId": "t1", "status": "completed", "text": "READY: final"})
+    em3b, _ = drv_wait.evaluate_driver_sessions(
+        st_bl, [{"harness": "claude", "sessionId": sid3}], node_id="local", working_sessions=w3, markers=["READY"], marker_mode="substring"
+    )
+    assert [e["marker"] for e in em3b if e["kind"] == "session_marker"] == ["READY"]

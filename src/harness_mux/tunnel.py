@@ -1574,13 +1574,13 @@ def _upsert_ssh_host_block(cur: str, alias: str, block: str) -> str:
     i = 0
     replaced = False
     while i < len(lines):
-        m = re.match(r"^\s*[Hh][Oo][Ss][Tt](?:\s+|=|\s*=\s*)(.+?)\s*$", lines[i].rstrip("\r\n"))
+        m = re.match(r"^\s*[Hh][Oo][Ss][Tt](?:\s*=\s*|\s+)(.+?)\s*$", lines[i].rstrip("\r\n"))
         if m and m.group(1).strip() == alias:
             if not replaced:
                 out_lines.append(norm_block)
                 replaced = True
             i += 1
-            while i < len(lines) and not re.match(r"^\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\s+|=)", lines[i]):
+            while i < len(lines) and not re.match(r"^\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\s*=|\s+)", lines[i]):
                 i += 1
             if i < len(lines) and out_lines and not out_lines[-1].endswith("\n\n"):
                 out_lines.append("\n")
@@ -1613,13 +1613,13 @@ def _apply_bridge_setup_actions(bridge: str, actions: list[dict[str, Any]], plan
         "    i = 0\n"
         "    replaced = False\n"
         "    while i < len(lines):\n"
-        "        m = re.match(r'^\\s*[Hh][Oo][Ss][Tt](?:\\s+|=|\\s*=\\s*)(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
+        "        m = re.match(r'^\\s*[Hh][Oo][Ss][Tt](?:\\s*=\\s*|\\s+)(.+?)\\s*$', lines[i].rstrip('\\r\\n'))\n"
         "        if m and m.group(1).strip() == alias:\n"
         "            if not replaced:\n"
         "                out_lines.append(norm_block)\n"
         "                replaced = True\n"
         "            i += 1\n"
-        "            while i < len(lines) and not re.match(r'^\\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\\s+|=)', lines[i]):\n"
+        "            while i < len(lines) and not re.match(r'^\\s*(?:[Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])(?:\\s*=|\\s+)', lines[i]):\n"
         "                i += 1\n"
         "            if i < len(lines) and out_lines and not out_lines[-1].endswith('\\n\\n'):\n"
         "                out_lines.append('\\n')\n"
@@ -2680,8 +2680,11 @@ async def tunnel_up(
                             },
                         )
                 elif iso_path is not None:
-                    with suppress(OSError):
-                        iso_path.unlink(missing_ok=True)
+                    # Keep the isolated SSH config if a pending-register recovery file remains so
+                    # subsequent `tunnel down` deregisters over the exact same isolated SSH route.
+                    if not (tunnels_dir_path(state_dir) / "pending-register" / f"{eff_name}.json").is_file():
+                        with suppress(OSError):
+                            iso_path.unlink(missing_ok=True)
             raise
 
     return _public_tunnel_record(record, warnings=warnings, bind_check=bind_check)
@@ -2754,6 +2757,7 @@ async def _register_with_pending_recovery(
                 "requestId": reg_req_id,
                 "recoverySecret": recovery_secret,
                 "epoch": reg_epoch,
+                "isolatedSshConfigPath": str(isolated_config_path) if isolated_config_path is not None else None,
                 "createdAt": time.time(),
             },
         )
@@ -2998,9 +3002,39 @@ async def tunnel_down(
 ) -> dict[str, Any]:
     if not all_tunnels and not name:
         raise TunnelUsageError("Specify a tunnel name or pass --all")
-    names = [item["name"] for item in tunnel_list(state_dir)["tunnels"]] if all_tunnels else [validate_identifier(str(name), label="tunnel name")]
+    if all_tunnels:
+        seen_names: set[str] = set()
+        names: list[str] = []
+        for item in tunnel_list(state_dir)["tunnels"]:
+            nm = item["name"]
+            if nm not in seen_names:
+                seen_names.add(nm)
+                names.append(nm)
+        if unregister:
+            pending_dir = tunnels_dir_path(state_dir) / "pending-register"
+            if pending_dir.is_dir():
+                for pfile in sorted(pending_dir.glob("*.json")):
+                    nm = pfile.stem
+                    if nm and nm not in seen_names:
+                        seen_names.add(nm)
+                        names.append(nm)
+    else:
+        names = [validate_identifier(str(name), label="tunnel name")]
     results: list[dict[str, Any]] = []
     any_pending = False
+
+    def _resolve_isolated_config(tname_arg: str, *, use_isolated: bool, stored_path: str | None, bridge_host: str, ssh_opts: list[str]) -> Path | None:
+        if not use_isolated:
+            return None
+        for cand in [
+            Path(stored_path) if stored_path else None,
+            _tunnel_iso_config_path(state_dir, tname_arg),
+            tunnels_dir_path(state_dir) / f"{tname_arg}.ssh_config",
+        ]:
+            if cand is not None and cand.is_file():
+                return cand
+        # Recreate the isolated SSH config from the saved binding so deregistration always uses `-F`.
+        return _write_isolated_ssh_config(state_dir, tname_arg, bridge_host, ssh_opts)
 
     for tname in names:
         state_path = _tunnel_state_path(state_dir, tname)
@@ -3021,11 +3055,18 @@ async def tunnel_down(
                         and preg.get("requestId")
                         and preg.get("recoverySecret")
                     ):
+                        pending_iso = _resolve_isolated_config(
+                            tname,
+                            use_isolated=bool(binding.get("isolatedSshConfig")),
+                            stored_path=preg.get("isolatedSshConfigPath"),
+                            bridge_host=str(binding["bridge"]),
+                            ssh_opts=list(binding.get("sshOptions") or []),
+                        )
                         try:
                             dres = await _call_bridge_deregister(
                                 bridge=binding["bridge"],
                                 ssh_options=list(binding.get("sshOptions") or []),
-                                isolated_config_path=None,
+                                isolated_config_path=pending_iso,
                                 name=binding["registeredAs"],
                                 registration_token="",
                                 fingerprint=None,
@@ -3037,6 +3078,10 @@ async def tunnel_down(
                             )
                             with suppress(OSError):
                                 pending_reg_path.unlink(missing_ok=True)
+                            for iso in {pending_iso, _tunnel_iso_config_path(state_dir, tname), tunnels_dir_path(state_dir) / f"{tname}.ssh_config"}:
+                                if iso is not None:
+                                    with suppress(OSError):
+                                        iso.unlink(missing_ok=True)
                             results.append({
                                 "name": tname,
                                 "stopped": True,
@@ -3050,6 +3095,10 @@ async def tunnel_down(
                             if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
                                 with suppress(OSError):
                                     pending_reg_path.unlink(missing_ok=True)
+                                for iso in {pending_iso, _tunnel_iso_config_path(state_dir, tname), tunnels_dir_path(state_dir) / f"{tname}.ssh_config"}:
+                                    if iso is not None:
+                                        with suppress(OSError):
+                                            iso.unlink(missing_ok=True)
                                 results.append({"name": tname, "stopped": True, "deregistered": False, "status": "stopped"})
                                 continue
                             any_pending = True
@@ -3092,8 +3141,13 @@ async def tunnel_down(
             )
             still_alive = _process_matches_tunnel(rec.get("pid"), rec.get("created"), remote_port=rport, local_port=lport)
 
-            iso_cfg_str = rec.get("isolatedSshConfigPath")
-            iso_cfg_path = Path(iso_cfg_str) if iso_cfg_str and Path(iso_cfg_str).is_file() else None
+            iso_cfg_path = _resolve_isolated_config(
+                tname,
+                use_isolated=bool(rec.get("isolatedSshConfig")),
+                stored_path=rec.get("isolatedSshConfigPath"),
+                bridge_host=str(rec["bridge"]),
+                ssh_opts=list(rec.get("sshOptions") or []),
+            )
 
             dereg_ok = True
             dereg_err: str | None = None
@@ -3127,11 +3181,18 @@ async def tunnel_down(
                     and preg.get("requestId")
                     and preg.get("recoverySecret")
                 ):
+                    pending_iso_active = _resolve_isolated_config(
+                        tname,
+                        use_isolated=bool(binding.get("isolatedSshConfig") or rec.get("isolatedSshConfig")),
+                        stored_path=preg.get("isolatedSshConfigPath") or rec.get("isolatedSshConfigPath"),
+                        bridge_host=str(binding["bridge"]),
+                        ssh_opts=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
+                    )
                     try:
                         dres = await _call_bridge_deregister(
                             bridge=binding["bridge"],
                             ssh_options=list(binding.get("sshOptions") or rec.get("sshOptions") or []),
-                            isolated_config_path=iso_cfg_path,
+                            isolated_config_path=pending_iso_active,
                             name=binding["registeredAs"],
                             registration_token="",
                             fingerprint=None,
@@ -3160,12 +3221,13 @@ async def tunnel_down(
                 for p in {state_path, read_path}:
                     with suppress(OSError):
                         p.unlink(missing_ok=True)
-                for iso in {_tunnel_iso_config_path(state_dir, tname), tunnels_dir_path(state_dir) / f"{tname}.ssh_config"}:
-                    with suppress(OSError):
-                        iso.unlink(missing_ok=True)
                 if clear_pending_reg:
                     with suppress(OSError):
                         pending_reg_path.unlink(missing_ok=True)
+                if not pending_reg_path.is_file():
+                    for iso in {_tunnel_iso_config_path(state_dir, tname), tunnels_dir_path(state_dir) / f"{tname}.ssh_config"}:
+                        with suppress(OSError):
+                            iso.unlink(missing_ok=True)
                 results.append({
                     "name": tname,
                     "stopped": True,

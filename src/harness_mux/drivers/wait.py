@@ -47,13 +47,14 @@ def _scan_incremental_lines(
         return ([], "", pending_fence, start_line_idx)
 
     if flush:
-        complete_lines = chunk.splitlines()
+        norm = chunk.replace("\r\n", "\n").replace("\r", "\n")
+        complete_lines = norm[:-1].split("\n") if norm.endswith("\n") else norm.split("\n")
         new_pending = ""
     else:
         if "\n" in chunk:
-            head, tail = chunk.rsplit("\n", 1)
-            complete_lines = head.splitlines()
-            new_pending = tail[-4096:]
+            parts = chunk.split("\n")
+            complete_lines = [p[:-1] if p.endswith("\r") else p for p in parts[:-1]]
+            new_pending = parts[-1][-4096:]
         else:
             complete_lines = []
             new_pending = chunk[-4096:]
@@ -199,6 +200,11 @@ def evaluate_driver_sessions(
         pending_line_idx: int = int(state.get("pendingMarkerLineIndex") or 0)
         seen_marker_keys: set[str] = set(state.get("matchedMarkers") or [])
         marker_keys_order: list[str] = list(state.get("matchedMarkers") or [])
+        matched_marker_lines: dict[str, str] = (
+            dict(state.get("matchedMarkerLines"))
+            if isinstance(state.get("matchedMarkerLines"), dict)
+            else {}
+        )
         had_stream_text_turns: set[str] = set()
 
         for ev in raw_events:
@@ -287,16 +293,37 @@ def evaluate_driver_sessions(
                     pending_fence = None
                     pending_line_idx = 0
 
+                is_stream_ev = kind in {"assistant_delta", "assistant_message"}
                 for idx, (matched_marker, matched_line, m_line_idx) in enumerate(matches):
-                    dedup_key = (
-                        f"{turn_key}:{matched_marker}:L{m_line_idx}"
-                        if marker_mode == "substring"
-                        else f"{turn_key}:{matched_marker}:{matched_line}"
-                    )
-                    if dedup_key in seen_marker_keys:
-                        continue
-                    seen_marker_keys.add(dedup_key)
-                    marker_keys_order.append(dedup_key)
+                    exact_key = f"{turn_key}:{matched_marker}:{matched_line}"
+                    if marker_mode == "substring":
+                        pos_key = f"{turn_key}:{matched_marker}:L{m_line_idx}"
+                        if exact_key in seen_marker_keys:
+                            continue
+                        if pos_key in seen_marker_keys:
+                            prev_line = matched_marker_lines.get(pos_key)
+                            if is_stream_ev:
+                                # Same streaming line growing in place: track updated line and suppress duplicate wake.
+                                matched_marker_lines[pos_key] = matched_line
+                                seen_marker_keys.add(exact_key)
+                                marker_keys_order.append(exact_key)
+                                continue
+                            if prev_line is not None and (
+                                matched_line.startswith(prev_line) or prev_line.startswith(matched_line)
+                            ):
+                                seen_marker_keys.add(exact_key)
+                                marker_keys_order.append(exact_key)
+                                continue
+                        seen_marker_keys.add(pos_key)
+                        marker_keys_order.append(pos_key)
+                        seen_marker_keys.add(exact_key)
+                        marker_keys_order.append(exact_key)
+                        matched_marker_lines[pos_key] = matched_line
+                    else:
+                        if exact_key in seen_marker_keys:
+                            continue
+                        seen_marker_keys.add(exact_key)
+                        marker_keys_order.append(exact_key)
                     emitted.append({
                         "id": f"{ev_id}:marker:{idx}",
                         "source": "session",
@@ -350,7 +377,11 @@ def evaluate_driver_sessions(
                 max_contiguous_seq = max(max_contiguous_seq, seq)
 
         if marker_keys_order:
-            state["matchedMarkers"] = marker_keys_order[-64:]
+            state["matchedMarkers"] = marker_keys_order[-128:]
+        if matched_marker_lines:
+            # Keep bounded to the most recent 64 entries.
+            keys_keep = list(matched_marker_lines.keys())[-64:]
+            state["matchedMarkerLines"] = {k: matched_marker_lines[k] for k in keys_keep}
         if pending_line or pending_fence or pending_line_idx > 0:
             state["pendingMarkerTurnId"] = pending_turn
             state["pendingMarkerLine"] = pending_line
