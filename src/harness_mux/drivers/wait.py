@@ -252,15 +252,21 @@ def evaluate_driver_sessions(
                         pending_line = ""
                     else:
                         prefix_matches = []
-                    msg_matches, pending_line, pending_fence, pending_line_idx = _scan_incremental_lines(
+                    # Complete assistant message frames (e.g. Pi `message_end` repeating `message_update` deltas)
+                    # scan from line index 0 and reconcile against `matched_marker_lines` so identical streamed
+                    # lines never double-wake, while genuinely distinct messages still wake cleanly.
+                    msg_matches, _, _, _ = _scan_incremental_lines(
                         text,
                         marker_list,
                         mode=marker_mode,
-                        pending_line=pending_line,
-                        pending_fence=pending_fence,
+                        pending_line="",
+                        pending_fence=None,
                         flush=True,
-                        start_line_idx=pending_line_idx,
+                        start_line_idx=0,
                     )
+                    pending_line = ""
+                    pending_fence = None
+                    pending_line_idx = 0
                     matches = prefix_matches + msg_matches
                 else:
                     # Terminal summary text: flush any trailing partial delta line, AND scan summary text
@@ -293,20 +299,27 @@ def evaluate_driver_sessions(
                     pending_fence = None
                     pending_line_idx = 0
 
-                is_stream_ev = kind in {"assistant_delta", "assistant_message"}
+                is_delta_ev = kind == "assistant_delta"
                 for idx, (matched_marker, matched_line, m_line_idx) in enumerate(matches):
                     exact_key = f"{turn_key}:{matched_marker}:{matched_line}"
                     if marker_mode == "substring":
                         pos_key = f"{turn_key}:{matched_marker}:L{m_line_idx}"
-                        if is_stream_ev:
+                        if is_delta_ev:
                             if pos_key in seen_marker_keys:
-                                # Same streaming line growing in place: update its text in place without
-                                # adding new history entries (prevents self-eviction on long streamed lines).
+                                prev_line = matched_marker_lines.get(pos_key)
+                                if prev_line is not None and (
+                                    matched_line.startswith(prev_line) or prev_line.startswith(matched_line)
+                                ):
+                                    # Same streaming line growing in place: update its text in place without
+                                    # adding new history entries (prevents self-eviction on long streamed lines).
+                                    matched_marker_lines[pos_key] = matched_line
+                                    continue
+                                # A genuinely new message started at the same line index: emit and update in place.
                                 matched_marker_lines[pos_key] = matched_line
-                                continue
-                            seen_marker_keys.add(pos_key)
-                            marker_keys_order.append(pos_key)
-                            matched_marker_lines[pos_key] = matched_line
+                            else:
+                                seen_marker_keys.add(pos_key)
+                                marker_keys_order.append(pos_key)
+                                matched_marker_lines[pos_key] = matched_line
                         else:
                             if exact_key in seen_marker_keys:
                                 continue

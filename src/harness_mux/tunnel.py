@@ -2438,7 +2438,7 @@ async def tunnel_up(
                     iso_str = existing.get("isolatedSshConfigPath")
                     iso_existing = Path(iso_str) if iso_str and Path(iso_str).is_file() else None
                     try:
-                        reg_res, pending_reg_path = await _register_with_pending_recovery(
+                        reg_res, pending_reg_clear = await _register_with_pending_recovery(
                             state_dir=state_dir,
                             tunnel_name=eff_name,
                             bridge=eff_bridge,
@@ -2459,8 +2459,7 @@ async def tunnel_up(
                         existing["registrationToken"] = reg_res.get("registrationToken")
                         existing["registrationFingerprint"] = reg_res.get("fingerprint")
                         atomic_json(state_path, existing)
-                        with suppress(OSError):
-                            pending_reg_path.unlink(missing_ok=True)
+                        _remove_pending_entry(*pending_reg_clear)
                     except Exception as exc:
                         if require_register:
                             raise TunnelUsageError(
@@ -2637,10 +2636,10 @@ async def tunnel_up(
                     warnings.append(f"Bridge registration skipped/failed ({exc}); tunnel remains running unregistered.")
 
             atomic_json(state_path, record)
-            # Only clear pending-register recovery file AFTER active state durably persisted the token!
+            # Only remove this pending-register entry AFTER active state durably persisted the token!
+            # Any earlier unresolved entries for different bridges/routes remain intact for `tunnel down`.
             if pending_reg_to_clear is not None:
-                with suppress(OSError):
-                    pending_reg_to_clear.unlink(missing_ok=True)
+                _remove_pending_entry(*pending_reg_to_clear)
 
             if reconnect:
                 watch_argv = _build_watcher_argv(state_dir, eff_name, config_path)
@@ -2712,6 +2711,30 @@ _PRE_COMMIT_REGISTER_ERRORS = {
 }
 
 
+def _read_pending_entries(pending_path: Path) -> list[dict[str, Any]]:
+    raw = read_json(pending_path)
+    if not isinstance(raw, dict):
+        return []
+    if isinstance(raw.get("entries"), list):
+        return [e for e in raw["entries"] if isinstance(e, dict)]
+    if isinstance(raw.get("binding"), dict):
+        return [raw]
+    return []
+
+
+def _write_pending_entries(pending_path: Path, entries: list[dict[str, Any]]) -> None:
+    if not entries:
+        with suppress(OSError):
+            pending_path.unlink(missing_ok=True)
+        return
+    atomic_json(pending_path, {"entries": entries})
+
+
+def _remove_pending_entry(pending_path: Path, request_id: str) -> None:
+    entries = [e for e in _read_pending_entries(pending_path) if e.get("requestId") != request_id]
+    _write_pending_entries(pending_path, entries)
+
+
 async def _register_with_pending_recovery(
     *,
     state_dir: Path,
@@ -2729,8 +2752,12 @@ async def _register_with_pending_recovery(
     origin_node: str,
     prev_token: str | None,
     bridge_rpc_fn=None,
-) -> dict[str, Any]:
-    """Persist pending registration identity before RPC so a lost response can be recovered on retry."""
+) -> tuple[dict[str, Any], tuple[Path, str]]:
+    """Persist pending registration identity before RPC so a lost response can be recovered on retry.
+
+    Preserves any unresolved pending entries for other bridges/routes under the same tunnel name so
+    switching bridges never overwrites an earlier pending recovery record.
+    """
     pending_path = _pending_register_path(state_dir, tunnel_name)
     binding = {
         "bridge": bridge,
@@ -2743,32 +2770,35 @@ async def _register_with_pending_recovery(
         "isolatedSshConfig": bool(isolated_ssh_config),
         "originNode": origin_node,
     }
-    existing_pending = read_json(pending_path)
-    if (
-        isinstance(existing_pending, dict)
-        and existing_pending.get("binding") == binding
-        and isinstance(existing_pending.get("requestId"), str)
-        and isinstance(existing_pending.get("recoverySecret"), str)
-        and existing_pending.get("epoch") is not None
-    ):
-        reg_req_id = existing_pending["requestId"]
-        recovery_secret = existing_pending["recoverySecret"]
-        reg_epoch = int(existing_pending["epoch"])
+    entries = _read_pending_entries(pending_path)
+    matched_entry = next(
+        (
+            e
+            for e in entries
+            if e.get("binding") == binding
+            and isinstance(e.get("requestId"), str)
+            and isinstance(e.get("recoverySecret"), str)
+            and e.get("epoch") is not None
+        ),
+        None,
+    )
+    if matched_entry is not None:
+        reg_req_id = matched_entry["requestId"]
+        recovery_secret = matched_entry["recoverySecret"]
+        reg_epoch = int(matched_entry["epoch"])
     else:
         reg_req_id = f"treg-{tunnel_name}-{epoch}-{uuid.uuid4().hex[:8]}"
         recovery_secret = f"hrec-{uuid.uuid4().hex}"
         reg_epoch = int(epoch)
-        atomic_json(
-            pending_path,
-            {
-                "binding": binding,
-                "requestId": reg_req_id,
-                "recoverySecret": recovery_secret,
-                "epoch": reg_epoch,
-                "isolatedSshConfigPath": str(isolated_config_path) if isolated_config_path is not None else None,
-                "createdAt": time.time(),
-            },
-        )
+        entries.append({
+            "binding": binding,
+            "requestId": reg_req_id,
+            "recoverySecret": recovery_secret,
+            "epoch": reg_epoch,
+            "isolatedSshConfigPath": str(isolated_config_path) if isolated_config_path is not None else None,
+            "createdAt": time.time(),
+        })
+        _write_pending_entries(pending_path, entries)
     try:
         res = await _call_bridge_register(
             bridge=bridge,
@@ -2788,11 +2818,10 @@ async def _register_with_pending_recovery(
         )
     except Exception as exc:
         if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
-            with suppress(OSError):
-                pending_path.unlink(missing_ok=True)
+            _remove_pending_entry(pending_path, reg_req_id)
         raise
-    # Caller unlinks `pending_path` ONLY after durably persisting the registrationToken to active state.
-    return res, pending_path
+    # Caller removes `(pending_path, reg_req_id)` ONLY after durably persisting registrationToken to active state.
+    return res, (pending_path, reg_req_id)
 
 
 async def _call_bridge_register(
@@ -3048,62 +3077,68 @@ async def tunnel_down(
         tname_arg: str,
         pending_path: Path,
     ) -> tuple[bool, bool, str | None]:
-        """Deregister a pending registration using its own saved binding and dedicated isolated SSH config.
+        """Deregister every unresolved pending registration using its own saved binding and dedicated isolated SSH config.
 
         Never reuses the active tunnel's `<name>.ssh_config` (which may have been overwritten if the
-        tunnel name was restarted with a different SSH port or bridge).
-        Returns `(ok, deregistered, error)`.
+        tunnel name was restarted with a different SSH port, bridge, or isolation mode).
+        Returns `(all_ok, any_deregistered, error)`.
         """
-        preg = read_json(pending_path)
-        binding = preg.get("binding") if isinstance(preg, dict) else None
-        if not (
-            isinstance(binding, dict)
-            and binding.get("bridge")
-            and binding.get("registeredAs")
-            and preg.get("requestId")
-            and preg.get("recoverySecret")
-        ):
-            return (True, False, None)
-        pending_iso_path: Path | None = None
-        if bool(binding.get("isolatedSshConfig")):
-            # Always rebuild a dedicated isolated config strictly from `binding` so no active tunnel
-            # restart can redirect pending deregistration to a different host or port.
-            pending_iso_path = _write_isolated_ssh_config(
-                state_dir,
-                tname_arg,
-                str(binding["bridge"]),
-                list(binding.get("sshOptions") or []),
-                target_path=_pending_iso_config_path(state_dir, tname_arg),
-            )
-        try:
-            dres = await _call_bridge_deregister(
-                bridge=binding["bridge"],
-                ssh_options=list(binding.get("sshOptions") or []),
-                isolated_config_path=pending_iso_path,
-                name=binding["registeredAs"],
-                registration_token="",
-                fingerprint=None,
-                origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
-                recovery_request_id=str(preg["requestId"]),
-                epoch=int(preg.get("epoch") or 1),
-                recovery_secret=str(preg["recoverySecret"]),
-                bridge_rpc_fn=bridge_rpc_fn,
-            )
+        entries = _read_pending_entries(pending_path)
+        if not entries:
             with suppress(OSError):
                 pending_path.unlink(missing_ok=True)
-            if pending_iso_path is not None:
-                with suppress(OSError):
-                    pending_iso_path.unlink(missing_ok=True)
-            return (True, bool(dres.get("deregistered")), None)
-        except Exception as exc:
-            if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
-                with suppress(OSError):
-                    pending_path.unlink(missing_ok=True)
+            return (True, False, None)
+        remaining: list[dict[str, Any]] = []
+        any_deregistered = False
+        errors: list[str] = []
+        pending_iso_file = _pending_iso_config_path(state_dir, tname_arg)
+        for preg in entries:
+            binding = preg.get("binding") if isinstance(preg, dict) else None
+            if not (
+                isinstance(binding, dict)
+                and binding.get("bridge")
+                and binding.get("registeredAs")
+                and preg.get("requestId")
+                and preg.get("recoverySecret")
+            ):
+                continue
+            pending_iso_path: Path | None = None
+            if bool(binding.get("isolatedSshConfig")):
+                # Always rebuild a dedicated isolated config strictly from `binding` so no active tunnel
+                # restart can redirect pending deregistration to a different host, port, or SSH config.
+                pending_iso_path = _write_isolated_ssh_config(
+                    state_dir,
+                    tname_arg,
+                    str(binding["bridge"]),
+                    list(binding.get("sshOptions") or []),
+                    target_path=pending_iso_file,
+                )
+            try:
+                dres = await _call_bridge_deregister(
+                    bridge=binding["bridge"],
+                    ssh_options=list(binding.get("sshOptions") or []),
+                    isolated_config_path=pending_iso_path,
+                    name=binding["registeredAs"],
+                    registration_token="",
+                    fingerprint=None,
+                    origin_node=str(binding.get("originNode") or local_node_id or default_local_node_id()),
+                    recovery_request_id=str(preg["requestId"]),
+                    epoch=int(preg.get("epoch") or 1),
+                    recovery_secret=str(preg["recoverySecret"]),
+                    bridge_rpc_fn=bridge_rpc_fn,
+                )
+                any_deregistered = any_deregistered or bool(dres.get("deregistered"))
+            except Exception as exc:
+                if getattr(exc, "error_code", None) in _PRE_COMMIT_REGISTER_ERRORS:
+                    continue
+                remaining.append(preg)
+                errors.append(str(exc))
+            finally:
                 if pending_iso_path is not None:
                     with suppress(OSError):
                         pending_iso_path.unlink(missing_ok=True)
-                return (True, False, None)
-            return (False, False, str(exc))
+        _write_pending_entries(pending_path, remaining)
+        return (len(remaining) == 0, any_deregistered, "; ".join(errors) if errors else None)
 
     for tname in names:
         state_path = _tunnel_state_path(state_dir, tname)
@@ -3198,30 +3233,15 @@ async def tunnel_down(
                     dereg_ok = False
                     dereg_err = str(exc)
 
-            # Independently clean up any pending registration record under the same tunnel lock,
-            # even if the tunnel name was restarted on a different bridge or SSH port/options.
+            # Always independently clean up every unresolved pending registration record under the
+            # same tunnel lock using each entry's own saved binding (bridge, sshOptions, isolation mode).
             if unregister and pending_reg_path.is_file():
-                preg_peek = read_json(pending_reg_path)
-                pbinding = preg_peek.get("binding") if isinstance(preg_peek, dict) else None
-                same_target_already_dereg = (
-                    rec_dereg_succeeded
-                    and isinstance(pbinding, dict)
-                    and pbinding.get("bridge") == rec.get("bridge")
-                    and pbinding.get("registeredAs") == rec.get("registeredAs")
-                    and list(pbinding.get("sshOptions") or []) == list(rec.get("sshOptions") or [])
-                )
-                if same_target_already_dereg:
-                    with suppress(OSError):
-                        pending_reg_path.unlink(missing_ok=True)
-                    with suppress(OSError):
-                        _pending_iso_config_path(state_dir, tname).unlink(missing_ok=True)
+                pok, pdereg, perr = await _cleanup_pending_registration(tname, pending_reg_path)
+                if pok:
+                    pending_deregistered = pdereg
                 else:
-                    pok, pdereg, perr = await _cleanup_pending_registration(tname, pending_reg_path)
-                    if pok:
-                        pending_deregistered = pdereg
-                    else:
-                        dereg_ok = False
-                        dereg_err = perr if not dereg_err else f"{dereg_err}; {perr}"
+                    dereg_ok = False
+                    dereg_err = perr if not dereg_err else f"{dereg_err}; {perr}"
 
             if dereg_ok and not still_alive:
                 for p in {state_path, read_path}:

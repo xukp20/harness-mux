@@ -2699,3 +2699,219 @@ def test_round7_final_2_fixes(tmp_path: Path, monkeypatch):
         marker_mode="substring",
     )
     assert [e for e in em_final if e["kind"] == "session_marker"] == []
+
+
+def test_round8_final_3_cases(tmp_path: Path, monkeypatch):
+    from harness_mux.drivers.pi import PiDriver
+
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    monkeypatch.setattr(tunnel, "_pid_still_running", lambda _p: True)
+    monkeypatch.setattr(tunnel, "_terminate_pid_tree", lambda *a, **kw: True)
+
+    # 1. B3a: Registered on default SSH route, then restarted same alias with `--isolated-ssh-config` and lost reply ->
+    #    `tunnel_down` deregisters BOTH default-route active registration AND isolated-route pending registration!
+    st_cli_a, st_br_def, st_br_iso = tmp_path / "r8-a-cli", tmp_path / "r8-a-def", tmp_path / "r8-a-iso"
+
+    class _IsoSplitTransport:
+        def __init__(self, spec: nodes.NodeSpec):
+            self.spec = spec
+
+        async def call(self, op, payload, *, request_id=None, origin_node=None, **kw):
+            is_iso = bool(self.spec.ssh_config_file)
+            br_st = st_br_iso if is_iso else st_br_def
+            if op == "ping":
+                return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+            if op == "tunnel.register":
+                res = tunnel.register_ephemeral_tunnel(
+                    state_dir=br_st,
+                    configured_nodes={},
+                    allow_tunnel_registration=True,
+                    authorized_slots={},
+                    name=payload["name"],
+                    remote_port=payload["remotePort"],
+                    remote_user=payload["remoteUser"],
+                    remote_os=payload.get("remoteOs", "auto"),
+                    request_id=request_id,
+                    epoch=payload["epoch"],
+                    origin_node=origin_node or "cli-r8a",
+                    registration_token=payload.get("registrationToken"),
+                    recovery_secret=payload.get("recoverySecret"),
+                )
+                if is_iso:
+                    raise RuntimeError("isolated route dropped reply after commit")
+                return res
+            if op == "tunnel.deregister":
+                return tunnel.deregister_ephemeral_tunnel(
+                    state_dir=br_st,
+                    name=payload["name"],
+                    registration_token=payload.get("registrationToken") or "",
+                    fingerprint=payload.get("fingerprint"),
+                    request_id=payload.get("recoveryRequestId"),
+                    epoch=payload.get("epoch"),
+                    recovery_secret=payload.get("recoverySecret"),
+                    origin_node=origin_node or "cli-r8a",
+                )
+            return {}
+
+    monkeypatch.setattr(rpc, "SshTransport", _IsoSplitTransport)
+    # First: register cleanly on default SSH route
+    up_def = asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_cli_a,
+            bridge="b-same",
+            name="iso-flip",
+            remote_port=22985,
+            isolated_ssh_config=False,
+            register_as="win-same",
+            require_register=True,
+            local_node_id="cli-r8a",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (55901, 10.0, ["ssh"]),
+        )
+    )
+    assert up_def["registeredAs"] == "win-same"
+    assert "win-same" in (state.read_json(tunnel._registry_path(st_br_def)) or {}).get("nodes", {})
+
+    # Second: restart same alias with isolated SSH config, committing on isolated bridge then losing reply!
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli_a,
+                bridge="b-same",
+                name="iso-flip",
+                remote_port=22985,
+                isolated_ssh_config=True,
+                register_as="win-same",
+                require_register=True,
+                local_node_id="cli-r8a",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55902, 20.0, ["ssh"]),
+            )
+        )
+    assert "win-same" in (state.read_json(tunnel._registry_path(st_br_iso)) or {}).get("nodes", {})
+
+    # Now `tunnel_down` MUST deregister BOTH default-route AND isolated-route registrations!
+    down_a = asyncio.run(tunnel.tunnel_down(state_dir=st_cli_a, name="iso-flip", local_node_id="cli-r8a"))
+    assert down_a["status"] == "stopped" and down_a["deregistered"] is True
+    assert "win-same" not in (state.read_json(tunnel._registry_path(st_br_def)) or {}).get("nodes", {})
+    assert "win-same" not in (state.read_json(tunnel._registry_path(st_br_iso)) or {}).get("nodes", {})
+    assert not tunnel._pending_register_path(st_cli_a, "iso-flip").exists()
+
+    # 2. B3b: Lost registration on bridge-old, then successful `up --register-as` on bridge-new under SAME tunnel name ->
+    #    old pending recovery record is preserved, and `tunnel_down` cleans up BOTH bridge-new AND bridge-old!
+    st_cli_b, st_old, st_new = tmp_path / "r8-b-cli", tmp_path / "r8-b-old", tmp_path / "r8-b-new"
+
+    class _TwoBridgeRegTransport:
+        def __init__(self, spec: nodes.NodeSpec):
+            self.spec = spec
+
+        async def call(self, op, payload, *, request_id=None, origin_node=None, **kw):
+            br_st = st_old if self.spec.target == "br-old" else st_new
+            if op == "ping":
+                return {"version": "0.8.0", "capabilities": {"tunnelOps": ["tunnel.register", "tunnel.deregister"]}}
+            if op == "tunnel.register":
+                res = tunnel.register_ephemeral_tunnel(
+                    state_dir=br_st,
+                    configured_nodes={},
+                    allow_tunnel_registration=True,
+                    authorized_slots={},
+                    name=payload["name"],
+                    remote_port=payload["remotePort"],
+                    remote_user=payload["remoteUser"],
+                    remote_os=payload.get("remoteOs", "auto"),
+                    request_id=request_id,
+                    epoch=payload["epoch"],
+                    origin_node=origin_node or "cli-r8b",
+                    registration_token=payload.get("registrationToken"),
+                    recovery_secret=payload.get("recoverySecret"),
+                )
+                if self.spec.target == "br-old":
+                    raise RuntimeError("br-old dropped reply after commit")
+                return res
+            if op == "tunnel.deregister":
+                return tunnel.deregister_ephemeral_tunnel(
+                    state_dir=br_st,
+                    name=payload["name"],
+                    registration_token=payload.get("registrationToken") or "",
+                    fingerprint=payload.get("fingerprint"),
+                    request_id=payload.get("recoveryRequestId"),
+                    epoch=payload.get("epoch"),
+                    recovery_secret=payload.get("recoverySecret"),
+                    origin_node=origin_node or "cli-r8b",
+                )
+            return {}
+
+    monkeypatch.setattr(rpc, "SshTransport", _TwoBridgeRegTransport)
+    with pytest.raises(tunnel.TunnelUsageError):
+        asyncio.run(
+            tunnel.tunnel_up(
+                state_dir=st_cli_b,
+                bridge="br-old",
+                name="switch-br",
+                remote_port=22986,
+                register_as="win-old-b",
+                require_register=True,
+                local_node_id="cli-r8b",
+                check_local_port_fn=lambda _p: True,
+                skip_bridge_checks=True,
+                spawn_fn=lambda **kw: (55903, 10.0, ["ssh"]),
+            )
+        )
+    # Now successfully register on replacement bridge `br-new` using the SAME tunnel name!
+    up_new = asyncio.run(
+        tunnel.tunnel_up(
+            state_dir=st_cli_b,
+            bridge="br-new",
+            name="switch-br",
+            remote_port=22987,
+            register_as="win-new-b",
+            require_register=True,
+            local_node_id="cli-r8b",
+            check_local_port_fn=lambda _p: True,
+            skip_bridge_checks=True,
+            spawn_fn=lambda **kw: (55904, 20.0, ["ssh"]),
+        )
+    )
+    assert up_new["registeredAs"] == "win-new-b"
+    # Old pending entry must STILL be preserved alongside the new active registration!
+    assert tunnel._pending_register_path(st_cli_b, "switch-br").exists()
+    assert "win-old-b" in (state.read_json(tunnel._registry_path(st_old)) or {}).get("nodes", {})
+    assert "win-new-b" in (state.read_json(tunnel._registry_path(st_new)) or {}).get("nodes", {})
+
+    # `tunnel_down` removes BOTH `win-new-b` on `br-new` AND `win-old-b` on `br-old`!
+    down_b = asyncio.run(tunnel.tunnel_down(state_dir=st_cli_b, name="switch-br", local_node_id="cli-r8b"))
+    assert down_b["status"] == "stopped" and down_b["deregistered"] is True
+    assert "win-new-b" not in (state.read_json(tunnel._registry_path(st_new)) or {}).get("nodes", {})
+    assert "win-old-b" not in (state.read_json(tunnel._registry_path(st_old)) or {}).get("nodes", {})
+    assert not tunnel._pending_register_path(st_cli_b, "switch-br").exists()
+
+    # 3. M9b: Pi `message_update` + `message_end` + `turn_end` emits ONLY ONE `session_marker` wake!
+    pi_frames = [
+        json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Working\n\nREADY, pre"}}),
+        json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "pared"}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Working\n\nREADY, prepared"}]}}),
+        json.dumps({"type": "turn_end", "text": "Working\n\nREADY, prepared"}),
+    ]
+    st_pi = SessionOverlayStore(tmp_path / "r8-pi")
+    s_pi = st_pi.create_session("pi", title="pi-dedup", cwd=str(tmp_path))
+    sid_pi = s_pi["sessionId"]
+    w_pi: dict = {}
+    pi_markers: list[dict] = []
+    for raw_line in pi_frames:
+        parsed = PiDriver.parse_frame(raw_line)
+        if parsed is None:
+            continue
+        parsed["turnId"] = "t1"
+        st_pi.append_event("pi", sid_pi, parsed)
+        em, _ = drv_wait.evaluate_driver_sessions(
+            st_pi,
+            [{"harness": "pi", "sessionId": sid_pi}],
+            node_id="local",
+            working_sessions=w_pi,
+            markers=["READY"],
+            marker_mode="substring",
+        )
+        pi_markers.extend(e for e in em if e["kind"] == "session_marker")
+    assert len(pi_markers) == 1, f"Pi message_update+message_end+turn_end emitted duplicate wakes: {pi_markers}"
