@@ -4,6 +4,25 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.9.0] - 2026-12-09
+
+### 新功能
+- **通用 ACP 协议驱动（`--harness acp --agent <profile>`）**：纯 Python 标准库实现 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) JSON-RPC 2.0 over stdio，直接复用后台 `_driver-run` 执行器、轻量 `SessionOverlayStore`、三态崩溃安全回执与跨机 SSH `driver.*` RPC，并保持 `<node>:acp:<sessionId>` 三段地址格式零冲突。
+  - 内置 6 款本地二进制 Profile（`cursor`、`opencode`、`copilot`、`gemini-cli`、`qwen`、`droid`），并支持在 `config.json` 中自定义 `drivers.acp.profiles` / `defaultAgent` / `initTimeout`；`hmux harness doctor`、`ping` 与 `node inventory` 纯文件系统探测可用性（绝不拉起子进程）。
+  - 强制落实 5 条生命周期护栏：零运行时 `npx` 下载且握手超时 `initTimeout` 独立控制；多轮 `session/load` 期间严格丢弃历史回放推送（绝不重复写日志或触发 `wait`/`watch` 误唤醒）；非阻塞应答 `session/request_permission`（默认保守拒绝 `deny` 并记入 `events.jsonl`）；创建时即缓存 `loadSession` 能力并在不支持多轮时标明 `singleTurnOnly`（后续 `send` 直接返回退出码 `2`）；零客户端 `fs`/`terminal` 回调，中断时先发 `session/cancel` 再清理整个进程树（POSIX `killpg` / Windows Job Object）。
+- **严格只读实时流（`hmux watch`）**：面向人类/UI 的实时会话流查看（支持 `--format text|json|quiet`、`--cursor`、`--timeout`、`--follow` 及跨 SSH `driver.read` 长轮询），与面向 Agent 的 `hmux wait` 彻底解耦——零 `CursorStore.lease`、绝不修改任何游标或签收状态、绝不触碰 `mail`/`inbox`，`Ctrl+C`（退出码 `130`）安全断开且绝不中断后台运行中的任务。
+- **高频 CLI 顺手优化（100% 保持默认向后兼容）**：
+  - 顶层 `-V` / `--version`。
+  - `list --limit N`（本地、远端 SSH `list`/`driver.list` 与 `--node all` 聚合全支持）。
+  - `HMUX_NODE` 环境变量指定默认远端节点（显式 `--node` 与 `--node local` 优先；本机管理命令自动忽略）。
+  - `--session last` / `--thread last` 与唯一短前缀解析（覆盖 `read`、`status`、`send`、`fork`、`interrupt`、`wait`、`watch`；前缀歧义返回退出码 `2` 与候选列表）。
+  - `create --ephemeral` 一次性会话：在 `--wait` 到达终态后自动清理覆盖层状态（非 `--wait` 临时会话亦由 `hmux gc` 回收）。
+  - `--format {json,text,quiet}`（覆盖 `list`、`read`、`status`、`doctor`、`create`、`send`，默认仍为 `json`；`quiet` 仅输出最终回复正文）。
+  - 标准输入管道（`--message-file -` 与 `mail send --body-file -`），并支持与 `--message` / `--body` 组合空行拼接；`read` 新增返回不透明 `nextCursor` 与 `--cursor` 增量读取。
+
+### 文档
+- 同步更新中英文 `README.md` / `README.zh-CN.md`、纯矢量重绘中英文 `assets/diagrams/{en,zh-CN}/supported-harnesses.png`（5 原生驱动并列第 6 支柱 ACP 及下方 ACP 桥接扩展工具展示）、`docs/drivers.md`、`docs/usage.md`（及 `docs/zh-CN/` 中文镜像），并在 README 新增 [`openclaw/acpx`](https://github.com/openclaw/acpx) 与 [ACP](https://agentclientprotocol.com) 参考链接。
+
 ## [0.8.2] - 2026-12-09
 
 ### 修复

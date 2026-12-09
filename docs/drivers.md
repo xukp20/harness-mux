@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/drivers.md)
 
-Starting in `v0.8.0`, `hmux` treats every supported CLI agent runtime (`codex`, `claude`, `pi`, `agy`, `dsh`) as an equal Layer 1 `SessionDriver` behind one unified CLI & RPC surface (`create`, `send`, `list`, `read`, `status`, `interrupt`, `fork`, `wait`), while keeping Codex's multi-provider `app-server` runtime and non-Codex detached CLI sessions cleanly decoupled.
+Starting in `v0.8.0` (and expanded with universal ACP in `v0.9.0`), `hmux` treats every supported CLI agent runtime (`codex`, `claude`, `pi`, `agy`, `dsh`, and universal `acp`) as an equal Layer 1 `SessionDriver` behind one unified CLI & RPC surface (`create`, `send`, `list`, `read`, `status`, `watch`, `interrupt`, `fork`, `wait`), while keeping Codex's multi-provider `app-server` runtime and non-Codex detached CLI/ACP sessions cleanly decoupled.
 
 ## Architecture & Single Source of Truth (SSOT)
 
@@ -22,6 +22,7 @@ Starting in `v0.8.0`, `hmux` treats every supported CLI agent runtime (`codex`, 
 | `pi` | detached CLI (`-p --mode json --session`) | Yes | Yes (`--fork`) | Yes | Yes (`--thinking`) | No | `0.73.0`, `1.8.0` | `HMUX_PI_BINARY` / `drivers.pi.binary` |
 | `agy` (`gemini` alias) | detached CLI (`--output-format stream-json -p`) | Yes | No | No | Yes | Yes (`--mode`) | `1.5.26` | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
 | `dsh` | detached CLI (`--profile headless --json -`) | Yes | No | No | No | Yes | `0.2.2-rc.5` | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+| `acp` | pure-stdlib ACP JSON-RPC 2.0 over stdio (`--agent <profile>`) | Yes | No | No | No | Yes | Built-in: `cursor`, `opencode`, `copilot`, `gemini-cli`, `qwen`, `droid` | `drivers.acp.profiles.<name>` |
 
 > **Resilience across upstream CLI versions**: Detached drivers only rely on 4 minimal signals (OS exit code, session/conversation ID, assistant text, and terminal error/permission state) and include a shallow generic JSON + bounded plain-text stdout fallback (`schemaFallback: true`) so future CLI format updates never silently drop output.
 
@@ -78,4 +79,60 @@ hmux config unset --driver claude
 
 # Clean old rotated session logs and finished receipts (active & delivery_unknown receipts are preserved)
 hmux gc --max-age-days 14
+```
+
+## Universal ACP Driver (`--harness acp --agent <profile>`)
+
+`v0.9.0` adds a pure-Python-stdlib [Agent Client Protocol (ACP)](https://agentclientprotocol.com) JSON-RPC 2.0 stdio driver under `--harness acp --agent <profile>`, preserving 3-segment `<node>:acp:<sessionId>` routing without polluting the native harness list.
+
+### Built-in & Custom ACP Profiles
+
+Built-in profiles resolve strictly to local binaries (zero runtime `npx` downloads):
+
+| Profile (`--agent`) | Default Local Command |
+| :--- | :--- |
+| `cursor` | `cursor-agent acp` |
+| `opencode` | `opencode acp` |
+| `copilot` | `copilot --acp --stdio` |
+| `gemini-cli` | `gemini --acp` |
+| `qwen` | `qwen --acp` |
+| `droid` | `droid exec --output-format acp` |
+
+Add or override profiles in `~/.config/hmux/config.json`:
+
+```json
+{
+  "drivers": {
+    "acp": {
+      "defaultAgent": "cursor",
+      "initTimeout": 15,
+      "profiles": {
+        "my-agent": {
+          "command": ["/abs/path/to/my-agent", "--acp"],
+          "permissionPolicy": "deny",
+          "initTimeout": 20
+        }
+      }
+    }
+  }
+}
+```
+
+### 5 Enforced ACP Lifecycle Invariants
+
+1. **Local binaries only + separate `initTimeout`**: No runtime `npx` downloads; handshake (`initialize`, `session/new`, `session/load`) uses `initTimeout` (default `15s`) independently of turn duration.
+2. **Strict `session/load` history replay suppression**: Replayed `session/update` notifications received while `session/load` is in flight are discarded so they never duplicate `events.jsonl` or false-wake `wait --wake-on-marker` / `watch`.
+3. **Non-blocking `session/request_permission` handling**: Evaluated immediately against `--permission-mode` or profile `permissionPolicy` (default conservative `deny`) and logged into `events.jsonl`; never blocks on stdin.
+4. **Upfront `singleTurnOnly` detection**: Caches `agentCapabilities.loadSession` on `create`. Adapters without `loadSession` are marked `singleTurnOnly: true` immediately with a warning, and follow-up `send` fails fast with exit code `2` (`UnsupportedCapabilityError`).
+5. **Minimal client surface & graceful interrupt**: Advertises zero client `fs`/`terminal` capabilities (unexpected callbacks get JSON-RPC `-32601`). `hmux interrupt` sends ACP `session/cancel` first with a short grace window before tearing down the process tree (`killpg` / Windows Job Object).
+
+## Read-Only Live Stream: `hmux watch` vs `hmux wait`
+
+- **`hmux wait` waits for results (agent-facing)**: acquires an exclusive `CursorStore.lease`, advances consumer cursors, and multiplexes Codex threads, driver sessions, and `inbox` channels.
+- **`hmux watch` watches progress (human/UI-facing)**: strictly **read-only** — zero lease, never mutates cursors or acks, never touches `mail`/`inbox`, and detaches cleanly on `Ctrl+C` without interrupting the running turn.
+
+```bash
+# Stream the most recent session live (or pass --cursor from `hmux read`)
+hmux watch --session last --format text
+hmux --node mac-local watch --session acp:<SESSION_ID> --format json
 ```

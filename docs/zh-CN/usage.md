@@ -5,10 +5,10 @@
 使用已安装的 `hmux` 命令；在便携包或源码目录中也可通过带运行时依赖的 Python 执行 `python scripts/run.py`。全局选项放在子命令之前：
 
 ```text
-hmux [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
+hmux [-V|--version] [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
 ```
 
-`cpr` 命令与 `python -m codex_provider_runtime.cli` 在 `v0.x` 中全程兼容。第 2 层消息与存储详见 [消息总线指南](messaging.md) 与 [架构设计](architecture.md)；5 个 harness 的单独配置见 [Harness 配置指南](harnesses/README.md)。
+`cpr` 命令与 `python -m codex_provider_runtime.cli` 在 `v0.x` 中全程兼容。可设置环境变量 `HMUX_NODE=<节点名>` 作为默认远端目标（显式传 `--node local` 强制回到本机；`config` / `tunnel` / `node` / `harness` 等本机管理命令自动忽略 `HMUX_NODE`）。第 2 层消息与存储详见 [消息总线指南](messaging.md) 与 [架构设计](architecture.md)；各 harness 的单独配置见 [Harness 配置指南](harnesses/README.md)。
 
 在 Windows 上，`hmux` 会通过原生 `codex.exe` 的字节代理连接本地 socket，并在每次初始化时通过 Win32 原生 API 自动将托管 socket 目录收紧为仅当前用户可访问的受保护 DACL（自动原位修复旧目录残留的 `SYSTEM`/`Administrators` 显式权限）。`--home` 用于指定原生 `CODEX_HOME`（默认 `~/.codex`）；`--state-dir`（或 `HMUX_STATE_DIR`）覆盖节点本地状态目录；`--as`（或 `HMUX_AGENT`，别名 `--sender`）指定对等身份（同时传冲突值退出 `2`）。切勿将任何 API 凭据放入命令行参数或消息正文。
 
@@ -74,6 +74,8 @@ hmux wait --thread THREAD_ID --turn TURN_ID --timeout 3600
 hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INTERRUPT_REQUEST_ID
 ```
 
+`send` / `create` / `fork` / `resume` 均支持 `--message-file -` 从标准输入读取内容，并可与 `--message "补充指令"` 组合拼接（中间自动以空行分隔）；`mail send` 同样支持 `--body-file -` 管道输入。
+
 | 模式 | 行为 |
 | --- | --- |
 | `followup`（默认） | 线程活跃时执行 `steer` 追问，空闲时启动新回合。 |
@@ -93,6 +95,27 @@ hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INTERRUPT_REQUEST_
 | `5` | 等待超时。 |
 | `6` | 等待用户输入，含未响应的原生反向请求（单线程 wait 模式）。 |
 | `130` | 本客户端被中断（远端原生任务可能仍在运行）。 |
+
+## 顺手 CLI 优化与只读 `watch`（`v0.9.0+`）
+
+```bash
+# 版本查看、条数限制与面向人类的文本输出
+hmux -V
+hmux list --harness all --limit 10 --format text
+hmux status --session last --format text
+hmux doctor --format text
+
+# 一次性用完即清会话，仅输出最终回复正文
+hmux create --harness claude --ephemeral --wait --format quiet --message "总结本仓库结构"
+
+# 管道传入 diff 并附带追问指令，支持 `--session last` 与唯一短前缀
+git diff | hmux send --session last --message-file - --message "检查边界条件" --wait --format quiet
+hmux read --session <短前缀> --format text
+
+# 严格只读实时流（零租约、不推进游标、Ctrl+C 安全断开）
+hmux watch --session last --format text
+hmux read --session last   # 非 Codex 驱动返回不透明 `nextCursor`，可供 `read --cursor` / `watch --cursor` 复用（Codex 线程显式拒绝 `--cursor`）
+```
 
 ## 多目标等待与结构化收件箱
 

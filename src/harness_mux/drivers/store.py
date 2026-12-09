@@ -1,6 +1,7 @@
 """Node-local session overlay store, exclusive native-session locks, and 3-state receipts."""
 from __future__ import annotations
 
+import base64
 from collections import deque
 from contextlib import contextmanager, suppress
 import copy
@@ -9,13 +10,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any
 import uuid
 
 from ..config import CANONICAL_HARNESSES, ConfigUsageError, normalize_harness_name
 from ..state import FileLock, atomic_json, key, private_dir, read_json
-from .base import DriverDeliveryUnknownError
+from .base import ACTIVE_SESSION_STATUSES, DriverDeliveryUnknownError
 
 SESSION_SCHEMA_VERSION = 1
 DEFAULT_MAX_EVENTS_BYTES = 10 * 1024 * 1024  # 10 MiB before rotation
@@ -54,6 +56,61 @@ def validate_session_id(session_id: str) -> str:
     if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
         raise ConfigUsageError(f"Invalid session ID (reserved device name): {session_id!r}")
     return cleaned
+
+
+def encode_event_cursor(
+    *,
+    seq: int,
+    log_generation: int = 1,
+    segment: str | None = None,
+    offset: int = 0,
+    segment_generation: int | None = None,
+) -> str:
+    """Encode an opaque, URL-safe read/watch incremental event cursor."""
+    payload: dict[str, Any] = {
+        "v": 1,
+        "seq": max(0, int(seq)),
+        "gen": max(1, int(log_generation)),
+    }
+    if segment is not None:
+        payload["seg"] = str(segment)
+        payload["off"] = max(0, int(offset))
+        if segment_generation is not None:
+            payload["sgen"] = int(segment_generation)
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_event_cursor(cursor: str) -> dict[str, Any]:
+    """Decode an opaque read/watch cursor produced by `encode_event_cursor`."""
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ConfigUsageError("Cursor must be a non-empty opaque token")
+    token = cursor.strip()
+    padding = "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode((token + padding).encode("ascii"))
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ConfigUsageError(f"Invalid --cursor token: {exc}") from exc
+    if not isinstance(obj, dict) or obj.get("v") != 1:
+        raise ConfigUsageError("Invalid or unsupported --cursor token version")
+    seq = obj.get("seq")
+    gen = obj.get("gen", 1)
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        raise ConfigUsageError("Invalid --cursor token: seq must be a nonnegative integer")
+    if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
+        raise ConfigUsageError("Invalid --cursor token: gen must be a positive integer")
+    out: dict[str, Any] = {"seq": seq, "gen": gen}
+    if isinstance(obj.get("seg"), str) and obj["seg"]:
+        off = obj.get("off", 0)
+        if not isinstance(off, int) or isinstance(off, bool) or off < 0:
+            raise ConfigUsageError("Invalid --cursor token: off must be a nonnegative integer")
+        out["seg"] = obj["seg"]
+        out["off"] = off
+        sgen = obj.get("sgen")
+        if isinstance(sgen, int) and not isinstance(sgen, bool) and sgen >= 1:
+            out["sgen"] = sgen
+    return out
 
 
 def _stable_hash(payload: Any) -> str:
@@ -146,6 +203,8 @@ class SessionOverlayStore:
         effort: str | None = None,
         permission_mode: str | None = None,
         parent_session_id: str | None = None,
+        ephemeral: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id or uuid.uuid4().hex[:16])
@@ -164,6 +223,7 @@ class SessionOverlayStore:
             "effort": effort,
             "permissionMode": permission_mode,
             "parentSessionId": parent_session_id,
+            "ephemeral": bool(ephemeral),
             "status": "idle",
             "createdAt": now,
             "updatedAt": now,
@@ -181,17 +241,89 @@ class SessionOverlayStore:
             "lastError": None,
             "lastAssistantPreview": None,
         }
+        if extra:
+            record.update(extra)
         with self.lock_session(canonical, sid):
             if self.meta_path(canonical, sid).exists():
                 raise ConfigUsageError(f"Session '{sid}' already exists for harness '{canonical}'")
             atomic_json(self.meta_path(canonical, sid), record)
         return record
 
+    def purge_session(
+        self,
+        harness: str,
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+    ) -> bool:
+        """Race-safe purge of an inactive session's overlay directory (used for `--ephemeral` and `gc`).
+
+        Unlinks `session.json` while holding `session.lock` after verifying no active or newer turn
+        owns the session, so a concurrent `send` can never reserve a turn into a directory about to be deleted.
+        """
+        canonical = normalize_harness_name(harness)
+        sid = validate_session_id(session_id)
+        sdir = self.session_dir(canonical, sid)
+        if not sdir.exists():
+            return False
+        mpath = self.meta_path(canonical, sid)
+        with self.lock_session(canonical, sid, timeout=5.0):
+            cur = self.read_session(canonical, sid)
+            if cur is None:
+                return False
+            if cur.get("status") in ACTIVE_SESSION_STATUSES or cur.get("activeTurnId") is not None:
+                return False
+            if cur.get("deferredReceipts") or cur.get("activeRequestId") is not None:
+                return False
+            if expected_turn_id is not None and cur.get("lastTurnId") != expected_turn_id:
+                return False
+            # Atomically retire session visibility under the same lock used by spawn_detached_turn.
+            # Never touch logs/directory if retiring session.json fails (e.g., Windows sharing violation).
+            retired = False
+            for _ in range(4):
+                try:
+                    mpath.unlink(missing_ok=True)
+                    retired = not mpath.exists()
+                    if retired:
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            if not retired:
+                return False
+        # Remove the remaining directory tree after releasing session.lock (Windows-safe).
+        try:
+            shutil.rmtree(sdir)
+            return True
+        except OSError:
+            for child in list(sdir.iterdir()):
+                if child.name == "session.lock":
+                    continue
+                with suppress(OSError):
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+            with suppress(OSError):
+                (sdir / "session.lock").unlink(missing_ok=True)
+            with suppress(OSError):
+                sdir.rmdir()
+            return not mpath.exists()
+
+    @staticmethod
+    def _sanitize_session_record(data: Any) -> dict[str, Any] | None:
+        if not isinstance(data, dict):
+            return None
+        if "acpEnv" in data:
+            cleaned = dict(data)
+            cleaned.pop("acpEnv", None)
+            return cleaned
+        return data
+
     def read_session(self, harness: str, session_id: str) -> dict[str, Any] | None:
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
         data = read_json(self.meta_path(canonical, sid))
-        return data if isinstance(data, dict) else None
+        return self._sanitize_session_record(data)
 
     def update_session(
         self, harness: str, session_id: str, patch: dict[str, Any], *, _locked: bool = False
@@ -234,7 +366,7 @@ class SessionOverlayStore:
             for child in sorted(hdir.iterdir()):
                 if not child.is_dir() or child.name.startswith("."):
                     continue
-                rec = read_json(child / "session.json")
+                rec = self._sanitize_session_record(read_json(child / "session.json"))
                 if not isinstance(rec, dict):
                     continue
                 if provider and rec.get("provider") != provider:
@@ -254,11 +386,30 @@ class SessionOverlayStore:
     ) -> dict[str, Any]:
         if session_id:
             sid = validate_session_id(session_id)
+            if sid == "last":
+                rows = self.list_sessions(harness=harness)
+                if not rows:
+                    scope_msg = f" for harness '{harness}'" if harness and harness != "all" else ""
+                    raise ConfigUsageError(f"No sessions found{scope_msg}")
+                return rows[0]
+
             if harness and harness != "all":
                 rec = self.read_session(harness, sid)
-                if rec is None:
-                    raise ConfigUsageError(f"Unknown session '{sid}' for harness '{harness}'")
-                return rec
+                if rec is not None:
+                    return rec
+                # Fallback to unique prefix match within the requested harness
+                rows = self.list_sessions(harness=harness)
+                pref = [r for r in rows if str(r.get("sessionId") or "").startswith(sid)]
+                if len(pref) == 1:
+                    return pref[0]
+                if len(pref) > 1:
+                    cands = ", ".join(str(m["sessionId"]) for m in pref[:8])
+                    raise ConfigUsageError(
+                        f"Ambiguous session prefix '{sid}' for harness '{harness}' "
+                        f"(matches: {cands}); specify a longer prefix or full session ID"
+                    )
+                raise ConfigUsageError(f"Unknown session '{sid}' for harness '{harness}'")
+
             matches = []
             for h in CANONICAL_HARNESSES:
                 if h == "codex":
@@ -266,12 +417,24 @@ class SessionOverlayStore:
                 rec = self.read_session(h, sid)
                 if rec is not None:
                     matches.append(rec)
-            if not matches:
-                raise ConfigUsageError(f"Unknown session '{sid}'")
+            if len(matches) == 1:
+                return matches[0]
             if len(matches) > 1:
                 names = ", ".join(m["harness"] for m in matches)
                 raise ConfigUsageError(f"Session '{sid}' exists in multiple harnesses ({names}); specify --harness")
-            return matches[0]
+
+            # Fallback to unique prefix match across all non-Codex overlay harnesses
+            rows = self.list_sessions(harness=None)
+            pref = [r for r in rows if str(r.get("sessionId") or "").startswith(sid)]
+            if len(pref) == 1:
+                return pref[0]
+            if len(pref) > 1:
+                cands = ", ".join(f"{m['harness']}:{m['sessionId']}" for m in pref[:8])
+                raise ConfigUsageError(
+                    f"Ambiguous session prefix '{sid}' (matches: {cands}); "
+                    "specify a longer prefix, full session ID, or --harness"
+                )
+            raise ConfigUsageError(f"Unknown session '{sid}'")
 
         if name:
             rows = self.list_sessions(harness=harness)
@@ -348,11 +511,14 @@ class SessionOverlayStore:
         harness: str,
         session_id: str,
         event: dict[str, Any],
+        *,
+        _locked: bool = False,
     ) -> dict[str, Any]:
         """Append a normalized event with monotonic `seq`, crash recovery, and log-rotation awareness."""
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
-        with self.lock_session(canonical, sid):
+
+        def _do_append() -> dict[str, Any]:
             current = self.read_session(canonical, sid)
             if current is None:
                 raise ConfigUsageError(f"Unknown session '{sid}' for harness '{canonical}'")
@@ -421,6 +587,11 @@ class SessionOverlayStore:
             current["updatedAt"] = record["ts"]
             atomic_json(self.meta_path(canonical, sid), current)
             return record
+
+        if _locked:
+            return _do_append()
+        with self.lock_session(canonical, sid):
+            return _do_append()
 
     def read_events_incremental(
         self,
@@ -700,6 +871,183 @@ class SessionOverlayStore:
     def receipt_lock_path(self, request_id: str) -> Path:
         return self.receipts_root / f"drv-{key(request_id)}.lock"
 
+    def _resolve_existing_receipt(
+        self,
+        request_id: str,
+        existing: dict[str, Any],
+        fp: str,
+        *,
+        harness: str,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        if existing.get("fingerprint") != fp:
+            raise ConfigUsageError(
+                f"Request ID '{request_id}' was already used with a different payload"
+            )
+        state = existing.get("state")
+        if state in {"running", "finished", "interrupted"} and isinstance(existing.get("result"), dict):
+            return {**existing["result"], "idempotent": True}
+        # pending (crashed mid-spawn) or delivery_unknown -> fail closed with exit 7!
+        raise DriverDeliveryUnknownError(
+            f"Request ID '{request_id}' is in ambiguous state '{state}'; "
+            "inspect session status/read before retrying with a new request ID",
+            harness=harness,
+            session_id=existing.get("sessionId") or session_id,
+            request_id=request_id,
+        )
+
+    @staticmethod
+    def _same_receipt_reservation(first: dict[str, Any], second: dict[str, Any]) -> bool:
+        """Verify two reads at the same receipt path belong to the same original reservation."""
+        r1 = first.get("reservationId")
+        r2 = second.get("reservationId")
+        if r1 is not None or r2 is not None:
+            return r1 == r2
+        return (
+            first.get("sessionId") == second.get("sessionId")
+            and first.get("createdAt") == second.get("createdAt")
+            and first.get("fingerprint") == second.get("fingerprint")
+        )
+
+    def _replay_from_disappeared_receipt(
+        self,
+        request_id: str,
+        matched_existing: dict[str, Any],
+        reconciled_rec: dict[str, Any] | None,
+        fp: str,
+        *,
+        harness: str,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        """Preserve a matched replay decision if GC removed (or replaced) the receipt during reconciliation.
+
+        Never borrows a newer turn's session status: recovers the matched turn's own terminal event
+        when available, or uses `reconciled_rec` only when it still matches the same turn, falling back
+        to the original receipt snapshot otherwise.
+        """
+        target_harness = str(matched_existing.get("harness") or harness)
+        target_sid = matched_existing.get("sessionId") or session_id
+        orig_result = matched_existing.get("result") if isinstance(matched_existing.get("result"), dict) else {}
+        matched_turn = orig_result.get("turnId")
+
+        # 1. If we know the exact turnId, prefer its durable terminal event in events.jsonl.
+        recovered_status: str | None = None
+        if target_sid and matched_turn:
+            from .runner import _find_terminal_event_for_turn, _status_from_terminal_event
+
+            ev = _find_terminal_event_for_turn(self, target_harness, str(target_sid), str(matched_turn))
+            if ev is not None:
+                recovered_status = _status_from_terminal_event(ev)
+
+        # 2. Only borrow `reconciled_rec["status"]` when ownership of this session & turn is established:
+        #    - If `turnId` is known: `reconciled_rec["lastTurnId"]` must equal that exact `turnId`.
+        #    - If `turnId` is absent: ONLY for `create`/`fork` reservations that uniquely own `target_sid`
+        #      (never for a `send` whose turn never ran or was rejected!).
+        if recovered_status is None and isinstance(reconciled_rec, dict) and reconciled_rec.get("status") not in ACTIVE_SESSION_STATUSES:
+            if matched_turn:
+                if reconciled_rec.get("lastTurnId") == matched_turn:
+                    recovered_status = str(reconciled_rec.get("status"))
+            elif (
+                matched_existing.get("op") in {"create", "fork"}
+                and reconciled_rec.get("sessionId") == target_sid
+                and int(reconciled_rec.get("turnCount") or 0) <= 1
+            ):
+                recovered_status = str(reconciled_rec.get("status"))
+
+        if recovered_status is not None:
+            base = dict(orig_result)
+            base.setdefault("harness", target_harness)
+            base["sessionId"] = (reconciled_rec.get("sessionId") if isinstance(reconciled_rec, dict) else None) or target_sid
+            if isinstance(reconciled_rec, dict) and reconciled_rec.get("nativeSessionId") is not None:
+                base.setdefault("nativeSessionId", reconciled_rec.get("nativeSessionId"))
+            if matched_turn is not None:
+                base["turnId"] = matched_turn
+            elif isinstance(reconciled_rec, dict) and reconciled_rec.get("lastTurnId") is not None:
+                base.setdefault("turnId", reconciled_rec.get("lastTurnId"))
+            base["status"] = recovered_status
+            base.setdefault("accepted", True)
+            base["idempotent"] = True
+            return base
+        return self._resolve_existing_receipt(
+            request_id, matched_existing, fp, harness=harness, session_id=session_id
+        )
+
+    def lookup_receipt(
+        self,
+        request_id: str,
+        *,
+        harness: str,
+        op: str,
+        fingerprint_payload: dict[str, Any],
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Locked, read-only replay check that never creates a new `pending` receipt.
+
+        Safe under concurrent GC: if an expired receipt disappears before the lock is acquired,
+        returns `(None, fp)` cleanly without stranding a pending record. Reconciles any matching
+        nonterminal (`pending`/`running`) session outside the receipt lock before deciding replay,
+        and preserves the replay decision if GC removes or replaces the receipt before reacquisition.
+        """
+        fp = _stable_hash({"harness": harness, "op": op, **fingerprint_payload})
+        if not self.receipts_root.exists():
+            return (None, fp)
+        rpath = self.receipt_path(request_id)
+        matched_existing: dict[str, Any] | None = None
+        reconciled_rec: dict[str, Any] | None = None
+        for attempt in range(2):
+            reconcile_target: tuple[str, str] | None = None
+            with FileLock(self.receipt_lock_path(request_id), timeout=15):
+                existing = read_json(rpath)
+                if isinstance(existing, dict):
+                    if matched_existing is not None and not self._same_receipt_reservation(matched_existing, existing):
+                        return (
+                            self._replay_from_disappeared_receipt(
+                                request_id,
+                                matched_existing,
+                                reconciled_rec,
+                                fp,
+                                harness=harness,
+                                session_id=session_id,
+                            ),
+                            fp,
+                        )
+                    if (
+                        attempt == 0
+                        and existing.get("fingerprint") == fp
+                        and existing.get("state") in {"pending", "running"}
+                    ):
+                        target_sid = existing.get("sessionId") or session_id
+                        if target_sid:
+                            matched_existing = existing
+                            reconcile_target = (str(existing.get("harness") or harness), str(target_sid))
+                    if reconcile_target is None:
+                        return (
+                            self._resolve_existing_receipt(
+                                request_id, existing, fp, harness=harness, session_id=session_id
+                            ),
+                            fp,
+                        )
+                elif matched_existing is not None:
+                    return (
+                        self._replay_from_disappeared_receipt(
+                            request_id,
+                            matched_existing,
+                            reconciled_rec,
+                            fp,
+                            harness=harness,
+                            session_id=session_id,
+                        ),
+                        fp,
+                    )
+                else:
+                    return (None, fp)
+            if reconcile_target is not None:
+                from .runner import reconcile_session_liveness
+
+                with suppress(Exception):
+                    reconciled_rec = reconcile_session_liveness(self, reconcile_target[0], reconcile_target[1])
+        return (None, fp)
+
     def begin_receipt(
         self,
         request_id: str,
@@ -709,6 +1057,7 @@ class SessionOverlayStore:
         fingerprint_payload: dict[str, Any],
         session_id: str | None = None,
         extra: dict[str, Any] | None = None,
+        reservation_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """Begin or replay a 3-state mutation receipt.
 
@@ -720,40 +1069,77 @@ class SessionOverlayStore:
         private_dir(self.receipts_root)
         fp = _stable_hash({"harness": harness, "op": op, **fingerprint_payload})
         rpath = self.receipt_path(request_id)
-        with FileLock(self.receipt_lock_path(request_id), timeout=15):
-            existing = read_json(rpath)
-            if isinstance(existing, dict):
-                if existing.get("fingerprint") != fp:
-                    raise ConfigUsageError(
-                        f"Request ID '{request_id}' was already used with a different payload"
+        matched_existing: dict[str, Any] | None = None
+        reconciled_rec: dict[str, Any] | None = None
+        for attempt in range(2):
+            reconcile_target: tuple[str, str] | None = None
+            with FileLock(self.receipt_lock_path(request_id), timeout=15):
+                existing = read_json(rpath)
+                if isinstance(existing, dict):
+                    if matched_existing is not None and not self._same_receipt_reservation(matched_existing, existing):
+                        return (
+                            self._replay_from_disappeared_receipt(
+                                request_id,
+                                matched_existing,
+                                reconciled_rec,
+                                fp,
+                                harness=harness,
+                                session_id=session_id,
+                            ),
+                            fp,
+                        )
+                    if (
+                        attempt == 0
+                        and existing.get("fingerprint") == fp
+                        and existing.get("state") in {"pending", "running"}
+                    ):
+                        target_sid = existing.get("sessionId") or session_id
+                        if target_sid:
+                            matched_existing = existing
+                            reconcile_target = (str(existing.get("harness") or harness), str(target_sid))
+                    if reconcile_target is None:
+                        return (
+                            self._resolve_existing_receipt(
+                                request_id, existing, fp, harness=harness, session_id=session_id
+                            ),
+                            fp,
+                        )
+                elif matched_existing is not None:
+                    return (
+                        self._replay_from_disappeared_receipt(
+                            request_id,
+                            matched_existing,
+                            reconciled_rec,
+                            fp,
+                            harness=harness,
+                            session_id=session_id,
+                        ),
+                        fp,
                     )
-                state = existing.get("state")
-                if state in {"running", "finished", "interrupted"} and isinstance(existing.get("result"), dict):
-                    return ({**existing["result"], "idempotent": True}, fp)
-                # pending (crashed mid-spawn) or delivery_unknown -> fail closed with exit 7!
-                raise DriverDeliveryUnknownError(
-                    f"Request ID '{request_id}' is in ambiguous state '{state}'; "
-                    "inspect session status/read before retrying with a new request ID",
-                    harness=harness,
-                    session_id=existing.get("sessionId") or session_id,
-                    request_id=request_id,
-                )
-            rec_payload: dict[str, Any] = {
-                "requestId": request_id,
-                "storage": "local",
-                "harness": harness,
-                "op": op,
-                "sessionId": session_id,
-                "fingerprint": fp,
-                "state": "pending",
-                "createdAt": time.time(),
-                "updatedAt": time.time(),
-                "result": None,
-            }
-            if extra:
-                rec_payload.update(extra)
-            atomic_json(rpath, rec_payload)
-            return (None, fp)
+                else:
+                    rec_payload: dict[str, Any] = {
+                        "requestId": request_id,
+                        "reservationId": reservation_id or uuid.uuid4().hex,
+                        "storage": "local",
+                        "harness": harness,
+                        "op": op,
+                        "sessionId": session_id,
+                        "fingerprint": fp,
+                        "state": "pending",
+                        "createdAt": time.time(),
+                        "updatedAt": time.time(),
+                        "result": None,
+                    }
+                    if extra:
+                        rec_payload.update(extra)
+                    atomic_json(rpath, rec_payload)
+                    return (None, fp)
+            if reconcile_target is not None:
+                from .runner import reconcile_session_liveness
+
+                with suppress(Exception):
+                    reconciled_rec = reconcile_session_liveness(self, reconcile_target[0], reconcile_target[1])
+        return (None, fp)
 
     def update_receipt(
         self,
@@ -763,6 +1149,7 @@ class SessionOverlayStore:
         session_id: str | None = None,
         result: dict[str, Any] | None = None,
         error: str | None = None,
+        reservation_id: str | None = None,
     ) -> None:
         if state not in _RECEIPT_STATE_RANK:
             raise ValueError(f"Invalid receipt state: {state}")
@@ -771,6 +1158,11 @@ class SessionOverlayStore:
         with FileLock(self.receipt_lock_path(request_id), timeout=15):
             rec = read_json(rpath)
             if not isinstance(rec, dict):
+                return
+            # Never overwrite a replacement receipt belonging to a different session or reservation.
+            if session_id is not None and rec.get("sessionId") is not None and rec.get("sessionId") != session_id:
+                return
+            if reservation_id is not None and rec.get("reservationId") != reservation_id:
                 return
             cur_state = str(rec.get("state") or "pending")
             # Enforce strictly monotonic receipt transitions: once a receipt reaches a terminal state

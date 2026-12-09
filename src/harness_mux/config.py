@@ -52,9 +52,15 @@ TUNNEL_SAFE_SSH_OPTION_KEYS = frozenset({
     "bindaddress",
     "ipqos",
 })
-CANONICAL_HARNESSES = ("codex", "claude", "pi", "agy", "dsh")
+CANONICAL_HARNESSES = ("codex", "claude", "pi", "agy", "dsh", "acp")
 HARNESS_ALIASES = {"gemini": "agy"}
 VALID_DRIVER_PERMISSION_MODES = frozenset({"default", "plan", "accept-edits", "workspace-write", "auto", "bypass"})
+VALID_ACP_PERMISSION_POLICIES = frozenset({
+    "deny",
+    "allow-once",
+    "allow-always",
+    *VALID_DRIVER_PERMISSION_MODES,
+})
 
 
 class ConfigError(RuntimeError):
@@ -294,6 +300,76 @@ def validate_drivers_config(raw: object, *, source_name: str = "drivers config")
             if not math.isfinite(days) or days < 0:
                 raise ConfigUsageError(f"drivers.{hname}.logRetentionDays must be finite and nonnegative")
             cleaned["logRetentionDays"] = days
+        if hname == "acp":
+            if entry.get("defaultAgent") is not None:
+                cleaned["defaultAgent"] = validate_identifier(
+                    str(entry["defaultAgent"]), label="drivers.acp.defaultAgent"
+                )
+            if entry.get("initTimeout") is not None:
+                raw_to = entry["initTimeout"]
+                if isinstance(raw_to, bool):
+                    raise ConfigUsageError("drivers.acp.initTimeout must be a positive finite number")
+                try:
+                    init_to = float(raw_to)
+                except (TypeError, ValueError) as exc:
+                    raise ConfigUsageError("drivers.acp.initTimeout must be a positive finite number") from exc
+                if not math.isfinite(init_to) or init_to <= 0:
+                    raise ConfigUsageError("drivers.acp.initTimeout must be a positive finite number")
+                cleaned["initTimeout"] = init_to
+            if entry.get("profiles") is not None:
+                raw_profiles = entry["profiles"]
+                if not isinstance(raw_profiles, dict):
+                    raise ConfigUsageError("drivers.acp.profiles must be a JSON object")
+                cleaned_profiles: dict[str, dict] = {}
+                for raw_pname, raw_pspec in raw_profiles.items():
+                    pname = validate_identifier(str(raw_pname), label="drivers.acp.profiles key")
+                    if not isinstance(raw_pspec, dict):
+                        raise ConfigUsageError(f"drivers.acp.profiles.{pname} must be a JSON object")
+                    pclean: dict = {}
+                    raw_cmd = raw_pspec.get("command")
+                    if (
+                        not isinstance(raw_cmd, list)
+                        or not raw_cmd
+                        or not all(isinstance(tok, str) and tok.strip() and not any(ord(c) < 32 for c in tok) for tok in raw_cmd)
+                    ):
+                        raise ConfigUsageError(
+                            f"drivers.acp.profiles.{pname}.command must be a non-empty list of printable strings"
+                        )
+                    pclean["command"] = [tok.strip() for tok in raw_cmd]
+                    if raw_pspec.get("permissionPolicy") is not None:
+                        pp = str(raw_pspec["permissionPolicy"]).strip().lower()
+                        if pp not in VALID_ACP_PERMISSION_POLICIES:
+                            raise ConfigUsageError(
+                                f"drivers.acp.profiles.{pname}.permissionPolicy must be one of: "
+                                f"{', '.join(sorted(VALID_ACP_PERMISSION_POLICIES))}"
+                            )
+                        pclean["permissionPolicy"] = pp
+                    if raw_pspec.get("initTimeout") is not None:
+                        raw_pto = raw_pspec["initTimeout"]
+                        if isinstance(raw_pto, bool):
+                            raise ConfigUsageError(f"drivers.acp.profiles.{pname}.initTimeout must be a positive number")
+                        try:
+                            pto = float(raw_pto)
+                        except (TypeError, ValueError) as exc:
+                            raise ConfigUsageError(
+                                f"drivers.acp.profiles.{pname}.initTimeout must be a positive number"
+                            ) from exc
+                        if not math.isfinite(pto) or pto <= 0:
+                            raise ConfigUsageError(f"drivers.acp.profiles.{pname}.initTimeout must be positive")
+                        pclean["initTimeout"] = pto
+                    if raw_pspec.get("env") is not None:
+                        raw_env = raw_pspec["env"]
+                        if not isinstance(raw_env, dict) or not all(
+                            isinstance(ek, str) and ek.strip() and isinstance(ev, str)
+                            and not any(ord(c) < 32 for c in ek + ev)
+                            for ek, ev in raw_env.items()
+                        ):
+                            raise ConfigUsageError(
+                                f"drivers.acp.profiles.{pname}.env must be a string-to-string object"
+                            )
+                        pclean["env"] = {ek.strip(): ev for ek, ev in raw_env.items()}
+                    cleaned_profiles[pname] = pclean
+                cleaned["profiles"] = cleaned_profiles
         if cleaned:
             out[hname] = cleaned
     return out
@@ -874,6 +950,31 @@ def resolve_state_dir(
         "tunnelAuthorizedSlots": configured_tunnel_slots,
         "drivers": configured_drivers,
     }
+
+
+def redact_drivers_config(drivers: dict | None) -> dict:
+    """Return a deep copy of `drivers` with ACP profile `env` values redacted for CLI/RPC display."""
+    if not isinstance(drivers, dict):
+        return {}
+    out: dict = {}
+    for hname, hcfg in drivers.items():
+        if not isinstance(hcfg, dict):
+            out[hname] = hcfg
+            continue
+        cleaned = dict(hcfg)
+        if str(hname).strip().lower() == "acp" and isinstance(cleaned.get("profiles"), dict):
+            redacted_profiles: dict = {}
+            for pname, pcfg in cleaned["profiles"].items():
+                if isinstance(pcfg, dict):
+                    pcopy = dict(pcfg)
+                    if isinstance(pcopy.get("env"), dict):
+                        pcopy["env"] = {str(ek): "<redacted>" for ek in pcopy["env"]}
+                    redacted_profiles[pname] = pcopy
+                else:
+                    redacted_profiles[pname] = pcfg
+            cleaned["profiles"] = redacted_profiles
+        out[hname] = cleaned
+    return out
 
 
 def format_config_text(result: dict) -> str:

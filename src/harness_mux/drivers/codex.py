@@ -131,6 +131,7 @@ class CodexDriver:
         model: str | None = None,
         effort: str | None = None,
         permission_mode: str | None = None,
+        ephemeral: bool = False,
         message: str | None = None,
         wait: bool = False,
         timeout: float = 3600.0,
@@ -139,6 +140,12 @@ class CodexDriver:
     ) -> dict[str, Any]:
         if permission_mode is not None:
             raise UnsupportedCapabilityError("codex", "permission_mode")
+        if ephemeral:
+            raise UnsupportedCapabilityError(
+                "codex",
+                "ephemeral",
+                "Codex threads are persisted by app-server and do not support --ephemeral",
+            )
         tasks = self._ensure_tasks()
         res = await tasks.create(
             provider=provider, title=title, cwd=cwd, model=model, effort=effort, context={}
@@ -193,7 +200,21 @@ class CodexDriver:
             rows = [r for r in rows if needle in (r.get("name") or "").casefold()]
         return [self._thread_to_session(r) for r in rows]
 
-    async def read(self, session_id: str, *, limit: int | None = None) -> dict[str, Any]:
+    async def read(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        wait_seconds: float = 0.0,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        if cursor is not None:
+            raise UnsupportedCapabilityError(
+                "codex",
+                "cursor",
+                "Codex threads do not support --cursor incremental reads; omit --cursor",
+            )
         tasks = self._ensure_tasks()
         row = await tasks.resolve(thread=session_id)
         thread = await tasks.read(row)

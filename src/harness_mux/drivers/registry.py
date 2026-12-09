@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import CANONICAL_HARNESSES, ConfigUsageError, normalize_harness_name
+from .acp import AcpDriver
 from .agy import AgyDriver
 from .base import SessionDriver
 from .claude import ClaudeDriver
@@ -18,6 +19,7 @@ _DETACHED_DRIVER_CLASSES = {
     "pi": PiDriver,
     "agy": AgyDriver,
     "dsh": DshDriver,
+    "acp": AcpDriver,
 }
 
 
@@ -30,7 +32,7 @@ def parse_harness_frame(harness: str, raw_line: str) -> dict[str, Any] | None:
 
 
 class DriverRegistry:
-    """Equal registry of all Layer 1 SessionDrivers (`codex`, `claude`, `pi`, `agy`, `dsh`)."""
+    """Equal registry of all Layer 1 SessionDrivers (`codex`, `claude`, `pi`, `agy`, `dsh`, `acp`)."""
 
     def __init__(
         self,
@@ -97,12 +99,15 @@ class DriverRegistry:
         name: str | None = None,
         provider: str | None = None,
         archived: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """List sessions across one or all harnesses, gracefully reporting missing harnesses."""
         if harness != "all":
             canonical = normalize_harness_name(harness)
             driver = self.get(canonical)
             sessions = await driver.list_sessions(name=name, provider=provider, archived=archived)
+            if limit is not None and limit >= 0:
+                sessions = sessions[:limit]
             return {"harness": canonical, "sessions": sessions}
 
         merged: list[dict[str, Any]] = []
@@ -131,6 +136,8 @@ class DriverRegistry:
                 warnings[h] = str(error)
 
         merged.sort(key=lambda r: float(r.get("updatedAt") or 0.0), reverse=True)
+        if limit is not None and limit >= 0:
+            merged = merged[:limit]
         out: dict[str, Any] = {"harness": "all", "sessions": merged}
         if warnings:
             out["harnessWarnings"] = warnings

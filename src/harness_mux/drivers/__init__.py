@@ -1,6 +1,8 @@
-"""Layer 1 multi-harness SessionDriver package (`codex`, `claude`, `pi`, `agy`, `dsh`)."""
+"""Layer 1 multi-harness SessionDriver package (`codex`, `claude`, `pi`, `agy`, `dsh`, `acp`)."""
 from __future__ import annotations
 
+from .acp import AcpDriver, run_acp_worker
+from .acp_profiles import BUILTIN_ACP_PROFILES, probe_acp_profiles, resolve_acp_profile
 from .agy import AgyDriver
 from .base import (
     ACTIVE_SESSION_STATUSES,
@@ -27,12 +29,20 @@ from .runner import (
     spawn_detached_turn,
     wait_for_turn_completion,
 )
-from .store import SESSION_SCHEMA_VERSION, SessionOverlayStore, validate_session_id
+from .store import (
+    SESSION_SCHEMA_VERSION,
+    SessionOverlayStore,
+    decode_event_cursor,
+    encode_event_cursor,
+    validate_session_id,
+)
 from .wait import evaluate_driver_sessions, session_cursor_key, wait_driver_sessions
 
 __all__ = [
     "ACTIVE_SESSION_STATUSES",
+    "AcpDriver",
     "AgyDriver",
+    "BUILTIN_ACP_PROFILES",
     "CODEX_ONLY_COMMANDS",
     "ClaudeDriver",
     "CodexDriver",
@@ -48,12 +58,17 @@ __all__ = [
     "SessionOverlayStore",
     "TERMINAL_SESSION_STATUSES",
     "UnsupportedCapabilityError",
+    "decode_event_cursor",
+    "encode_event_cursor",
     "evaluate_driver_sessions",
     "interrupt_session_process",
     "parse_harness_frame",
+    "probe_acp_profiles",
     "reconcile_session_liveness",
     "require_driver_capability",
+    "resolve_acp_profile",
     "resolve_driver_route",
+    "run_acp_worker",
     "run_driver_worker",
     "session_cursor_key",
     "spawn_detached_turn",

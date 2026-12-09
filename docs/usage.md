@@ -5,10 +5,10 @@
 Use the installed `hmux` entry point. From a portable bundle or checkout, you can also run `python scripts/run.py` using a Python environment with the runtime dependencies. Global options precede the command.
 
 ```text
-hmux [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
+hmux [-V|--version] [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
 ```
 
-The `cpr` command and `python -m codex_provider_runtime.cli` remain compatible in v0.x. For Layer 2 messaging and storage details, see [messaging](messaging.md) and [architecture](https://github.com/xukp20/harness-mux/blob/main/docs/architecture.md). For Codex, Claude Code, Gemini/AGY, DSH, and Pi setup, see the [harness guides](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md).
+The `cpr` command and `python -m codex_provider_runtime.cli` remain compatible in v0.x. Set `HMUX_NODE=<name>` to target a default remote node without repeating `--node` (explicit `--node local` always overrides back to local; local-only commands such as `config`, `tunnel`, `node`, and `harness` ignore `HMUX_NODE`). For Layer 2 messaging and storage details, see [messaging](messaging.md) and [architecture](https://github.com/xukp20/harness-mux/blob/main/docs/architecture.md). For Codex, Claude Code, Gemini/AGY, DSH, and Pi setup, see the [harness guides](https://github.com/xukp20/harness-mux/blob/main/docs/harnesses/README.md).
 
 On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to `CODEX_HOME` or `~/.codex`. `--state-dir` (or `HMUX_STATE_DIR`) overrides the persistent runtime state root. `--as` (or `HMUX_AGENT`, alias `--sender`) sets symmetric agent identity; conflicting explicit `--as` and `--sender` values exit `2`. Provider IDs and authentication come from native Codex configuration and its environment. Never put credential values in command arguments or messages.
 
@@ -75,7 +75,7 @@ hmux wait --thread THREAD_ID --turn TURN_ID --timeout 3600
 hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INTERRUPT_REQUEST_ID
 ```
 
-Send accepts exactly one message source: `--message` or `--message-file`.
+Send accepts `--message`, `--message-file <path|->`, or both together (when combined, piped/file content is joined with `--message` separated by a blank line). `mail send` similarly accepts `--body-file -` for stdin piping.
 
 | Mode | Behavior |
 | --- | --- |
@@ -104,6 +104,27 @@ Wait results use these process exit codes:
 For reply delivery, inspect `sourceStatus` separately: its source turn may have failed or been interrupted even when delivering its result succeeds.
 
 The client does not approve or reject unknown native server-to-client requests automatically. If such a request prevents progress, report the waiting state accurately; do not claim completion.
+
+## CLI Ergonomics & Read-Only `watch` (`v0.9.0+`)
+
+```bash
+# Version check, bounded list, and human-readable text output
+hmux -V
+hmux list --harness all --limit 10 --format text
+hmux status --session last --format text
+hmux doctor --format text
+
+# One-shot ephemeral run printing only the final assistant text
+hmux create --harness claude --ephemeral --wait --format quiet --message "Summarize this repo"
+
+# Pipe diff/logs on stdin and append an inline instruction; target `last` or a unique ID prefix
+git diff | hmux send --session last --message-file - --message "Check edge cases" --wait --format quiet
+hmux read --session <SHORT_PREFIX> --format text
+
+# Strictly read-only live stream (zero wait lease, never advances cursors, Ctrl+C safe)
+hmux watch --session last --format text
+hmux read --session last   # non-Codex drivers return opaque `nextCursor` for `read --cursor` / `watch --cursor` (Codex threads reject `--cursor`)
+```
 
 ## Multi-target wait and structured inboxes
 

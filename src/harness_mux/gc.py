@@ -5,11 +5,13 @@ from contextlib import contextmanager
 import math
 from pathlib import Path
 import re
+import shutil
 import time
 
 import psutil
 
 from .config import ConfigUsageError, default_local_node_id, normalize_harness_name
+from .drivers.store import SessionOverlayStore
 from .inbox import InboxStore
 from .presence import PresenceStore
 from .state import FileLock, read_json
@@ -226,6 +228,7 @@ def run_gc(
 
     if not bus_only:
         sessions_root = state_dir / "sessions"
+        ephemeral_to_purge: list[tuple[str, str, str | None, int, int]] = []
         if sessions_root.is_dir():
             for harness_dir in sorted(sessions_root.iterdir()):
                 if not harness_dir.is_dir() or harness_dir.name.startswith("."):
@@ -258,9 +261,41 @@ def run_gc(
                         if active:
                             skipped_active += 1
                             continue
+                        if isinstance(meta, dict) and meta.get("ephemeral") is True:
+                            ephemeral_cutoff = current_time - min(h_days * 86400.0, 60.0)
+                            if _old_file(sdir / "session.json", ephemeral_cutoff):
+                                fcount = 0
+                                fbytes = 0
+                                for child in sdir.rglob("*"):
+                                    if child.is_file():
+                                        fcount += 1
+                                        try:
+                                            fbytes += child.stat().st_size
+                                        except OSError:
+                                            pass
+                                ephemeral_to_purge.append(
+                                    (harness_dir.name, sdir.name, meta.get("lastTurnId"), fcount, fbytes)
+                                )
+                                continue
                         for log_file in (sdir / "stderr.log",):
                             if log_file.exists() and _old_file(log_file, h_cutoff):
                                 session_logs_removed += remove(log_file)
+        if ephemeral_to_purge:
+            from .drivers.runner import reconcile_session_liveness
+
+            overlay_store = SessionOverlayStore(state_dir)
+            for hname, sid, last_tid, fcount, fbytes in ephemeral_to_purge:
+                if dry_run:
+                    cur_meta = overlay_store.read_session(hname, sid)
+                    if cur_meta and (cur_meta.get("deferredReceipts") or cur_meta.get("activeRequestId")):
+                        continue
+                    session_logs_removed += fcount
+                    bytes_freed += fbytes
+                else:
+                    reconcile_session_liveness(overlay_store, hname, sid)
+                    if overlay_store.purge_session(hname, sid, expected_turn_id=last_tid):
+                        session_logs_removed += fcount
+                        bytes_freed += fbytes
 
         tunnels_root = state_dir / "tunnels"
         tunnel_log_dirs = [tunnels_root / "active", tunnels_root / "autostart", tunnels_root]

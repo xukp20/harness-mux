@@ -2,7 +2,7 @@
 
 [English](../drivers.md) | **简体中文**
 
-自 `v0.8.0` 起，`hmux` 将所有受支持的 CLI Agent 运行时（`codex`、`claude`、`pi`、`agy`、`dsh`）抽象为平等的第 1 层 `SessionDriver`，统一纳入同一套命令与 RPC 接口（`create`、`send`、`list`、`read`、`status`、`interrupt`、`fork`、`wait`），同时保持 Codex 多 provider `app-server` 运行时与其他非 Codex 独立 CLI 会话完全解耦。
+自 `v0.8.0` 起（并在 `v0.9.0` 扩展通用 ACP 协议驱动），`hmux` 将所有受支持的 CLI Agent 运行时（`codex`、`claude`、`pi`、`agy`、`dsh` 与通用 `acp`）抽象为平等的第 1 层 `SessionDriver`，统一纳入同一套命令与 RPC 接口（`create`、`send`、`list`、`read`、`status`、`watch`、`interrupt`、`fork`、`wait`），同时保持 Codex 多 provider `app-server` 运行时与其他非 Codex 独立 CLI/ACP 会话完全解耦。
 
 ## 架构与单一事实源（SSOT）
 
@@ -22,6 +22,7 @@
 | `pi` | 独立 CLI（`-p --mode json --session`） | 支持 | 支持（`--fork`） | 支持 | 支持（`--thinking`） | 不支持 | `0.73.0`、`1.8.0` | `HMUX_PI_BINARY` / `drivers.pi.binary` |
 | `agy`（别名 `gemini`） | 独立 CLI（`--output-format stream-json -p`） | 支持 | 不支持 | 不支持 | 支持 | 支持（`--mode`） | `1.5.26` | `HMUX_AGY_BINARY` / `drivers.agy.binary` |
 | `dsh` | 独立 CLI（`--profile headless --json -`） | 支持 | 不支持 | 不支持 | 不支持 | 支持 | `0.2.2-rc.5` | `HMUX_DSH_BINARY` / `drivers.dsh.binary` |
+| `acp` | 纯标准库 ACP JSON-RPC 2.0 over stdio（`--agent <profile>`） | 支持 | 不支持 | 不支持 | 不支持 | 支持 | 内置：`cursor`、`opencode`、`copilot`、`gemini-cli`、`qwen`、`droid` | `drivers.acp.profiles.<name>` |
 
 > **跨版本抗漂移机制**：独立 CLI 驱动只依赖 4 个最小稳定信号（进程退出码、会话 ID、回复文本、终态错误/权限状态），并内置浅层通用 JSON 提取与有界纯文本 stdout 兜底（`schemaFallback: true`），即使上游 CLI 升级改动事件结构也不会静默丢输出。
 
@@ -78,4 +79,60 @@ hmux config unset --driver claude
 
 # 清理过期的轮转会话日志与已完成回执（自动保留运行中与 delivery_unknown 回执）
 hmux gc --max-age-days 14
+```
+
+## 通用 ACP 协议驱动（`--harness acp --agent <profile>`）
+
+`v0.9.0` 新增纯 Python 标准库实现的 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) stdio JSON-RPC 2.0 驱动，通过 `--harness acp --agent <profile>` 调用，既保持 `<node>:acp:<sessionId>` 三段寻址零冲突，也能零成本扩展生态工具。
+
+### 内置与自定义 ACP Profile
+
+所有内置 Profile 均严格只解析本机可执行文件（绝不触发运行时 `npx` 联网下载）：
+
+| Profile（`--agent`） | 默认本地命令 |
+| :--- | :--- |
+| `cursor` | `cursor-agent acp` |
+| `opencode` | `opencode acp` |
+| `copilot` | `copilot --acp --stdio` |
+| `gemini-cli` | `gemini --acp` |
+| `qwen` | `qwen --acp` |
+| `droid` | `droid exec --output-format acp` |
+
+可在 `~/.config/hmux/config.json` 中新增或覆盖自定义 Profile：
+
+```json
+{
+  "drivers": {
+    "acp": {
+      "defaultAgent": "cursor",
+      "initTimeout": 15,
+      "profiles": {
+        "my-agent": {
+          "command": ["/abs/path/to/my-agent", "--acp"],
+          "permissionPolicy": "deny",
+          "initTimeout": 20
+        }
+      }
+    }
+  }
+}
+```
+
+### ACP 驱动强制落地的 5 条生命周期护栏
+
+1. **纯本地二进制 + 独立握手超时（`initTimeout`）**：默认绝不运行时 `npx` 下载，照顾离线 GPU 节点；握手（`initialize` / `session/new` / `session/load`）与任务执行超时独立控制（默认 `15s`）。
+2. **`session/load` 历史回放严格抑制**：多轮续接期间，适配器在返回 `session/load` 响应前重放的所有历史 `session/update` 推送会被彻底丢弃，绝不污染 `events.jsonl` 或触发 `wait --wake-on-marker` / `watch` 误唤醒。
+3. **非阻塞权限应答（`session/request_permission`）**：后台无交互终端下按 `--permission-mode` 或 Profile 默认 `permissionPolicy`（默认保守拒绝 `deny`）立即应答并将决策完整写入 `events.jsonl`，绝不卡死。
+4. **首次创建即缓存 `singleTurnOnly`**：在 `create` 握手阶段即记录 `agentCapabilities.loadSession`；不支持多轮的适配器当场标明 `singleTurnOnly: true` 并附带告警，后续 `send` 直接返回退出码 `2`（`UnsupportedCapabilityError`）。
+5. **最小客户端面与优雅中断**：不向适配器暴露客户端 `fs`/`terminal` 能力（意外回调直接回 `-32601`）；执行 `hmux interrupt` 时先发标准 `session/cancel` 给短暂宽限期，再按需连根清理整个进程树（POSIX `killpg` / Windows Job Object）。
+
+## 只读实时流：`hmux watch` vs `hmux wait`
+
+- **`hmux wait` 等结果（面向 Agent）**：获取独占 `CursorStore.lease`，推进消费游标，支持混合监听 Codex 线程、驱动会话与 `inbox` 通道。
+- **`hmux watch` 看进度（面向人类 / UI）**：严格**只读**——零租约、绝不修改任何游标或签收状态、绝不触碰 `mail`/`inbox`，`Ctrl+C` 随时安全退出且绝不中断后台正在运行的任务。
+
+```bash
+# 实时查看最近一条会话的输出流（或复用 `hmux read` 返回的 --cursor 断点续看）
+hmux watch --session last --format text
+hmux --node mac-local watch --session acp:<SESSION_ID> --format json
 ```

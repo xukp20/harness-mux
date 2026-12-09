@@ -21,7 +21,7 @@ import uuid
 import psutil
 
 from ..config import ConfigUsageError
-from ..state import atomic_json, build_hmux_subprocess_argv, private_dir, read_json
+from ..state import FileLock, atomic_json, build_hmux_subprocess_argv, private_dir, read_json
 from .base import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES
 from .store import SessionOverlayStore
 
@@ -226,6 +226,37 @@ class _WindowsJobHandle:
             self._handle = None
 
 
+def _cleanup_posix_pgid(pgid: int | None, *, grace: float = 0.5) -> bool:
+    """Terminate any lingering descendant processes in a worker-owned POSIX process group.
+
+    Safe to call even after the group leader (`child.pid`) has already exited, because
+    the process group ID was created via `start_new_session=True` (`pgid == child.pid != our pgid`).
+    """
+    if os.name != "posix" or not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        if pgid == os.getpgrp():
+            return False
+    except OSError:
+        return False
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    deadline = time.monotonic() + max(0.05, grace)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            return True
+        time.sleep(0.05)
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    return True
+
+
 def _terminate_pid_tree(pid: int | None, expected_created: float | None, *, pgid: int | None = None) -> bool:
     """Safely terminate a verified PID (and its process group / children) without hitting reused PIDs."""
     if not pid_matches_alive(pid, expected_created):
@@ -281,11 +312,288 @@ def _terminate_pid_tree(pid: int | None, expected_created: float | None, *, pgid
     return True
 
 
+_TERMINAL_EVENT_KINDS = frozenset({
+    "turn_completed",
+    "turn_failed",
+    "turn_interrupted",
+    "permission_denied",
+    "waiting_for_input",
+    "delivery_unknown",
+})
+
+
+def _find_terminal_event_for_turn(
+    store: SessionOverlayStore, harness: str, session_id: str, turn_id: str | None
+) -> dict[str, Any] | None:
+    if not turn_id:
+        return None
+    ev_list, _, _ = store.read_events(harness, session_id)
+    return next(
+        (e for e in reversed(ev_list) if e.get("turnId") == turn_id and e.get("kind") in _TERMINAL_EVENT_KINDS),
+        None,
+    )
+
+
+def _status_from_terminal_event(ev: dict[str, Any]) -> str:
+    ev_kind = str(ev.get("kind") or "")
+    return str(
+        ev.get("status")
+        or {
+            "turn_completed": "completed",
+            "turn_failed": "failed",
+            "turn_interrupted": "interrupted",
+            "permission_denied": "permission_denied",
+            "waiting_for_input": "waitingForInput",
+            "delivery_unknown": "delivery_unknown",
+        }.get(ev_kind, "failed")
+    )
+
+
+def inspect_session_liveness(store: SessionOverlayStore, harness: str, session_id: str) -> dict[str, Any] | None:
+    """Strictly read-only liveness check (never mutates session.json, receipts, or events.jsonl).
+
+    If a terminal writer (worker or `interrupt_session_process`) currently holds `session.lock`
+    after killing the processes and before finishing its atomic event+status commit, defer
+    synthesizing `failed` so `watch` observes the real committed outcome on its next poll.
+    If the worker crashed after persisting a durable terminal event for `activeTurnId`, recover
+    that event's status in memory rather than reporting a contradictory `failed`.
+    """
+    rec = store.read_session(harness, session_id)
+    if rec is None:
+        return None
+    if rec.get("status") not in ACTIVE_SESSION_STATUSES:
+        return rec
+    runner_alive = pid_matches_alive(rec.get("runnerPid"), rec.get("runnerPidCreated"))
+    child_alive = pid_matches_alive(rec.get("childPid"), rec.get("childPidCreated"))
+    if runner_alive or child_alive:
+        return rec
+    if rec.get("status") == "starting" and rec.get("runnerPid") is None:
+        if time.time() - float(rec.get("updatedAt") or 0.0) < 5.0:
+            return rec
+
+    # Non-mutating check: if `session.lock` exists and is currently held by a committing writer,
+    # treat the session as still transitioning rather than inferring `failed` prematurely.
+    lock_path = store.session_lock_path(harness, session_id)
+    if lock_path.exists():
+        probe_lock = FileLock(lock_path, timeout=0, create=False)
+        try:
+            probe_lock.acquire()
+        except TimeoutError:
+            return rec
+        except OSError:
+            pass
+        else:
+            probe_lock.release()
+            # Re-read in case the writer just finished committing right before we acquired the lock!
+            fresh = store.read_session(harness, session_id)
+            if fresh is None or fresh.get("status") not in ACTIVE_SESSION_STATUSES:
+                return fresh
+            rec = fresh
+            if pid_matches_alive(rec.get("runnerPid"), rec.get("runnerPidCreated")) or pid_matches_alive(
+                rec.get("childPid"), rec.get("childPidCreated")
+            ):
+                return rec
+
+    recovered_ev = _find_terminal_event_for_turn(store, harness, session_id, rec.get("activeTurnId"))
+    if recovered_ev is not None:
+        rec_status = _status_from_terminal_event(recovered_ev)
+        rec_text = recovered_ev.get("text")
+        rec_preview = str(rec_text)[-2000:] if isinstance(rec_text, str) and rec_text else rec.get("lastAssistantPreview")
+        return {
+            **rec,
+            "status": rec_status,
+            "lastError": recovered_ev.get("error"),
+            "lastAssistantPreview": rec_preview,
+        }
+
+    new_status = "failed" if rec.get("runnerPid") is not None else "delivery_unknown"
+    return {
+        **rec,
+        "status": new_status,
+        "lastError": rec.get("lastError") or "Runner process exited unexpectedly before recording turn completion",
+    }
+
+
+def _receipt_state_for_status(status: str) -> str:
+    if status == "delivery_unknown":
+        return "delivery_unknown"
+    if status == "interrupted":
+        return "interrupted"
+    return "finished"
+
+
+def _try_update_receipt(
+    store: SessionOverlayStore,
+    request_id: str | None,
+    *,
+    state: str,
+    session_id: str,
+    result: dict[str, Any],
+    error: str | None = None,
+    reservation_id: str | None = None,
+) -> bool:
+    """Best-effort receipt finalization that returns False on I/O/permission failure."""
+    if not request_id:
+        return True
+    try:
+        store.update_receipt(
+            str(request_id),
+            state=state,
+            session_id=session_id,
+            result=result,
+            error=error,
+            reservation_id=reservation_id,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def merge_deferred_receipt(
+    existing: Any,
+    *,
+    request_id: str | None,
+    state: str,
+    result: dict[str, Any],
+    error: str | None = None,
+    reservation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Append or replace a deferred receipt entry (kept separate from `activeRequestId`)."""
+    items: list[dict[str, Any]] = [
+        dict(e) for e in (existing if isinstance(existing, list) else []) if isinstance(e, dict) and e.get("requestId")
+    ]
+    if not request_id:
+        return items
+    rid = str(request_id)
+    entry: dict[str, Any] = {
+        "requestId": rid,
+        "reservationId": reservation_id,
+        "state": state,
+        "result": dict(result),
+        "error": error,
+    }
+    items = [
+        e for e in items
+        if not (str(e.get("requestId")) == rid and e.get("reservationId") == reservation_id)
+    ]
+    items.append(entry)
+    return items
+
+
+def _flush_deferred_terminal_receipt(
+    store: SessionOverlayStore,
+    harness: str,
+    session_id: str,
+    rec: dict[str, Any],
+) -> dict[str, Any]:
+    """Retry any deferred terminal receipt writes (and legacy terminal `activeRequestId` links)."""
+    deferred = rec.get("deferredReceipts")
+    has_deferred = isinstance(deferred, list) and bool(deferred)
+    has_legacy_link = rec.get("status") not in ACTIVE_SESSION_STATUSES and bool(rec.get("activeRequestId"))
+    if not has_deferred and not has_legacy_link:
+        return rec
+    with store.lock_session(harness, session_id):
+        fresh = store.read_session(harness, session_id)
+        if fresh is None:
+            return rec
+        cur_deferred = fresh.get("deferredReceipts")
+        patch: dict[str, Any] = {}
+        changed = False
+        if isinstance(cur_deferred, list) and cur_deferred:
+            remaining: list[dict[str, Any]] = []
+            for entry in cur_deferred:
+                if not isinstance(entry, dict) or not entry.get("requestId"):
+                    changed = True
+                    continue
+                rid = str(entry["requestId"])
+                st = str(entry.get("state") or "finished")
+                res = entry.get("result") if isinstance(entry.get("result"), dict) else {
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "status": str(fresh.get("status") or "failed"),
+                    "accepted": True,
+                }
+                if _try_update_receipt(
+                    store,
+                    rid,
+                    state=st,
+                    session_id=session_id,
+                    result=res,
+                    error=entry.get("error"),
+                    reservation_id=entry.get("reservationId"),
+                ):
+                    changed = True
+                else:
+                    remaining.append(entry)
+            if changed:
+                patch["deferredReceipts"] = remaining
+        # Backward compatibility: flush legacy terminal `activeRequestId` links written before `deferredReceipts`.
+        if fresh.get("status") not in ACTIVE_SESSION_STATUSES and fresh.get("activeRequestId"):
+            legacy_req = str(fresh["activeRequestId"])
+            legacy_res_id = fresh.get("activeReservationId")
+            status = str(fresh.get("status") or "failed")
+            last_err = fresh.get("lastError")
+            accepted = not (
+                status == "failed" and str(last_err or "").startswith("Failed to launch detached worker:")
+            )
+            legacy_res: dict[str, Any] = {
+                "harness": harness,
+                "sessionId": session_id,
+                "turnId": fresh.get("lastTurnId"),
+                "status": status,
+                "accepted": accepted,
+            }
+            if fresh.get("nativeSessionId") is not None:
+                legacy_res["nativeSessionId"] = fresh.get("nativeSessionId")
+            if harness == "acp":
+                if fresh.get("acpAgent") is not None:
+                    legacy_res["agent"] = fresh.get("acpAgent")
+                if "singleTurnOnly" in fresh:
+                    legacy_res["singleTurnOnly"] = fresh.get("singleTurnOnly")
+            legacy_state = _receipt_state_for_status(status)
+            if _try_update_receipt(
+                store,
+                legacy_req,
+                state=legacy_state,
+                session_id=session_id,
+                result=legacy_res,
+                error=last_err,
+                reservation_id=legacy_res_id,
+            ):
+                patch["activeRequestId"] = None
+                patch["activeReservationId"] = None
+                changed = True
+            else:
+                # Migrate unflushable legacy link into `deferredReceipts` under session.lock so a
+                # subsequent follow-up turn or idle interrupt can never overwrite or drop it!
+                base_deferred = patch.get("deferredReceipts", fresh.get("deferredReceipts"))
+                patch["deferredReceipts"] = merge_deferred_receipt(
+                    base_deferred,
+                    request_id=legacy_req,
+                    state=legacy_state,
+                    result=legacy_res,
+                    error=last_err,
+                    reservation_id=legacy_res_id,
+                )
+                patch["activeRequestId"] = None
+                patch["activeReservationId"] = None
+                changed = True
+        if changed:
+            return store.update_session(
+                harness,
+                session_id,
+                patch,
+                _locked=True,
+            )
+        return fresh
+
+
 def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session_id: str) -> dict[str, Any] | None:
     """Check if a supposedly active session's runner/child died unexpectedly and reconcile cleanly."""
     rec = store.read_session(harness, session_id)
     if rec is None:
         return None
+    rec = _flush_deferred_terminal_receipt(store, harness, session_id, rec)
     if rec.get("status") not in ACTIVE_SESSION_STATUSES:
         return rec
     runner_alive = pid_matches_alive(rec.get("runnerPid"), rec.get("runnerPidCreated"))
@@ -307,51 +615,98 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
             fresh.get("childPid"), fresh.get("childPidCreated")
         ):
             return fresh
-        new_status = "failed" if fresh.get("runnerPid") is not None else "delivery_unknown"
-        reason = "Runner process exited unexpectedly before recording turn completion"
         active_tid = fresh.get("activeTurnId")
         active_req_id = fresh.get("activeRequestId")
-        updated = store.update_session(
-            harness,
-            session_id,
-            {
+        active_res_id = fresh.get("activeReservationId")
+        # WAL crash recovery: if a durable terminal event for `active_tid` already exists in events.jsonl
+        # (worker crashed between append_event and atomic_json(session.json)), recover from it rather
+        # than synthesizing a contradictory `turn_failed`!
+        recovered_ev = _find_terminal_event_for_turn(store, harness, session_id, active_tid)
+
+        if recovered_ev is not None:
+            new_status = _status_from_terminal_event(recovered_ev)
+            reason = recovered_ev.get("error")
+            rec_text = recovered_ev.get("text")
+            rec_preview = str(rec_text)[-2000:] if isinstance(rec_text, str) and rec_text else fresh.get("lastAssistantPreview")
+            rec_exit = recovered_ev.get("exitCode") if "exitCode" in recovered_ev else fresh.get("lastExitCode")
+            patch_meta = {
                 "status": new_status,
                 "activeTurnId": None,
                 "activeRequestId": None,
+                "activeReservationId": None,
+                "runnerPid": None,
+                "runnerPidCreated": None,
+                "childPid": None,
+                "childPidCreated": None,
+                "childPgid": None,
+                "lastExitCode": rec_exit,
+                "lastError": reason,
+                "lastAssistantPreview": rec_preview,
+            }
+        else:
+            new_status = "failed" if fresh.get("runnerPid") is not None else "delivery_unknown"
+            reason = "Runner process exited unexpectedly before recording turn completion"
+            # Append terminal event BEFORE exposing terminal status under the same lock so `watch` never misses it.
+            store.append_event(
+                harness,
+                session_id,
+                {
+                    "kind": "turn_failed" if new_status == "failed" else "delivery_unknown",
+                    "severity": "error",
+                    "turnId": active_tid,
+                    "status": new_status,
+                    "summary": reason,
+                },
+                _locked=True,
+            )
+            patch_meta = {
+                "status": new_status,
+                "activeTurnId": None,
+                "activeRequestId": None,
+                "activeReservationId": None,
                 "runnerPid": None,
                 "runnerPidCreated": None,
                 "childPid": None,
                 "childPidCreated": None,
                 "childPgid": None,
                 "lastError": reason,
-            },
-            _locked=True,
-        )
-    if active_req_id:
-        store.update_receipt(
-            str(active_req_id),
-            state="delivery_unknown" if new_status == "delivery_unknown" else "finished",
-            session_id=session_id,
-            result={
-                "harness": harness,
-                "sessionId": session_id,
-                "turnId": active_tid,
-                "status": new_status,
-                "accepted": True,
-            },
-            error=reason,
-        )
-    store.append_event(
-        harness,
-        session_id,
-        {
-            "kind": "turn_failed" if new_status == "failed" else "delivery_unknown",
-            "severity": "error",
+            }
+        # Finalize receipt BEFORE clearing `activeRequestId` in session.json so a crash between the two
+        # can never leave a terminal session with an orphaned `running` receipt. If receipt I/O fails
+        # (e.g. PermissionError), still publish the terminal status and queue a deferred receipt entry.
+        rec_state = _receipt_state_for_status(new_status)
+        rec_result = {
+            "harness": harness,
+            "sessionId": session_id,
             "turnId": active_tid,
             "status": new_status,
-            "summary": reason,
-        },
-    )
+            "accepted": True,
+        }
+        receipt_ok = _try_update_receipt(
+            store,
+            str(active_req_id) if active_req_id else None,
+            state=rec_state,
+            session_id=session_id,
+            result=rec_result,
+            error=reason,
+            reservation_id=active_res_id,
+        )
+        patch_meta["activeReservationId"] = None
+        if not receipt_ok and active_req_id:
+            patch_meta["deferredReceipts"] = merge_deferred_receipt(
+                fresh.get("deferredReceipts"),
+                request_id=str(active_req_id),
+                state=rec_state,
+                result=rec_result,
+                error=reason,
+                reservation_id=active_res_id,
+            )
+        updated = store.update_session(
+            harness,
+            session_id,
+            patch_meta,
+            _locked=True,
+        )
     return updated
 
 
@@ -391,46 +746,65 @@ def interrupt_session_process(
         was_active = fresh.get("status") in ACTIVE_SESSION_STATUSES or child_killed or runner_killed
         eff_turn_id = active_turn or fresh.get("lastTurnId")
         active_req_id = fresh.get("activeRequestId")
+        active_res_id = fresh.get("activeReservationId")
+        receipt_ok = True
+        int_receipt_result = {
+            "harness": harness,
+            "sessionId": session_id,
+            "turnId": eff_turn_id,
+            "status": "interrupted",
+            "accepted": True,
+        }
+        if was_active:
+            # Append turn_interrupted BEFORE exposing terminal status under the same lock so `watch` never misses it.
+            store.append_event(
+                harness,
+                session_id,
+                {
+                    "kind": "turn_interrupted",
+                    "severity": "warning",
+                    "turnId": eff_turn_id,
+                    "status": "interrupted",
+                    "summary": "Session interrupted by user",
+                },
+                _locked=True,
+            )
+            # Finalize receipt BEFORE clearing `activeRequestId` in session.json so a crash between
+            # the two can never leave a terminal `interrupted` session with a `running` receipt.
+            receipt_ok = _try_update_receipt(
+                store,
+                str(active_req_id) if active_req_id else None,
+                state="interrupted",
+                session_id=session_id,
+                result=int_receipt_result,
+                error="Session interrupted by user",
+                reservation_id=active_res_id,
+            )
+        int_patch: dict[str, Any] = {
+            "status": "interrupted" if was_active else fresh.get("status", "idle"),
+            "activeTurnId": None,
+            "activeRequestId": None,
+            "activeReservationId": None,
+            "runnerPid": None,
+            "runnerPidCreated": None,
+            "childPid": None,
+            "childPidCreated": None,
+            "childPgid": None,
+        }
+        if was_active and not receipt_ok and active_req_id:
+            int_patch["deferredReceipts"] = merge_deferred_receipt(
+                fresh.get("deferredReceipts"),
+                request_id=str(active_req_id),
+                state="interrupted",
+                result=int_receipt_result,
+                error="Session interrupted by user",
+                reservation_id=active_res_id,
+            )
         updated = store.update_session(
             harness,
             session_id,
-            {
-                "status": "interrupted" if was_active else fresh.get("status", "idle"),
-                "activeTurnId": None,
-                "activeRequestId": None,
-                "runnerPid": None,
-                "runnerPidCreated": None,
-                "childPid": None,
-                "childPidCreated": None,
-                "childPgid": None,
-            },
+            int_patch,
             _locked=True,
-        )
-    if was_active:
-        if active_req_id:
-            store.update_receipt(
-                str(active_req_id),
-                state="interrupted",
-                session_id=session_id,
-                result={
-                    "harness": harness,
-                    "sessionId": session_id,
-                    "turnId": eff_turn_id,
-                    "status": "interrupted",
-                    "accepted": True,
-                },
-                error="Session interrupted by user",
-            )
-        store.append_event(
-            harness,
-            session_id,
-            {
-                "kind": "turn_interrupted",
-                "severity": "warning",
-                "turnId": eff_turn_id,
-                "status": "interrupted",
-                "summary": "Session interrupted by user",
-            },
         )
     return {
         "harness": harness,
@@ -456,10 +830,13 @@ def spawn_detached_turn(
     cwd: str,
     env_overrides: dict[str, str] | None = None,
     request_id: str | None = None,
+    reservation_id: str | None = None,
     native_storage_root: str | None = None,
     native_session_id: str | None = None,
     lock_native_session_id: str | None = None,
     prompt_flag: str | None = None,
+    transport: str = "cli",
+    acp_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate binary, reserve turn ownership under lock, and launch detached `_driver-run`."""
     # Pre-validate executable resolution before mutating session state (blocks cmd.exe batch fallbacks upfront).
@@ -470,12 +847,17 @@ def spawn_detached_turn(
     spec_path = sdir / f".run-{turn_id}.json"
 
     write_private_temp_file(prompt_path, _normalize_prompt_bytes(prompt))
+    eff_reservation_id = reservation_id or (
+        (read_json(store.receipt_path(request_id)) or {}).get("reservationId") if request_id else None
+    )
     spec = {
         "stateDir": str(store.state_dir),
         "harness": harness,
+        "transport": transport,
         "sessionId": session_id,
         "turnId": turn_id,
         "requestId": request_id,
+        "reservationId": eff_reservation_id,
         "binary": binary,
         "cliArgs": list(cli_args),
         "promptPath": str(prompt_path),
@@ -486,6 +868,7 @@ def spawn_detached_turn(
         "nativeStorageRoot": native_storage_root,
         "nativeSessionId": native_session_id,
         "lockNativeSessionId": lock_native_session_id or native_session_id,
+        **({"acpSpec": dict(acp_spec)} if acp_spec is not None else {}),
     }
     write_private_temp_file(spec_path, json.dumps(spec, ensure_ascii=True).encode("utf-8"))
 
@@ -497,6 +880,13 @@ def spawn_detached_turn(
                 prompt_path.unlink(missing_ok=True)
                 spec_path.unlink(missing_ok=True)
             raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{harness}'")
+        if current.get("ephemeral") is True and int(current.get("turnCount") or 0) >= 1:
+            with suppress(OSError):
+                prompt_path.unlink(missing_ok=True)
+                spec_path.unlink(missing_ok=True)
+            raise ConfigUsageError(
+                f"Session '{session_id}' ({harness}) is ephemeral (one-shot) and cannot accept follow-up turns"
+            )
         if current.get("status") in ACTIVE_SESSION_STATUSES:
             runner_alive = pid_matches_alive(current.get("runnerPid"), current.get("runnerPidCreated"))
             child_alive = pid_matches_alive(current.get("childPid"), current.get("childPidCreated"))
@@ -520,6 +910,7 @@ def spawn_detached_turn(
                 "status": "starting",
                 "activeTurnId": turn_id,
                 "activeRequestId": request_id,
+                "activeReservationId": eff_reservation_id,
                 "lastTurnId": turn_id,
                 "turnCount": int(current.get("turnCount") or 0) + 1,
                 "runnerPid": None,
@@ -557,36 +948,48 @@ def spawn_detached_turn(
         with suppress(OSError):
             prompt_path.unlink(missing_ok=True)
             spec_path.unlink(missing_ok=True)
-        still_owned = False
         with store.lock_session(harness, session_id):
             fresh = store.read_session(harness, session_id)
             if isinstance(fresh, dict) and fresh.get("activeTurnId") == turn_id:
-                still_owned = True
-                store.update_session(
-                    harness,
-                    session_id,
-                    {
-                        "status": "failed",
-                        "activeTurnId": None,
-                        "activeRequestId": None,
-                        "lastError": f"Failed to launch detached worker: {exc}",
-                    },
-                    _locked=True,
-                )
-        if request_id and still_owned:
-            store.update_receipt(
-                request_id,
-                state="finished",
-                session_id=session_id,
-                result={
+                launch_err = f"Failed to launch detached worker: {exc}"
+                launch_res = {
                     "harness": harness,
                     "sessionId": session_id,
                     "turnId": turn_id,
                     "accepted": False,
                     "status": "failed",
-                },
-                error=f"Failed to launch detached worker: {exc}",
-            )
+                }
+                receipt_ok = _try_update_receipt(
+                    store,
+                    request_id,
+                    state="finished",
+                    session_id=session_id,
+                    result=launch_res,
+                    error=launch_err,
+                    reservation_id=eff_reservation_id,
+                )
+                fail_patch: dict[str, Any] = {
+                    "status": "failed",
+                    "activeTurnId": None,
+                    "activeRequestId": None,
+                    "activeReservationId": None,
+                    "lastError": launch_err,
+                }
+                if not receipt_ok and request_id:
+                    fail_patch["deferredReceipts"] = merge_deferred_receipt(
+                        fresh.get("deferredReceipts"),
+                        request_id=request_id,
+                        state="finished",
+                        result=launch_res,
+                        error=launch_err,
+                        reservation_id=eff_reservation_id,
+                    )
+                store.update_session(
+                    harness,
+                    session_id,
+                    fail_patch,
+                    _locked=True,
+                )
         raise
 
     created = _pid_create_time(proc.pid)
@@ -759,6 +1162,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     session_id = spec["sessionId"]
     turn_id = spec["turnId"]
     request_id = spec.get("requestId")
+    reservation_id = spec.get("reservationId")
     prompt_path = Path(spec["promptPath"])
 
     # 1. Read prompt bytes and IMMEDIATELY unlink the 0600 temp file.
@@ -785,20 +1189,21 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     )
     if owned_rec is None:
         # Turn was already interrupted or superseded before this worker even started; ensure receipt converges cleanly.
-        if request_id:
-            store.update_receipt(
-                request_id,
-                state="interrupted",
-                session_id=session_id,
-                result={
-                    "harness": harness,
-                    "sessionId": session_id,
-                    "turnId": turn_id,
-                    "status": "interrupted",
-                    "accepted": True,
-                },
-                error="Turn interrupted or superseded before worker started",
-            )
+        _try_update_receipt(
+            store,
+            request_id,
+            state="interrupted",
+            session_id=session_id,
+            result={
+                "harness": harness,
+                "sessionId": session_id,
+                "turnId": turn_id,
+                "status": "interrupted",
+                "accepted": True,
+            },
+            error="Turn interrupted or superseded before worker started",
+            reservation_id=reservation_id,
+        )
         return {
             "ok": False,
             "harness": harness,
@@ -806,6 +1211,11 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
             "turnId": turn_id,
             "status": "superseded",
         }
+
+    if spec.get("transport") == "acp" or harness == "acp":
+        from .acp import run_acp_worker
+
+        return run_acp_worker(store, spec, prompt_bytes, my_pid, my_created)
 
     store.append_event(
         harness,
@@ -852,10 +1262,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     exit_code: int | None = None
     saw_terminal_frame = False
 
-    def _finish_receipt(state: str, err: str | None = None) -> None:
-        if not request_id:
-            return
-        store.update_receipt(
+    def _finish_receipt(state: str, err: str | None = None) -> bool:
+        return _try_update_receipt(
+            store,
             request_id,
             state=state,
             session_id=session_id,
@@ -868,6 +1277,7 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 "accepted": True,
             },
             error=err,
+            reservation_id=reservation_id,
         )
 
     def _record_native_id(candidate: str, *, from_fallback: bool) -> None:
@@ -952,21 +1362,22 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                     "status": "interrupted",
                     "exitCode": None,
                 }
-            if request_id:
-                store.update_receipt(
-                    request_id,
-                    state="running",
-                    session_id=session_id,
-                    result={
-                        "harness": harness,
-                        "sessionId": session_id,
-                        "turnId": turn_id,
-                        "runnerPid": my_pid,
-                        "childPid": child.pid,
-                        "accepted": True,
-                        "status": "running",
-                    },
-                )
+            _try_update_receipt(
+                store,
+                request_id,
+                state="running",
+                session_id=session_id,
+                result={
+                    "harness": harness,
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "runnerPid": my_pid,
+                    "childPid": child.pid,
+                    "accepted": True,
+                    "status": "running",
+                },
+                reservation_id=reservation_id,
+            )
 
             # Write binary UTF-8 LF prompt to stdin concurrently so large inputs can never deadlock stdout/stderr.
             stdin_thread: threading.Thread | None = None
@@ -1104,8 +1515,8 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
         preview_text = preview_text[-MAX_COLLECTED_TEXT_BYTES:]
     preview = preview_text[-2000:] if preview_text else None
 
-    # Commit terminal session metadata atomically ONLY if this turn still owns the session.
-    committed_terminal = False
+    # Commit terminal event BEFORE exposing terminal status atomically under the same session lock,
+    # so readers (`watch`/`read`/`wait`) never observe terminal status before the terminal event is durable.
     with store.lock_session(harness, session_id):
         cur = store.read_session(harness, session_id) or {}
         if cur.get("status") == "interrupted" and cur.get("lastTurnId") == turn_id:
@@ -1118,59 +1529,82 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 discovered_native_id or cur.get("nativeSessionId")
             )
             discovered_native_id = final_native_id
+            if final_status != "interrupted":
+                sev = (
+                    "info"
+                    if final_status == "completed"
+                    else ("warning" if final_status in {"waitingForInput", "permission_denied"} else "error")
+                )
+                ev_kind = {
+                    "completed": "turn_completed",
+                    "failed": "turn_failed",
+                    "permission_denied": "permission_denied",
+                    "waitingForInput": "waiting_for_input",
+                }.get(final_status, "turn_failed")
+                store.append_event(
+                    harness,
+                    session_id,
+                    {
+                        "kind": ev_kind,
+                        "severity": sev,
+                        "turnId": turn_id,
+                        "status": final_status,
+                        "exitCode": exit_code,
+                        "text": preview_text or None,
+                        "summary": (preview_text[:200] if preview_text else (final_error or f"Turn {turn_id} {final_status}")),
+                        **({"error": final_error} if final_error else {}),
+                        **({"schemaFallback": True} if schema_fallback else {}),
+                    },
+                    _locked=True,
+                )
+            # Finalize receipt BEFORE clearing `activeRequestId` in session.json so a crash between
+            # the two can never leave a terminal session with an orphaned `running` receipt. If receipt
+            # persistence fails (e.g. PermissionError), still publish the terminal session state and
+            # record a deferred receipt entry separate from active turn ownership.
+            receipt_state = "interrupted" if final_status == "interrupted" else "finished"
+            receipt_ok = _finish_receipt(receipt_state, final_error)
+            done_patch: dict[str, Any] = {
+                "status": final_status,
+                "nativeSessionId": final_native_id,
+                **({"nativeSessionIdSource": cur.get("nativeSessionIdSource") or ("fallback" if native_id_from_fallback else "native")} if final_native_id else {}),
+                "activeTurnId": None,
+                "activeRequestId": None,
+                "activeReservationId": None,
+                "runnerPid": None,
+                "runnerPidCreated": None,
+                "childPid": None,
+                "childPidCreated": None,
+                "childPgid": None,
+                "lastExitCode": exit_code,
+                "lastError": final_error,
+                "lastAssistantPreview": preview,
+                "schemaFallback": bool(schema_fallback),
+            }
+            if not receipt_ok and (request_id or cur.get("activeRequestId")):
+                done_patch["deferredReceipts"] = merge_deferred_receipt(
+                    cur.get("deferredReceipts"),
+                    request_id=str(request_id or cur.get("activeRequestId")),
+                    state=receipt_state,
+                    result={
+                        "harness": harness,
+                        "sessionId": session_id,
+                        "nativeSessionId": final_native_id,
+                        "turnId": turn_id,
+                        "status": final_status,
+                        "accepted": True,
+                    },
+                    error=final_error,
+                    reservation_id=reservation_id or cur.get("activeReservationId"),
+                )
             store.update_session(
                 harness,
                 session_id,
-                {
-                    "status": final_status,
-                    "nativeSessionId": final_native_id,
-                    **({"nativeSessionIdSource": cur.get("nativeSessionIdSource") or ("fallback" if native_id_from_fallback else "native")} if final_native_id else {}),
-                    "activeTurnId": None,
-                    "activeRequestId": None,
-                    "runnerPid": None,
-                    "runnerPidCreated": None,
-                    "childPid": None,
-                    "childPidCreated": None,
-                    "childPgid": None,
-                    "lastExitCode": exit_code,
-                    "lastError": final_error,
-                    "lastAssistantPreview": preview,
-                    "schemaFallback": bool(schema_fallback),
-                },
+                done_patch,
                 _locked=True,
             )
-            committed_terminal = True
-
-    if committed_terminal and final_status != "interrupted":
-        sev = (
-            "info"
-            if final_status == "completed"
-            else ("warning" if final_status in {"waitingForInput", "permission_denied"} else "error")
-        )
-        ev_kind = {
-            "completed": "turn_completed",
-            "failed": "turn_failed",
-            "permission_denied": "permission_denied",
-            "waitingForInput": "waiting_for_input",
-        }.get(final_status, "turn_failed")
-        store.append_event(
-            harness,
-            session_id,
-            {
-                "kind": ev_kind,
-                "severity": sev,
-                "turnId": turn_id,
-                "status": final_status,
-                "exitCode": exit_code,
-                "text": preview_text or None,
-                "summary": (preview_text[:200] if preview_text else (final_error or f"Turn {turn_id} {final_status}")),
-                **({"error": final_error} if final_error else {}),
-                **({"schemaFallback": True} if schema_fallback else {}),
-            },
-        )
-
-    receipt_state = "interrupted" if final_status == "interrupted" else "finished"
-    _finish_receipt(receipt_state, final_error)
+    if not owns_session:
+        receipt_state = "interrupted" if final_status == "interrupted" else "finished"
+        _finish_receipt(receipt_state, final_error)
     return {
         "ok": final_status == "completed",
         "harness": harness,

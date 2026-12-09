@@ -303,11 +303,27 @@ class SshTransport:
         async def exchange(proc):
             try:
                 return await asyncio.wait_for(proc.communicate(wire), timeout=timeout)
+            except asyncio.CancelledError:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except Exception:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    with suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                raise
             except asyncio.TimeoutError as error:
                 with suppress(ProcessLookupError):
                     proc.terminate()
-                with suppress(Exception):
+                try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    with suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
                 if mutating:
                     raise DeliveryUnknownError(
                         f"Timed out waiting for mutating call '{op}' on node '{self.spec.name}'",
@@ -508,13 +524,17 @@ async def _dispatch_driver_rpc(
         for item in raw_targets:
             if isinstance(item, dict) and item.get("sessionId"):
                 h = item.get("harness") or default_harness
-                if not h:
-                    rec = registry.store.find_session(session_id=str(item["sessionId"]))
-                    h = rec["harness"]
-                targets.append({"harness": str(h), "sessionId": str(item["sessionId"])})
+                raw_sid = str(item["sessionId"])
+                if not h or h == "all":
+                    rec = registry.store.find_session(session_id=raw_sid)
+                    targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
+                else:
+                    rec = registry.store.find_session(harness=str(h), session_id=raw_sid)
+                    targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
             elif isinstance(item, str) and item.strip():
                 if default_harness and default_harness != "all":
-                    targets.append({"harness": str(default_harness), "sessionId": item.strip()})
+                    rec = registry.store.find_session(harness=str(default_harness), session_id=item.strip())
+                    targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
                 else:
                     rec = registry.store.find_session(session_id=item.strip())
                     targets.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
@@ -543,11 +563,15 @@ async def _dispatch_driver_rpc(
 
     harness = str(args.get("harness") or "").strip() or None
     if op == "driver.list":
+        raw_limit = args.get("limit")
+        if raw_limit is not None and int(raw_limit) < 0:
+            raise ConfigUsageError("--limit must be nonnegative")
         res = await registry.list_all_sessions(
             harness=harness or "all",
             name=args.get("name"),
             provider=args.get("provider"),
             archived=bool(args.get("archived")),
+            limit=int(raw_limit) if raw_limit is not None else None,
         )
         res["node"] = node_id
         return res
@@ -588,33 +612,39 @@ async def _dispatch_driver_rpc(
         if not harness:
             raise ConfigUsageError("driver.create requires 'harness'")
         drv = registry.get(harness)
-        res = await drv.create(
-            title=args.get("title"),
-            cwd=args.get("cwd"),
-            provider=args.get("provider"),
-            model=args.get("model"),
-            effort=args.get("effort"),
-            permission_mode=args.get("permissionMode"),
-            message=body,
-            wait=bool(args.get("wait")),
-            timeout=float(args.get("timeout", 3600)),
-            request_id=request_id,
-            actor=sender,
-        )
-        if res.get("sessionId"):
+        create_kwargs: dict[str, Any] = {
+            "title": args.get("title"),
+            "cwd": args.get("cwd"),
+            "provider": args.get("provider"),
+            "model": args.get("model"),
+            "effort": args.get("effort"),
+            "permission_mode": args.get("permissionMode"),
+            "ephemeral": bool(args.get("ephemeral", False)),
+            "message": body,
+            "wait": bool(args.get("wait")),
+            "timeout": float(args.get("timeout", 3600)),
+            "request_id": request_id,
+            "actor": sender,
+        }
+        if harness == "acp":
+            create_kwargs["agent"] = args.get("agent")
+        elif args.get("agent") is not None:
+            raise ConfigUsageError("--agent is only supported with --harness acp")
+        res = await drv.create(**create_kwargs)
+        if res.get("sessionId") and not res.get("purged"):
             await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         res["node"] = node_id
         return res
 
-    # Session-targeted ops: resolve harness automatically if omitted
+    # Session-targeted ops: resolve harness, `last`, and unique short prefixes automatically
     sid = args.get("sessionId") or args.get("session") or args.get("thread")
     sname = args.get("name")
     if harness is None or harness == "all":
         rec = registry.store.find_session(session_id=sid, name=sname)
         harness = rec["harness"]
         sid = rec["sessionId"]
-    elif not sid and sname and harness != "codex":
-        rec = registry.store.find_session(harness=harness, name=sname)
+    elif harness != "codex":
+        rec = registry.store.find_session(harness=harness, session_id=sid, name=sname)
         sid = rec["sessionId"]
     elif not sid and sname and harness == "codex":
         codex_drv = registry.get("codex")
@@ -685,7 +715,16 @@ async def _dispatch_driver_rpc(
         if res.get("sessionId"):
             await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
     elif op == "driver.read":
-        res = await drv.read(str(sid), limit=args.get("limit"))
+        wait_secs = float(args.get("waitSeconds") or 0.0)
+        if wait_secs < 0 or wait_secs > 30.0:
+            wait_secs = min(30.0, max(0.0, wait_secs))
+        res = await drv.read(
+            str(sid),
+            limit=args.get("limit"),
+            cursor=args.get("cursor"),
+            wait_seconds=wait_secs,
+            read_only=bool(args.get("readOnly", False)),
+        )
     elif op == "driver.status":
         res = await drv.status(str(sid))
     elif op == "driver.interrupt":
@@ -829,6 +868,8 @@ async def dispatch_rpc_request(
                 "harnesses": drv_probes,
                 "driverOps": list(DRIVER_RPC_OPS),
                 "tunnelOps": list(TUNNEL_RPC_OPS),
+                "readOnlyWatch": True,
+                "driverReadCursor": True,
             },
         }
 
@@ -886,10 +927,15 @@ async def dispatch_rpc_request(
         return await tasks.mutate(request_id, {"op": op, "provider": provider}, lambda: runtime.stop(provider))
 
     if op == "list":
+        raw_limit = args.get("limit")
+        if raw_limit is not None and int(raw_limit) < 0:
+            raise ConfigUsageError("--limit must be nonnegative")
         rows = await tasks.list(args.get("provider"), bool(args.get("archived")))
         if args.get("name"):
             needle = str(args["name"]).casefold()
             rows = [r for r in rows if needle in (r.get("name") or "").casefold()]
+        if raw_limit is not None:
+            rows = rows[: int(raw_limit)]
         return {"node": runtime.node_id, "threads": rows}
 
     if op == "find":
@@ -897,6 +943,12 @@ async def dispatch_rpc_request(
         return {"node": runtime.node_id, "thread": select_name(rows, str(args["name"]))}
 
     if op == "read":
+        if args.get("cursor") is not None:
+            raise UnsupportedCapabilityError(
+                "codex",
+                "cursor",
+                "Codex threads do not support --cursor incremental reads; omit --cursor",
+            )
         row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
         return {"node": runtime.node_id, "thread": await tasks.read(row)}
 
@@ -995,9 +1047,8 @@ async def dispatch_rpc_request(
             for item in raw_sessions:
                 if isinstance(item, dict) and item.get("sessionId"):
                     h = item.get("harness")
-                    if not h:
-                        h = drv_store.find_session(session_id=str(item["sessionId"]))["harness"]
-                    driver_sessions.append({"harness": str(h), "sessionId": str(item["sessionId"])})
+                    rec = drv_store.find_session(harness=h if h and h != "all" else None, session_id=str(item["sessionId"]))
+                    driver_sessions.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})
                 elif isinstance(item, str) and item.strip():
                     rec = drv_store.find_session(session_id=item.strip())
                     driver_sessions.append({"harness": rec["harness"], "sessionId": rec["sessionId"]})

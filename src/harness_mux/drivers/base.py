@@ -165,7 +165,7 @@ def resolve_driver_route(command: str, harness: str | None) -> tuple[str, bool, 
             return (cmd, True, "codex")
         raise ConfigUsageError(f"Unsupported command '{cmd}' for harness 'codex'")
 
-    # Non-Codex harnesses (claude, pi, agy, dsh)
+    # Non-Codex harnesses (claude, pi, agy, dsh, acp)
     if cmd in CODEX_ONLY_COMMANDS:
         raise UnsupportedCapabilityError(
             canonical,
@@ -226,7 +226,14 @@ class SessionDriver(Protocol):
         archived: bool = False,
     ) -> list[dict[str, Any]]: ...
 
-    async def read(self, session_id: str, *, limit: int | None = None) -> dict[str, Any]: ...
+    async def read(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        wait_seconds: float = 0.0,
+    ) -> dict[str, Any]: ...
 
     async def status(self, session_id: str) -> dict[str, Any]: ...
 

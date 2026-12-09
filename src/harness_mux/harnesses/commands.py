@@ -97,4 +97,17 @@ def format_text(result: dict) -> str:
                 f"binary={drv.get('binary') or '(missing)'} transport={caps.get('transport')} "
                 f"fork={caps.get('supportsFork')} multiProvider={caps.get('supportsMultiProvider')}"
             )
+    acp_drv = (result.get("drivers") or {}).get("acp")
+    if isinstance(acp_drv, dict):
+        installed_profs = acp_drv.get("installedProfiles") or []
+        lines.append(
+            f"acp  installed={bool(acp_drv.get('installed'))}  "
+            f"profiles={','.join(installed_profs) if installed_profs else '(none)'}"
+        )
+        for prof in acp_drv.get("profiles") or []:
+            if isinstance(prof, dict):
+                status = prof.get("binary") or "(missing)"
+                lines.append(
+                    f"  {prof.get('name')}  {status}  source={prof.get('source')} policy={prof.get('permissionPolicy')}"
+                )
     return "\n".join(lines)

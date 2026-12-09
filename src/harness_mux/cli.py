@@ -21,6 +21,7 @@ from .config import (
     clear_state_dir,
     format_config_text,
     normalize_harness_name,
+    redact_drivers_config,
     remove_node_config,
     resolve_state_dir,
     save_config_fields,
@@ -38,6 +39,17 @@ from .drivers import (
     wait_driver_sessions,
 )
 from .drivers.wait import session_cursor_key
+from .drivers.watch import (
+    extract_quiet_text,
+    format_doctor_text,
+    format_list_text,
+    format_read_text,
+    format_status_text,
+    format_turn_result_text,
+    watch_codex_thread,
+    watch_local_driver_session,
+    watch_remote_driver_session,
+)
 from .gc import format_gc_text, run_gc, validate_gc_days
 from .harnesses import commands as harness_commands
 from .inbox import ConsumerBusyError, CursorStore, InboxUsageError, format_inbox_list_text
@@ -101,11 +113,12 @@ def parser():
     p = argparse.ArgumentParser(
         description="Local & multi-node agent collaboration bus (inbox/mail) and provider-isolated Codex tasks"
     )
+    p.add_argument("-V", "--version", action="version", version=f"harness-mux {__version__}")
     p.add_argument("--home")
     p.add_argument("--config-file", help="Override user config file (or set HMUX_CONFIG_FILE)")
     p.add_argument("--state-dir", help="Override persistent node-local state directory (or set HMUX_STATE_DIR)")
     p.add_argument("--bus-dir", help="Override Layer 2 bus directory (or set HMUX_BUS_DIR)")
-    p.add_argument("--node", help="Target node name (default: local; use 'all' for read-only discovery)")
+    p.add_argument("--node", help="Target node name (default: HMUX_NODE or local; use 'local' to force local, 'all' for read-only discovery)")
     p.add_argument("--binary")
     p.add_argument("--app-socket")
     p.add_argument("--external", action="store_true")
@@ -119,7 +132,7 @@ def parser():
         group.add_argument("--session")
         group.add_argument("--name")
         q.add_argument("--provider")
-        q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh)")
+        q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh, acp)")
 
     def mutation(q):
         q.add_argument("--request-id")
@@ -132,15 +145,16 @@ def parser():
             q.add_argument("--auto-compact-token-limit", type=int)
 
     def message(q, required=False):
-        group = q.add_mutually_exclusive_group(required=required)
-        group.add_argument("--message")
-        group.add_argument("--message-file")
+        # Allow combining `--message-file <path|->` with `--message "<extra instruction>"` (concatenated cleanly).
+        q.add_argument("--message")
+        q.add_argument("--message-file", help="Read prompt from file path, or '-' for stdin")
         q.add_argument("--wait", action="store_true")
         q.add_argument("--reply-to", help="Authorized destination thread ID")
         q.add_argument("--timeout", type=float, default=3600)
         q.add_argument("--consumer", help="Anchor consumer cursor to this send before delivery")
 
-    commands.add_parser("doctor")
+    doc_p = commands.add_parser("doctor")
+    doc_p.add_argument("--format", choices=["json", "text"], default="json")
     server = commands.add_parser("server").add_subparsers(dest="server_command", required=True)
     for name in ["status", "ensure", "stop"]:
         q = server.add_parser(name)
@@ -151,15 +165,21 @@ def parser():
         q = commands.add_parser(name)
         q.add_argument("--name", required=name == "find")
         q.add_argument("--provider")
-        q.add_argument("--harness", help="Filter by harness (codex [default], claude, pi, agy, dsh, or 'all' for list)")
+        q.add_argument("--harness", help="Filter by harness (codex [default], claude, pi, agy, dsh, acp, or 'all' for list)")
         q.add_argument("--archived", action="store_true")
+        if name == "list":
+            q.add_argument("--limit", type=int, help="Limit returned rows (newest first)")
+            q.add_argument("--format", choices=["json", "text"], default="json")
     for name in ["create", "fork"]:
         q = commands.add_parser(name)
         if name == "fork":
             target(q)
         else:
             q.add_argument("--provider")
-            q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh)")
+            q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh, acp)")
+            q.add_argument("--agent", help="ACP agent profile name (used with --harness acp, e.g. cursor, opencode, copilot, gemini-cli, qwen, droid)")
+            q.add_argument("--ephemeral", action="store_true", help="Purge overlay state automatically once turn finishes")
+            q.add_argument("--format", choices=["json", "text", "quiet"], default="json")
         q.add_argument("--permission-mode", choices=VALID_DRIVER_PERMISSION_MODES)
         q.add_argument("--title")
         q.add_argument("--cwd")
@@ -177,15 +197,29 @@ def parser():
     q.add_argument("--permission-mode", choices=VALID_DRIVER_PERMISSION_MODES)
     message(q, required=True)
     q.add_argument("--mode", choices=["followup", "start", "steer", "queue"], default="followup")
+    q.add_argument("--format", choices=["json", "text", "quiet"], default="json")
     mutation(q)
     for name in ["read", "interrupt", "status"]:
         q = commands.add_parser(name)
         target(q)
         if name == "read":
             q.add_argument("--limit", type=int)
+            q.add_argument("--cursor", help="Read events incrementally after an opaque cursor")
+            q.add_argument("--format", choices=["json", "text", "quiet"], default="json")
+        if name == "status":
+            q.add_argument("--format", choices=["json", "text"], default="json")
         if name == "interrupt":
             q.add_argument("--turn")
             mutation(q)
+    wq = commands.add_parser(
+        "watch",
+        help="Read-only live event stream for a session or thread (zero lease, never mutates cursors)",
+    )
+    target(wq)
+    wq.add_argument("--cursor", help="Resume streaming from an opaque cursor returned by `read` or `watch`")
+    wq.add_argument("--format", choices=["text", "json", "quiet"], default="text")
+    wq.add_argument("--timeout", type=float, default=0.0, help="Optional timeout in seconds (0 = until terminal state)")
+    wq.add_argument("--follow", action="store_true", help="Keep watching across future turns until Ctrl+C or timeout")
     q = commands.add_parser("wait")
     q.add_argument("--as", dest="sub_as", help="Agent identity for presence/attribution (or global --as / HMUX_AGENT)")
     q.add_argument("--thread", action="append", default=[])
@@ -244,9 +278,8 @@ def parser():
     msend.add_argument("--new", dest="allow_new", action="store_true", help="Register unseen recipient(s) in this scope")
     msend.add_argument("--priority", choices=["normal", "blocking"], default="normal")
     msend.add_argument("--subject")
-    mbody = msend.add_mutually_exclusive_group()
-    mbody.add_argument("--body")
-    mbody.add_argument("--body-file")
+    msend.add_argument("--body")
+    msend.add_argument("--body-file", help="Read mail body from file path, or '-' for stdin")
     msend.add_argument("--ref", dest="refs", action="append", default=[])
     msend.add_argument("--in-reply-to")
     msend.add_argument("--reply-all", action="store_true")
@@ -547,10 +580,56 @@ def _resolve_scope(args) -> str:
     return DEFAULT_SCOPE
 
 
+def _resolve_node_arg(args) -> str | None:
+    """Resolve target node with precedence: explicit `--node` > `HMUX_NODE` env var > None (local).
+
+    Local-only commands like `gc` ignore the `HMUX_NODE` environment default unless `--node` is explicitly passed.
+    """
+    raw = getattr(args, "node", None)
+    if raw is not None:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            raise UsageFailure("--node must not be empty or whitespace")
+        return cleaned
+    if getattr(args, "command", None) == "gc":
+        return None
+    env_node = env_get("HMUX_NODE")
+    if env_node is not None and env_node.strip():
+        return env_node.strip()
+    return None
+
+
+def _read_text_input(inline_text: str | None, file_path: str | None) -> str | None:
+    """Read optional `--message-file`/`--body-file` (supporting `-` for stdin) and join with inline text."""
+    if file_path is None:
+        return inline_text
+    if file_path == "-":
+        file_text = sys.stdin.read()
+    else:
+        file_text = Path(file_path).read_text(encoding="utf-8")
+    if inline_text is not None:
+        if file_text and inline_text:
+            return f"{file_text.rstrip()}\n\n{inline_text}"
+        return file_text or inline_text
+    return file_text
+
+
 def _render_output(args, result) -> str:
     fmt = getattr(args, "format", "json")
     if fmt == "json":
         return json.dumps(result, ensure_ascii=True, indent=2)
+    if fmt == "quiet":
+        return extract_quiet_text(result)
+    if args.command == "list":
+        return format_list_text(result)
+    if args.command == "read":
+        return format_read_text(result)
+    if args.command == "status":
+        return format_status_text(result)
+    if args.command == "doctor":
+        return format_doctor_text(result)
+    if args.command in {"create", "send"}:
+        return format_turn_result_text(result)
     if args.command == "mail":
         if args.mail_command == "check":
             return format_mail_check_text(result)
@@ -929,6 +1008,7 @@ async def _run_local_driver_command(
             name=getattr(args, "name", None),
             provider=getattr(args, "provider", None),
             archived=bool(getattr(args, "archived", False)),
+            limit=getattr(args, "limit", None),
         )
 
     driver = drv_registry.get(canonical)
@@ -967,29 +1047,37 @@ async def _run_local_driver_command(
         )
 
     if command == "create":
-        res = await driver.create(
-            title=getattr(args, "title", None),
-            cwd=getattr(args, "cwd", None),
-            provider=getattr(args, "provider", None),
-            model=getattr(args, "model", None),
-            effort=getattr(args, "effort", None),
-            permission_mode=getattr(args, "permission_mode", None),
-            message=body,
-            wait=bool(getattr(args, "wait", False)),
-            timeout=float(getattr(args, "timeout", 3600)),
-            request_id=request_id,
-            actor=actor,
-        )
-        if res.get("sessionId"):
+        create_kwargs: dict = {
+            "title": getattr(args, "title", None),
+            "cwd": getattr(args, "cwd", None),
+            "provider": getattr(args, "provider", None),
+            "model": getattr(args, "model", None),
+            "effort": getattr(args, "effort", None),
+            "permission_mode": getattr(args, "permission_mode", None),
+            "ephemeral": bool(getattr(args, "ephemeral", False)),
+            "message": body,
+            "wait": bool(getattr(args, "wait", False)),
+            "timeout": float(getattr(args, "timeout", 3600)),
+            "request_id": request_id,
+            "actor": actor,
+        }
+        if canonical == "acp":
+            create_kwargs["agent"] = getattr(args, "agent", None)
+        res = await driver.create(**create_kwargs)
+        if res.get("sessionId") and not res.get("purged"):
             # Initialize missing anchor at 0 so consumer sees turn 1 events even with --wait,
             # while idempotent request-id replays never reset already-consumed progress.
             await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         return res
 
-    if not resolved_sid and getattr(args, "name", None) and canonical != "codex":
-        rec = drv_registry.store.find_session(harness=canonical, name=args.name)
+    if canonical != "codex":
+        rec = drv_registry.store.find_session(
+            harness=canonical,
+            session_id=resolved_sid,
+            name=getattr(args, "name", None),
+        )
         resolved_sid = rec["sessionId"]
-    if not resolved_sid and canonical == "codex" and getattr(args, "name", None):
+    elif not resolved_sid and getattr(args, "name", None):
         tasks_obj = driver._ensure_tasks()
         row = await tasks_obj.resolve(name=args.name, provider=getattr(args, "provider", None))
         resolved_sid = row["id"]
@@ -1058,7 +1146,11 @@ async def _run_local_driver_command(
             await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         return res
     if command == "read":
-        return await driver.read(str(resolved_sid), limit=getattr(args, "limit", None))
+        return await driver.read(
+            str(resolved_sid),
+            limit=getattr(args, "limit", None),
+            cursor=getattr(args, "cursor", None),
+        )
     if command == "status":
         return await driver.status(str(resolved_sid))
     if command == "interrupt":
@@ -1107,6 +1199,8 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             remote_drv_consumer = registry.qualify_sender(remote_drv_consumer)
         drv_args: dict = {
             "harness": canonical_harness,
+            "agent": getattr(args, "agent", None),
+            "ephemeral": bool(getattr(args, "ephemeral", False)),
             "sessionId": getattr(args, "session", None) or getattr(args, "thread", None),
             "name": getattr(args, "name", None),
             "provider": getattr(args, "provider", None),
@@ -1122,6 +1216,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             "wait": bool(getattr(args, "wait", False)),
             "timeout": float(getattr(args, "timeout", 3600)),
             "limit": getattr(args, "limit", None),
+            "cursor": getattr(args, "cursor", None),
             "turn": getattr(args, "turn", None),
         }
         call_timeout = 60.0
@@ -1160,10 +1255,21 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         )
 
     if command in {"list", "find"}:
-        rpc_args = {"provider": args.provider, "archived": args.archived, "name": getattr(args, "name", None)}
+        rpc_args = {
+            "provider": args.provider,
+            "archived": args.archived,
+            "name": getattr(args, "name", None),
+            "limit": getattr(args, "limit", None),
+        }
         return await transport.call(command, rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
     if command == "read":
+        if getattr(args, "cursor", None) is not None:
+            raise UnsupportedCapabilityError(
+                "codex",
+                "cursor",
+                "Codex threads do not support --cursor incremental reads; omit --cursor",
+            )
         rpc_args = {"thread": args.thread or getattr(args, "session", None), "name": args.name, "provider": args.provider}
         return await transport.call("read", rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
@@ -1248,9 +1354,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         if args.mail_command == "send":
             if not actor:
                 raise UsageFailure("mail send requires an identity via --as, --sender, or HMUX_AGENT")
-            mail_body = args.body
-            if args.body_file:
-                mail_body = Path(args.body_file).read_text(encoding="utf-8")
+            mail_body = _read_text_input(args.body, args.body_file)
             rpc_args = {
                 "scope": scope,
                 "to": args.to or [],
@@ -1310,6 +1414,141 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         )
 
     raise UsageFailure(f"Command '{command}' is not supported with remote --node '{spec.name}'")
+
+
+async def _run_watch_command(args, *, registry: NodeRegistry | None, node_arg: str | None) -> dict:
+    """Execute strictly read-only `hmux watch` (zero lease, never mutates cursors, never touches mail/inbox)."""
+    fmt = getattr(args, "format", "text")
+    timeout = float(getattr(args, "timeout", 0.0) or 0.0)
+    follow = bool(getattr(args, "follow", False))
+    cursor = getattr(args, "cursor", None)
+    default_harness = getattr(args, "harness", None)
+
+    raw_session = getattr(args, "session", None)
+    raw_thread = getattr(args, "thread", None)
+    raw_name = getattr(args, "name", None)
+
+    target_node: str | None = node_arg
+    target_harness: str | None = normalize_harness_name(default_harness) if default_harness and default_harness != "all" else None
+    target_id: str | None = raw_thread or raw_session
+    target_name: str | None = raw_name
+
+    # Parse qualified `<node>:<harness>:<id>` or `<harness>:<id>` when `--session` is given.
+    if raw_session:
+        if registry is None and ":" in raw_session:
+            registry = NodeRegistry.load(
+                home=args.home,
+                state_dir=getattr(args, "state_dir", None),
+                bus_dir=getattr(args, "bus_dir", None),
+                config_path=args.config_file,
+                bus_only=False,
+            )
+        if registry is not None:
+            q_node, q_harness, q_bare = registry.parse_qualified_target(
+                raw_session, default_node=node_arg, default_harness=target_harness
+            )
+            target_node = q_node
+            if q_harness and q_harness != "all":
+                target_harness = normalize_harness_name(q_harness)
+            target_id = q_bare
+        elif ":" in raw_session:
+            prefix, bare = raw_session.split(":", 1)
+            try:
+                target_harness = normalize_harness_name(prefix)
+                target_id = bare
+            except ConfigUsageError:
+                pass
+
+    remote_spec = None
+    if target_node is not None:
+        if registry is None:
+            registry = NodeRegistry.load(
+                home=args.home,
+                state_dir=getattr(args, "state_dir", None),
+                bus_dir=getattr(args, "bus_dir", None),
+                config_path=args.config_file,
+                bus_only=False,
+            )
+        remote_spec = registry.resolve_layer1(target_node)
+
+    is_codex = bool(raw_thread) or target_harness == "codex"
+    if is_codex and cursor is not None:
+        raise UnsupportedCapabilityError(
+            "codex",
+            "cursor",
+            "Codex threads do not support --cursor in `watch`; omit --cursor",
+        )
+    if remote_spec is not None:
+        assert registry is not None
+        transport = SshTransport(remote_spec)
+        if is_codex:
+            async def _read_remote_thread():
+                res = await transport.call(
+                    "read",
+                    {"thread": target_id, "name": target_name, "provider": getattr(args, "provider", None)},
+                    origin_node=registry.local_node_id,
+                    timeout=45.0,
+                )
+                return res.get("thread") or {}
+
+            return await watch_codex_thread(
+                _read_remote_thread,
+                thread_id=str(target_id or target_name or ""),
+                fmt=fmt,
+                timeout=timeout,
+                follow=follow,
+            )
+        return await watch_remote_driver_session(
+            transport,
+            harness=target_harness,
+            session_id=target_id,
+            name=target_name,
+            origin_node=registry.local_node_id,
+            cursor=cursor,
+            fmt=fmt,
+            timeout=timeout,
+            follow=follow,
+        )
+
+    # Local watch
+    if is_codex:
+        rt = Runtime(
+            args.home,
+            args.binary,
+            args.app_socket,
+            state_dir=getattr(args, "state_dir", None),
+            bus_dir=getattr(args, "bus_dir", None),
+            config_path=args.config_file,
+            require_binary=True,
+        )
+        tasks_obj = Tasks(rt)
+        row = await tasks_obj.resolve(thread=target_id, name=target_name, provider=getattr(args, "provider", None))
+        return await watch_codex_thread(
+            lambda: tasks_obj.read(row),
+            thread_id=row["id"],
+            fmt=fmt,
+            timeout=timeout,
+            follow=follow,
+        )
+
+    resolved = resolve_state_dir(
+        home=args.home,
+        state_dir=getattr(args, "state_dir", None),
+        bus_dir=getattr(args, "bus_dir", None),
+        config_path=args.config_file,
+        bus_only=False,
+    )
+    store = SessionOverlayStore(resolved["effectiveStateDir"])
+    rec = store.find_session(harness=target_harness, session_id=target_id, name=target_name)
+    return await watch_local_driver_session(
+        store,
+        rec["harness"],
+        rec["sessionId"],
+        cursor=cursor,
+        fmt=fmt,
+        timeout=timeout,
+        follow=follow,
+    )
 
 
 async def run(args, *, commit_callbacks=None, delivery_checks=None):
@@ -1377,7 +1616,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 and driver_updates is None
             ):
                 return save_state_dir(args.config_state_dir, config_path=args.config_file)
-            return save_config_fields(
+            saved = save_config_fields(
                 state_dir=args.config_state_dir,
                 bus_dir=args.config_bus_dir,
                 bus=args.config_bus,
@@ -1389,6 +1628,9 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 driver_updates=driver_updates,
                 config_path=args.config_file,
             )
+            if "drivers" in saved:
+                saved["drivers"] = redact_drivers_config(saved["drivers"])
+            return saved
         if args.config_command == "unset":
             if (
                 args.unset_state_dir
@@ -1445,7 +1687,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             "configuredDefaultProviderMode": resolved["configuredDefaultProviderMode"],
             "defaultProviderMode": resolved["defaultProviderMode"],
             "allowTunnelRegistration": bool(resolved.get("allowTunnelRegistration", False)),
-            "drivers": resolved.get("drivers") or {},
+            "drivers": redact_drivers_config(resolved.get("drivers")),
         }
         return out
 
@@ -1454,7 +1696,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     if command == "harness":
         return harness_commands.run(args)
     if command == "upgrade":
-        node_arg = getattr(args, "node", None)
+        node_arg = _resolve_node_arg(args)
         if node_arg == "all":
             raise UsageFailure("--node all is not supported for upgrade; upgrade one node at a time")
         if node_arg is not None:
@@ -1511,30 +1753,56 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         raise RuntimeFailure("Timeout must be nonnegative")
     if getattr(args, "idle_timeout", 0) < 0:
         raise UsageFailure("Idle timeout must be nonnegative")
+    if command in {"list", "read"} and getattr(args, "limit", None) is not None and args.limit < 0:
+        raise UsageFailure("--limit must be nonnegative")
     for field in ["context_window", "auto_compact_token_limit"]:
         value = getattr(args, field, None)
         if value is not None and value <= 0:
             raise RuntimeFailure("Context limits must be positive")
-    body = getattr(args, "message", None)
-    if getattr(args, "message_file", None):
-        body = Path(args.message_file).read_text(encoding="utf-8")
+    body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
+    if command == "send" and body is None:
+        raise UsageFailure("send requires --message or --message-file")
     raw_body = body
     if args.external and body is not None:
         body = external_message(explicit_actor, body)
+    if command == "create":
+        eff_h_check = _infer_effective_harness(args)
+        if getattr(args, "agent", None) is not None and eff_h_check != "acp":
+            raise UsageFailure("--agent is only supported with --harness acp")
+        if getattr(args, "ephemeral", False):
+            if body is None:
+                raise UsageFailure("--ephemeral requires --message or --message-file")
+            if eff_h_check in (None, "codex"):
+                raise UnsupportedCapabilityError(
+                    "codex",
+                    "ephemeral",
+                    "Codex threads are persisted by app-server and do not support --ephemeral",
+                )
+    if command in {"create", "send"} and getattr(args, "format", "json") == "quiet" and not getattr(args, "wait", False):
+        raise UsageFailure("--format quiet requires --wait on create/send")
     if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
         raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
     if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
         raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
 
-    node_arg = getattr(args, "node", None)
+    node_arg = _resolve_node_arg(args)
     if node_arg == "all" and command not in {"list", "find", "doctor"}:
         raise UsageFailure("--node all is only supported for read-only discovery commands: list, find, doctor, node inventory")
 
-    # Fast check whether multi-node resolution is needed at all (preserves zero-overhead single-machine path).
+    # Fast check whether multi-node or qualified-target resolution is needed at all.
+    single_session_has_colon = (
+        command in {"status", "send", "read", "interrupt", "fork"}
+        and isinstance(getattr(args, "session", None), str)
+        and ":" in str(args.session)
+    )
     registry: NodeRegistry | None = None
-    if node_arg is not None or (
-        command == "wait"
-        and any(":" in item for item in (*args.thread, *args.name, *args.inbox, *(getattr(args, "session", []) or [])))
+    if (
+        node_arg is not None
+        or single_session_has_colon
+        or (
+            command == "wait"
+            and any(":" in item for item in (*args.thread, *args.name, *args.inbox, *(getattr(args, "session", []) or [])))
+        )
     ):
         registry = NodeRegistry.load(
             home=args.home,
@@ -1545,12 +1813,39 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             or (command == "wait" and not args.thread and not args.name and not (getattr(args, "session", []) or [])),
         )
 
+    # Parse `<node>:<harness>:<id>` / `<harness>:<id>` / `<node>:<id>` on ordinary single-session commands too.
+    if single_session_has_colon and registry is not None:
+        raw_sess = str(args.session)
+        explicit_node = getattr(args, "node", None)
+        first_seg = raw_sess.split(":", 1)[0]
+        has_node_prefix = first_seg in ({"local", registry.local_node_id} | set(registry.nodes))
+        q_node, q_harness, q_bare = registry.parse_qualified_target(
+            raw_sess,
+            default_node=node_arg,
+            default_harness=getattr(args, "harness", None),
+        )
+        if explicit_node is not None and has_node_prefix:
+            exp_remote = None if registry.is_local_name(explicit_node) else explicit_node.strip()
+            if q_node != exp_remote:
+                raise UsageFailure(
+                    f"Conflicting node targets: --node '{explicit_node}' vs --session '{raw_sess}'"
+                )
+        node_arg = q_node
+        patched_vars = {**vars(args), "session": q_bare}
+        if q_harness:
+            patched_vars["harness"] = q_harness
+        args = argparse.Namespace(**patched_vars)
+
+    if command == "watch":
+        return await _run_watch_command(args, registry=registry, node_arg=node_arg)
+
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
 
     # Multi-node read-only fan-out (`--node all`)
     if node_arg == "all" and registry is not None:
         async def _local_fanout():
-            local_args = argparse.Namespace(**{**vars(args), "node": None})
+            # Force explicit "local" so HMUX_NODE=all never triggers infinite recursive fan-out.
+            local_args = argparse.Namespace(**{**vars(args), "node": "local"})
             try:
                 res = await run(local_args, commit_callbacks=commit_callbacks)
                 return {"node": registry.local_node_id, "ok": True, **res}
@@ -1576,6 +1871,12 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                         merged_threads.append({**row, "node": entry["node"]})
                     for row in entry.get("sessions") or []:
                         merged_sessions.append({**row, "node": entry["node"]})
+            merged_threads.sort(key=lambda r: float(r.get("updatedAt") or 0.0), reverse=True)
+            merged_sessions.sort(key=lambda r: float(r.get("updatedAt") or 0.0), reverse=True)
+            lim = getattr(args, "limit", None)
+            if lim is not None:
+                merged_threads = merged_threads[:lim]
+                merged_sessions = merged_sessions[:lim]
             out_fanout: dict = {"nodes": per_node, "threads": merged_threads}
             if merged_sessions or getattr(args, "harness", None):
                 out_fanout["sessions"] = merged_sessions
@@ -1665,7 +1966,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     if item["harness"] == "codex":
                         local_threads.append(item["sessionId"])
                     else:
-                        resolved_local_sessions.append({"harness": item["harness"], "sessionId": item["sessionId"]})
+                        found = drv_store.find_session(harness=item["harness"], session_id=item["sessionId"])
+                        resolved_local_sessions.append({"harness": found["harness"], "sessionId": found["sessionId"]})
                 else:
                     found = drv_store.find_session(session_id=item["sessionId"])
                     resolved_local_sessions.append({"harness": found["harness"], "sessionId": found["sessionId"]})
@@ -1806,6 +2108,16 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         description.pop("harness", None)
     if description.get("permission_mode") is None:
         description.pop("permission_mode", None)
+    if description.get("agent") is None:
+        description.pop("agent", None)
+    if not description.get("ephemeral"):
+        description.pop("ephemeral", None)
+    if description.get("cursor") is None:
+        description.pop("cursor", None)
+    if not description.get("follow"):
+        description.pop("follow", None)
+    if description.get("limit") is None:
+        description.pop("limit", None)
     if actor is not None:
         description["actor"] = actor
     if body is not None:
@@ -1842,9 +2154,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             if not actor:
                 raise UsageFailure("mail send requires an identity via --as, --sender, or HMUX_AGENT")
             tasks.presence.touch(actor, armed=False)
-            mail_body = args.body
-            if args.body_file:
-                mail_body = Path(args.body_file).read_text(encoding="utf-8")
+            mail_body = _read_text_input(args.body, args.body_file)
             return await tasks.mail.send(
                 scope=scope,
                 sender=actor,
@@ -1970,6 +2280,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             return {"thread": select_name(rows, args.name)}
         if args.name:
             rows = [r for r in rows if args.name.casefold() in (r.get("name") or "").casefold()]
+        if getattr(args, "limit", None) is not None:
+            rows = rows[: args.limit]
         return {"threads": rows}
     if command == "wait":
         if not is_multi_wait:
@@ -2035,6 +2347,12 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             lambda: tasks.resume(row, model=args.model, effort=args.effort, context=context),
         )
     elif command == "read":
+        if getattr(args, "cursor", None) is not None:
+            raise UnsupportedCapabilityError(
+                "codex",
+                "cursor",
+                "Codex threads do not support --cursor incremental reads; omit --cursor",
+            )
         return {"thread": await tasks.read(row)}
     elif command == "interrupt":
         return await tasks.mutate(request_id, description, lambda: tasks.interrupt(row, args.turn))
@@ -2084,6 +2402,8 @@ def main(argv=None):
     delivery_checks = []
     try:
         result = asyncio.run(run(args, commit_callbacks=commit_callbacks, delivery_checks=delivery_checks))
+        if args.command == "watch":
+            return status_code(result)
         output = _render_output(args, result)
         for check in delivery_checks:
             check()
@@ -2125,6 +2445,8 @@ def main(argv=None):
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if args.command == "watch":
+            return 130
         print(json.dumps({"error": "Client interrupted; native task may still be running. Read before resending."}), file=sys.stderr)
         return 130
 

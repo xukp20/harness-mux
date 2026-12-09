@@ -165,16 +165,33 @@ class Tasks:
         if name:
             row = select_name(await self.list(), name)
         elif thread:
-            error = None
-            for ep in await self.catalogs():
-                try:
-                    async with ep.rpc() as c:
-                        row = (await c.request("thread/read", {"threadId": thread, "includeTurns": False}))["thread"]
-                    break
-                except (TransportError, RpcError, OSError) as caught:
-                    error = caught
+            if thread == "last":
+                rows = await self.list(provider)
+                if not rows:
+                    raise ConfigUsageError("No Codex threads found")
+                row = rows[0]
             else:
-                raise RuntimeFailure(f"Cannot read thread {thread}: {error}")
+                error = None
+                for ep in await self.catalogs():
+                    try:
+                        async with ep.rpc() as c:
+                            row = (await c.request("thread/read", {"threadId": thread, "includeTurns": False}))["thread"]
+                        break
+                    except (TransportError, RpcError, OSError) as caught:
+                        error = caught
+                else:
+                    # Fallback to unique prefix match across visible Codex threads
+                    rows = await self.list(provider)
+                    pref = [r for r in rows if str(r.get("id") or "").startswith(thread)]
+                    if len(pref) == 1:
+                        row = pref[0]
+                    elif len(pref) > 1:
+                        cands = ", ".join(str(r["id"]) for r in pref[:8])
+                        raise ConfigUsageError(
+                            f"Ambiguous thread prefix '{thread}' (matches: {cands}); specify a longer prefix or full thread ID"
+                        )
+                    else:
+                        raise RuntimeFailure(f"Cannot read thread {thread}: {error}")
         else:
             raise RuntimeFailure("Specify --thread ID or --name TITLE")
         actual = row.get("modelProvider")

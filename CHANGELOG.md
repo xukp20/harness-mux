@@ -4,6 +4,25 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Universal ACP Driver (`--harness acp --agent <profile>`)**: pure-Python-stdlib [Agent Client Protocol (ACP)](https://agentclientprotocol.com) JSON-RPC 2.0 over stdio running inside the detached `_driver-run` worker, preserving 3-segment `<node>:acp:<sessionId>` routing and full `SessionOverlayStore` / 3-state receipt / SSH `driver.*` RPC compatibility.
+  - Ships built-in local-binary profiles (`cursor`, `opencode`, `copilot`, `gemini-cli`, `qwen`, `droid`) plus custom `drivers.acp.profiles` / `defaultAgent` / `initTimeout` overrides in `config.json`, with zero-spawn availability probing in `hmux harness doctor`, `ping`, and `node inventory`.
+  - Enforces 5 lifecycle invariants: zero runtime `npx` downloads with independent handshake `initTimeout`, strict `session/load` history replay suppression (no duplicate events or false `wait`/`watch` wakes), non-blocking `session/request_permission` evaluation defaulting to conservative `deny` and logged to `events.jsonl`, upfront `initialize` capability caching (`singleTurnOnly` warning on `create` + exit `2` `UnsupportedCapabilityError` on follow-up `send`), and minimal client surface (zero `fs`/`terminal` callbacks + graceful `session/cancel` before POSIX `killpg` / Windows Job Object teardown).
+- **Strictly read-only live stream (`hmux watch`)**: human/UI-facing live session/thread streaming (`--format text|json|quiet`, `--cursor`, `--timeout`, `--follow`, local and remote SSH long-poll via `driver.read`) cleanly separated from agent-facing `hmux wait` — zero `CursorStore.lease`, zero cursor/ack mutation, never touches `mail`/`inbox`, and detaches cleanly on `Ctrl+C` (exit `130`) without interrupting the running turn.
+- **Practical CLI ergonomics (100% backward-compatible defaults)**:
+  - Top-level `-V` / `--version`.
+  - `list --limit N` locally, over SSH `list`/`driver.list`, and across `--node all` fan-out.
+  - `HMUX_NODE` environment variable for default remote targeting (`--node` and `--node local` always take precedence; local-only commands ignore `HMUX_NODE`).
+  - `--session last` / `--thread last` and unique short-prefix resolution across `read`, `status`, `send`, `fork`, `interrupt`, `wait`, and `watch` (ambiguous prefixes fail fast with exit `2` and candidate list).
+  - `create --ephemeral` one-shot sessions that purge overlay state automatically after `--wait` reaches a terminal state (and during `hmux gc` for non-wait ephemeral sessions).
+  - `--format {json,text,quiet}` across `list`, `read`, `status`, `doctor`, `create`, and `send` (default remains `json`; `--format quiet` prints only the final assistant text on stdout).
+  - Stdin piping (`--message-file -` on `create`/`send`/`fork`/`resume` and `--body-file -` on `mail send`) with clean `\n\n` concatenation when combined with `--message` / `--body`, plus opaque `nextCursor` / `read --cursor` incremental reading.
+
+### Documentation
+- Updated bilingual `README.md` / `README.zh-CN.md`, pure-vector `assets/diagrams/{en,zh-CN}/supported-harnesses.png` (showing the 5 zero-adapter native drivers alongside the 6th ACP pillar and ACP-bridged extended harnesses), `docs/drivers.md`, `docs/usage.md` (and `docs/zh-CN/` mirrors), and added Related Projects links to [`openclaw/acpx`](https://github.com/openclaw/acpx) and [ACP](https://agentclientprotocol.com).
+
 ## [0.8.2] - 2026-12-09
 
 ### Fixed

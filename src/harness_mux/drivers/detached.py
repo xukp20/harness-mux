@@ -1,28 +1,33 @@
 """Shared base class for detached-CLI SessionDrivers (claude, pi, agy, dsh)."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from typing import Any
 import uuid
 
 from ..config import ConfigUsageError, VALID_DRIVER_PERMISSION_MODES
 from .base import (
+    ACTIVE_SESSION_STATUSES,
     DriverCapabilities,
     HarnessNotInstalledError,
+    TERMINAL_SESSION_STATUSES,
     UnsupportedCapabilityError,
     require_driver_capability,
 )
 from .runner import (
+    inspect_session_liveness,
     interrupt_session_process,
     reconcile_session_liveness,
     spawn_detached_turn,
     wait_for_turn_completion,
 )
-from .store import SessionOverlayStore
+from .store import SessionOverlayStore, decode_event_cursor, encode_event_cursor
 
 
 class DetachedCliDriver:
@@ -212,6 +217,7 @@ class DetachedCliDriver:
         model: str | None = None,
         effort: str | None = None,
         permission_mode: str | None = None,
+        ephemeral: bool = False,
         message: str | None = None,
         wait: bool = False,
         timeout: float = 3600.0,
@@ -223,10 +229,14 @@ class DetachedCliDriver:
             provider=provider, model=model, effort=effort, permission_mode=permission_mode
         )
         req_id = request_id or str(uuid.uuid4())
+        res_id = uuid.uuid4().hex
+        session_id = uuid.uuid4().hex[:16]
         replayed, _ = self.store.begin_receipt(
             req_id,
             harness=self.name,
             op="create",
+            session_id=session_id,
+            reservation_id=res_id,
             fingerprint_payload={
                 "title": title,
                 "cwd": cwd,
@@ -234,6 +244,7 @@ class DetachedCliDriver:
                 "model": model,
                 "effort": effort,
                 "permissionMode": effective_perm,
+                **({"ephemeral": True} if ephemeral else {}),
                 "message": message,
                 "actor": actor,
             },
@@ -241,7 +252,6 @@ class DetachedCliDriver:
         if replayed is not None:
             return replayed
 
-        session_id = uuid.uuid4().hex[:16]
         native_id = self.initial_native_session_id(session_id)
         session = self.store.create_session(
             self.name,
@@ -254,6 +264,7 @@ class DetachedCliDriver:
             model=model,
             effort=effort,
             permission_mode=effective_perm,
+            ephemeral=ephemeral,
         )
         result: dict[str, Any] = {
             "harness": self.name,
@@ -265,11 +276,18 @@ class DetachedCliDriver:
             "model": session.get("model"),
             "effort": session.get("effort"),
             "permissionMode": session.get("permissionMode"),
+            **({"ephemeral": True} if ephemeral else {}),
             "created": True,
             "status": "idle",
         }
         if message is None:
-            self.store.update_receipt(req_id, state="finished", session_id=session["sessionId"], result=result)
+            self.store.update_receipt(
+                req_id,
+                state="finished",
+                session_id=session["sessionId"],
+                result=result,
+                reservation_id=res_id,
+            )
             return result
 
         turn_id = f"turn-{uuid.uuid4().hex[:12]}"
@@ -295,6 +313,7 @@ class DetachedCliDriver:
                 cwd=session["cwd"],
                 env_overrides=self.build_env_overrides(session=session),
                 request_id=req_id,
+                reservation_id=res_id,
                 native_storage_root=session.get("nativeStorageRoot"),
                 native_session_id=session.get("nativeSessionId"),
             )
@@ -305,15 +324,29 @@ class DetachedCliDriver:
                 session_id=session["sessionId"],
                 result={**result, "accepted": False, "status": "failed"},
                 error=str(exc),
+                reservation_id=res_id,
             )
             raise
         result.update(spawned)
-        self.store.update_receipt(req_id, state="running", session_id=session["sessionId"], result=result)
+        # Dispatch already succeeded; keep post-spawn foreground receipt updates best-effort so a
+        # transient receipt I/O failure never misreports an accepted turn as failed or skips `--wait`.
+        with suppress(Exception):
+            self.store.update_receipt(
+                req_id,
+                state="running",
+                session_id=session["sessionId"],
+                result=result,
+                reservation_id=res_id,
+            )
         if wait:
             waited = await wait_for_turn_completion(
                 self.store, self.name, session["sessionId"], turn_id, timeout=timeout
             )
             result.update(waited)
+            if ephemeral and result.get("status") in TERMINAL_SESSION_STATUSES:
+                result["purged"] = self.store.purge_session(
+                    self.name, session["sessionId"], expected_turn_id=turn_id
+                )
         return result
 
     async def send(
@@ -343,6 +376,7 @@ class DetachedCliDriver:
         ) or session.get("permissionMode")
 
         req_id = request_id or str(uuid.uuid4())
+        res_id = uuid.uuid4().hex
         pre_seq = int(session.get("lastSeq") or 0)
         pre_gen = int(session.get("logGeneration") or 1)
         replayed, _ = self.store.begin_receipt(
@@ -350,6 +384,7 @@ class DetachedCliDriver:
             harness=self.name,
             op="send",
             session_id=session_id,
+            reservation_id=res_id,
             fingerprint_payload={
                 "sessionId": session_id,
                 "provider": eff_provider,
@@ -388,6 +423,7 @@ class DetachedCliDriver:
                 cwd=session["cwd"],
                 env_overrides=self.build_env_overrides(session=session),
                 request_id=req_id,
+                reservation_id=res_id,
                 native_storage_root=session.get("nativeStorageRoot"),
                 native_session_id=session.get("nativeSessionId"),
             )
@@ -398,9 +434,17 @@ class DetachedCliDriver:
                 session_id=session_id,
                 result={"harness": self.name, "sessionId": session_id, "turnId": turn_id, "accepted": False, "status": "failed"},
                 error=str(exc),
+                reservation_id=res_id,
             )
             raise
-        self.store.update_receipt(req_id, state="running", session_id=session_id, result=spawned)
+        with suppress(Exception):
+            self.store.update_receipt(
+                req_id,
+                state="running",
+                session_id=session_id,
+                result=spawned,
+                reservation_id=res_id,
+            )
         result = dict(spawned)
         if wait:
             waited = await wait_for_turn_completion(
@@ -440,11 +484,14 @@ class DetachedCliDriver:
         ) or source.get("permissionMode")
 
         req_id = request_id or str(uuid.uuid4())
+        res_id = uuid.uuid4().hex
+        new_sid = uuid.uuid4().hex[:16]
         replayed, _ = self.store.begin_receipt(
             req_id,
             harness=self.name,
             op="fork",
-            session_id=source_session_id,
+            session_id=new_sid,
+            reservation_id=res_id,
             fingerprint_payload={
                 "sourceSessionId": source_session_id,
                 "title": title,
@@ -460,7 +507,6 @@ class DetachedCliDriver:
         if replayed is not None:
             return replayed
 
-        new_sid = uuid.uuid4().hex[:16]
         # Fork inherits source cwd by default so native CLI session storage resolves cleanly.
         target_cwd = cwd or source["cwd"]
         eff_provider = provider if provider is not None else source.get("provider")
@@ -515,6 +561,7 @@ class DetachedCliDriver:
                 cwd=session["cwd"],
                 env_overrides=self.build_env_overrides(session=session),
                 request_id=req_id,
+                reservation_id=res_id,
                 native_storage_root=session.get("nativeStorageRoot"),
                 native_session_id=session.get("nativeSessionId"),
                 lock_native_session_id=source_native_id,
@@ -526,10 +573,18 @@ class DetachedCliDriver:
                 session_id=new_sid,
                 result={**result, "accepted": False, "status": "failed"},
                 error=str(exc),
+                reservation_id=res_id,
             )
             raise
         result.update(spawned)
-        self.store.update_receipt(req_id, state="running", session_id=new_sid, result=result)
+        with suppress(Exception):
+            self.store.update_receipt(
+                req_id,
+                state="running",
+                session_id=new_sid,
+                result=result,
+                reservation_id=res_id,
+            )
         if wait:
             waited = await wait_for_turn_completion(self.store, self.name, new_sid, turn_id, timeout=timeout)
             result.update(waited)
@@ -556,11 +611,53 @@ class DetachedCliDriver:
             raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{self.name}'")
         return rec
 
-    async def read(self, session_id: str, *, limit: int | None = None) -> dict[str, Any]:
-        rec = reconcile_session_liveness(self.store, self.name, session_id)
+    async def read(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        wait_seconds: float = 0.0,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        liveness_fn = inspect_session_liveness if read_only else reconcile_session_liveness
+        rec = liveness_fn(self.store, self.name, session_id)
         if rec is None:
             raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{self.name}'")
-        events, high_seq, gen = self.store.read_events(self.name, session_id, limit=limit)
+        decoded = decode_event_cursor(cursor) if cursor else None
+        after_seq = int(decoded["seq"]) if decoded else 0
+        start_seg = decoded.get("seg") if decoded else None
+        start_off = int(decoded.get("off") or 0) if decoded else 0
+        start_gen = decoded.get("sgen") if decoded else None
+
+        deadline = (time.monotonic() + max(0.0, float(wait_seconds))) if wait_seconds and wait_seconds > 0 else None
+        while True:
+            rec = liveness_fn(self.store, self.name, session_id)
+            if rec is None:
+                raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{self.name}'")
+            events, high_seq, gen, gaps, next_seg, next_off, next_seg_gen = self.store.read_events_incremental(
+                self.name,
+                session_id,
+                after_seq=after_seq,
+                start_segment=start_seg,
+                start_offset=start_off,
+                start_generation=start_gen,
+                max_events=limit if (cursor and limit is not None and limit > 0) else None,
+            )
+            if not cursor and limit is not None and limit > 0 and len(events) > limit:
+                events = events[-limit:]
+            if events or deadline is None or rec.get("status") not in ACTIVE_SESSION_STATUSES or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(0.1, max(0.02, deadline - time.monotonic())))
+
+        cursor_seq = int(events[-1]["seq"]) if events else max(after_seq, high_seq if not cursor else after_seq)
+        next_cursor = encode_event_cursor(
+            seq=cursor_seq,
+            log_generation=gen,
+            segment=next_seg,
+            offset=next_off,
+            segment_generation=next_seg_gen,
+        )
         stderr_tail = ""
         err_path = self.store.stderr_path(self.name, session_id)
         if err_path.exists():
@@ -574,7 +671,9 @@ class DetachedCliDriver:
             "session": rec,
             "lastSeq": high_seq,
             "logGeneration": gen,
+            "nextCursor": next_cursor,
             "events": events,
+            **({"gaps": gaps} if gaps else {}),
             **({"stderrTail": stderr_tail} if stderr_tail else {}),
         }
 
