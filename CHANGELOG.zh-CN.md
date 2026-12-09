@@ -4,6 +4,11 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.8.2] - 2026-12-09
+
+### 修复
+- **修复 Windows OpenSSH `sshd` 会话遍历用户 NTFS Junction 触发 `WinError 448`（`ERROR_UNTRUSTED_MOUNT_POINT`）的问题**：在 `harness_mux.harnesses.base` 新增共享辅助函数 `resolve_link_target()`，当 Windows 11 阻止提权 SSH 会话通过 `Path.resolve()` 遍历普通用户创建的 skill 目录联接时，自动回退到 `os.readlink()`（规范剥离 `\\?\` / `\??\` 设备前缀并兼容 UNC 路径）直接核对目标目录。同步修复远端推送升级 Windows（`hmux --node <win> upgrade` -> `scripts/install.py`）与远端 `hmux harness doctor` / `setup` 把有效 skill 联接误报为 `unrelated` 的问题。
+
 ## [0.8.1] - 2026-12-09
 
 ### 新功能

@@ -114,7 +114,7 @@ hmux send --thread <WORK_THREAD> --message "Verify edge cases" --reply-to <OFFIC
 
 ### Option 1: Portable Release Bundle (Recommended, Includes Skills & Dependencies)
 
-Download `harness-mux-v0.8.1-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.8.2-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -123,7 +123,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-0.8.1-py3-none-any.whl
+python -m pip install harness_mux-0.8.2-py3-none-any.whl
 hmux doctor
 ```
 

@@ -27,7 +27,13 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from harness_mux.compat import LEGACY_INSTALL_NAME as LEGACY_NAME
 from harness_mux.config import ConfigError, ConfigUsageError, load_user_config, save_state_dir, validate_state_dir
-from harness_mux.harnesses.base import ALL_SKILLS, CODEX_SKILLS, EXTERNAL_SKILLS, create_skill_link
+from harness_mux.harnesses.base import (
+    ALL_SKILLS,
+    CODEX_SKILLS,
+    EXTERNAL_SKILLS,
+    create_skill_link,
+    resolve_link_target,
+)
 from harness_mux.harnesses.registry import ADAPTERS
 
 
@@ -179,10 +185,14 @@ def legacy_skill(home, name):
 
 
 def linked_to(link, target):
-    if link.is_symlink():
-        direct_target = Path(os.path.abspath(link.parent / os.readlink(link)))
-        return direct_target == target and link.resolve() == target.resolve()
-    return exists(link) and is_link(link) and link.resolve() == target
+    resolved_target = target.resolve()
+    try:
+        if link.is_symlink():
+            direct_target = Path(os.path.abspath(link.parent / os.readlink(link)))
+            return direct_target == target and resolve_link_target(link) == resolved_target
+        return exists(link) and is_link(link) and resolve_link_target(link) == resolved_target
+    except OSError:
+        return False
 
 
 def check_skill_link(home, name, target):
@@ -198,17 +208,29 @@ def retire_skill_link(link):
     return backup
 
 
+def _skill_link_has_manifest(link):
+    try:
+        if (link / "SKILL.md").is_file():
+            return True
+    except OSError as error:
+        if sys.platform != "win32" or getattr(error, "winerror", None) != 448:
+            raise
+    if sys.platform == "win32" and is_link(link):
+        return (resolve_link_target(link) / "SKILL.md").is_file()
+    return False
+
+
 def link_skill(home, name, target):
     link = check_skill_link(home, name, target)
     if linked_to(link, target):
-        if not (link / "SKILL.md").is_file():
+        if not _skill_link_has_manifest(link):
             raise InstallError(f"Existing skill link is incomplete: {link}")
         return None
     link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = link.with_name(".new-" + name + "-" + uuid.uuid4().hex)
     try:
         create_skill_link(temporary, target)
-        if temporary.resolve() != target.resolve() or not (temporary / "SKILL.md").is_file():
+        if resolve_link_target(temporary) != target.resolve() or not _skill_link_has_manifest(temporary):
             raise InstallError(f"Skill link verification failed: {link}")
         check_skill_link(home, name, target)
         backup = retire_skill_link(link) if exists(link) else None

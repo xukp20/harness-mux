@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import sysconfig
 from typing import Callable
 
@@ -122,6 +123,35 @@ def is_link(path: Path) -> bool:
     return os.name == "nt" and os.path.lexists(path) and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
 
 
+def _strip_win32_device_prefix(raw: str) -> str:
+    for prefix in ("\\\\?\\UNC\\", "\\??\\UNC\\"):
+        if raw.startswith(prefix):
+            return "\\\\" + raw[len(prefix):]
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if raw.startswith(prefix):
+            return raw[len(prefix):]
+    return raw
+
+
+def resolve_link_target(link: Path) -> Path:
+    """Resolve a symlink or Windows NTFS junction without failing on WinError 448.
+
+    Under elevated Windows OpenSSH `sshd`, traversing a non-elevated user's NTFS
+    junction via `Path.resolve()` raises `OSError(winerror=448)` (`ERROR_UNTRUSTED_MOUNT_POINT`),
+    whereas `os.readlink()` reads the reparse target directly without traversing it.
+    """
+    try:
+        return link.resolve()
+    except OSError as error:
+        if sys.platform != "win32" or getattr(error, "winerror", None) != 448:
+            raise
+        raw = _strip_win32_device_prefix(os.readlink(link))
+        target = Path(raw)
+        if not target.is_absolute():
+            target = Path(os.path.abspath(link.parent / target))
+        return target.resolve()
+
+
 def safe_link_target(target: Path, link_parent: Path) -> str:
     """Prefer a relative symlink target, falling back to absolute across Windows drives."""
     try:
@@ -188,11 +218,12 @@ def skill_status(adapter: Adapter, home: Path, source: Path) -> list[dict]:
         expected = name in adapter.skills
         if is_link(path):
             try:
-                target = path.resolve()
+                target = resolve_link_target(path)
                 owned = target in owned_skill_targets(home, name, source)
                 old = target == (home / "tool-sources" / LEGACY_INSTALL_NAME / "skills" / name).resolve()
+                skill_ok = (target / "SKILL.md").is_file()
                 status = ("wrong-harness" if not expected else "legacy" if old else
-                          "installed" if (path / "SKILL.md").is_file() else "broken") if owned else "unrelated"
+                          "installed" if skill_ok else "broken") if owned else "unrelated"
             except (OSError, RuntimeError):
                 target, status = None, "unrelated"
         else:

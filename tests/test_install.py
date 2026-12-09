@@ -385,6 +385,64 @@ class InstallTests(unittest.TestCase):
                 self.install(target='claude', state_dir=self.root / 'bus', config_file=cfg_file)
         self.assertFalse(cfg_file.exists())
 
+    def test_windows_untrusted_mount_point_winerror_448_junction_upgrade_and_status(self):
+        from harness_mux.harnesses import base as hbase
+        from harness_mux.harnesses.registry import ADAPTERS
+
+        # First perform a normal install so destination & skill links exist.
+        self.install(target='codex')
+        link_path = self.codex / 'skills' / 'agent-mailbox'
+        target_path = self.destination(self.codex) / 'skills' / 'agent-mailbox'
+
+        err448 = OSError('untrusted mount point')
+        err448.winerror = 448
+
+        real_resolve = Path.resolve
+        real_is_file = Path.is_file
+        real_readlink = os.readlink
+
+        def fake_resolve(path_self, *args, **kwargs):
+            if path_self == link_path:
+                raise err448
+            return real_resolve(path_self, *args, **kwargs)
+
+        def fake_is_file(path_self, *args, **kwargs):
+            if path_self == link_path / 'SKILL.md':
+                raise err448
+            return real_is_file(path_self, *args, **kwargs)
+
+        def fake_readlink(p):
+            if Path(p) == link_path:
+                return '\\\\?\\' + str(target_path)
+            return real_readlink(p)
+
+        self.assertEqual(hbase._strip_win32_device_prefix(r'\\?\C:\foo\bar'), r'C:\foo\bar')
+        self.assertEqual(hbase._strip_win32_device_prefix(r'\??\C:\foo\bar'), r'C:\foo\bar')
+        self.assertEqual(hbase._strip_win32_device_prefix(r'\\?\UNC\srv\share\x'), r'\\srv\share\x')
+
+        with patch.object(hbase.sys, 'platform', 'win32'), \
+             patch.object(installer.sys, 'platform', 'win32'), \
+             patch.object(Path, 'resolve', fake_resolve), \
+             patch.object(Path, 'is_file', fake_is_file), \
+             patch.object(hbase.os, 'readlink', fake_readlink), \
+             patch.object(installer.os, 'readlink', fake_readlink), \
+             patch.object(Path, 'is_symlink', lambda p: False if p == link_path else os.path.islink(p)), \
+             patch.object(installer, 'is_link', lambda p: True if p == link_path else os.path.islink(p)), \
+             patch.object(hbase, 'is_link', lambda p: True if p == link_path else os.path.islink(p)):
+            self.assertEqual(hbase.resolve_link_target(link_path), target_path.resolve())
+            self.assertTrue(installer.linked_to(link_path, target_path))
+            self.assertIsNone(installer.link_skill(self.codex, 'agent-mailbox', target_path))
+
+            rows = hbase.skill_status(ADAPTERS['codex'], self.codex, self.destination(self.codex) / 'skills')
+            mailbox_row = next(r for r in rows if r['name'] == 'agent-mailbox')
+            self.assertEqual(mailbox_row['status'], 'installed')
+            self.assertEqual(mailbox_row['target'], str(target_path.resolve()))
+
+            # An unrelated junction still returns False even under WinError 448.
+            other_dir = self.root / 'other-skill'
+            other_dir.mkdir()
+            self.assertFalse(installer.linked_to(link_path, other_dir))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -114,7 +114,7 @@ hmux send --thread <WORK_THREAD> --message "核验边界条件" --reply-to <OFFI
 
 ### 方式一：GitHub Release 便携包（推荐，内置全部 Skill 与依赖）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.8.1-bundle.tar.gz`（或 `.zip`），解压后执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.8.2-bundle.tar.gz`（或 `.zip`），解压后执行：
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -123,7 +123,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### 方式二：仅安装 CLI Wheel
 
 ```bash
-python -m pip install harness_mux-0.8.1-py3-none-any.whl
+python -m pip install harness_mux-0.8.2-py3-none-any.whl
 hmux doctor
 ```
 

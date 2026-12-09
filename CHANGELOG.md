@@ -4,6 +4,11 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.8.2] - 2026-12-09
+
+### Fixed
+- **Windows OpenSSH `sshd` `WinError 448` (`ERROR_UNTRUSTED_MOUNT_POINT`) on NTFS skill junctions**: adds a shared `resolve_link_target()` helper in `harness_mux.harnesses.base` that falls back to `os.readlink()` (stripping `\\?\` / `\??\` device prefixes while preserving UNC paths) when Windows 11 blocks elevated SSH sessions from traversing non-elevated user NTFS junctions via `Path.resolve()`. Fixes both remote push upgrades (`hmux --node <win> upgrade` -> `scripts/install.py`) and remote `hmux harness doctor` / `setup` skill status checks (which previously misreported valid junctions as `unrelated`).
+
 ## [0.8.1] - 2026-12-09
 
 ### Added

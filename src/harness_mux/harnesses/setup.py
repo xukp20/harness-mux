@@ -17,6 +17,7 @@ from .base import (
     create_skill_link,
     is_link,
     read_metadata,
+    resolve_link_target,
     safe_link_target,
     skill_source,
     skill_status,
@@ -89,7 +90,7 @@ def _copy_entry(source: Path, target: Path) -> None:
         if source.is_symlink():
             target.symlink_to(os.readlink(source), target_is_directory=True)
         else:
-            create_skill_link(target, source.resolve())
+            create_skill_link(target, resolve_link_target(source))
     elif source.is_dir():
         shutil.copytree(source, target, symlinks=True)
     else:
