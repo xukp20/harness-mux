@@ -594,20 +594,21 @@ class TestAuditRegressions:
         assert r'if exist "C:\my venv\Scripts\python.exe"' in cmd
         assert shims == [r"C:\my venv\Scripts\hmux.exe"]
 
-        # POSIX pip `#!/bin/sh` + `'''exec'` launcher with space in venv path
-        shim_file = tmp_path / "hmux"
-        shim_file.write_text(
-            "#!/bin/sh\n"
-            "'''exec' '/opt/my venv/bin/python3.12' \"$0\" \"$@\"\n"
-            "' '''\n"
-            "from harness_mux.cli import main\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(upg, "_probe_wheel_python", lambda p: (str(p) == "/opt/my venv/bin/python3.12", "0.8.0"))
-        shim_str, py_str, ver = upg._inspect_shim_file(shim_file)
-        assert shim_str == str(shim_file)
-        assert py_str == "/opt/my venv/bin/python3.12"
-        assert ver == "0.8.0"
+        # POSIX pip `#!/bin/sh` + `'''exec'` launcher with space in venv path (POSIX-only branch)
+        if upg.os.name != "nt":
+            shim_file = tmp_path / "hmux"
+            shim_file.write_text(
+                "#!/bin/sh\n"
+                "'''exec' '/opt/my venv/bin/python3.12' \"$0\" \"$@\"\n"
+                "' '''\n"
+                "from harness_mux.cli import main\n",
+                encoding="utf-8",
+            )
+            monkeypatch.setattr(upg, "_probe_wheel_python", lambda p: (str(p) == "/opt/my venv/bin/python3.12", "0.8.0"))
+            shim_str, py_str, ver = upg._inspect_shim_file(shim_file)
+            assert shim_str == str(shim_file)
+            assert py_str == "/opt/my venv/bin/python3.12"
+            assert ver == "0.8.0"
 
     def test_remote_push_rejects_pre_081_bundle_and_preserves_unverified_checksum_status(self, tmp_path, monkeypatch):
         import asyncio
