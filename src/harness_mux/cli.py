@@ -83,6 +83,14 @@ from .tunnel_autostart import (
     run_tunnel_service_foreground,
     uninstall_tunnel_autostart,
 )
+from .upgrade import (
+    UpgradeError,
+    UpgradeUsageError,
+    add_upgrade_arguments,
+    format_upgrade_text,
+    run_local_upgrade,
+    run_remote_push_upgrade,
+)
 
 
 class UsageFailure(RuntimeFailure):
@@ -466,6 +474,11 @@ def parser():
     mutation(q)
     commands.add_parser("rpc", help=argparse.SUPPRESS)
     commands.add_parser("_watch", help=argparse.SUPPRESS).add_argument("path", type=Path)
+    upg = commands.add_parser(
+        "upgrade",
+        help="Explicitly check or upgrade harness-mux (SHA-256 verified; supports --from-file and --node push)",
+    )
+    add_upgrade_arguments(upg)
     twatch = commands.add_parser("_tunnel-watch", help=argparse.SUPPRESS)
     twatch.add_argument("--name", required=True)
     tsvc = commands.add_parser("_tunnel-service", help=argparse.SUPPRESS)
@@ -570,6 +583,8 @@ def _render_output(args, result) -> str:
             return format_tunnel_status_text(result)
         if args.tunnel_command == "list":
             return format_tunnel_list_text(result)
+    if args.command == "upgrade":
+        return format_upgrade_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
 
 
@@ -1438,6 +1453,50 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         return await _run_node_command(args)
     if command == "harness":
         return harness_commands.run(args)
+    if command == "upgrade":
+        node_arg = getattr(args, "node", None)
+        if node_arg == "all":
+            raise UsageFailure("--node all is not supported for upgrade; upgrade one node at a time")
+        if node_arg is not None:
+            reg = NodeRegistry.load(
+                home=args.home,
+                state_dir=getattr(args, "state_dir", None),
+                bus_dir=getattr(args, "bus_dir", None),
+                config_path=args.config_file,
+                bus_only=True,
+            )
+            remote_spec = reg.resolve_layer1(node_arg)
+            if remote_spec is not None:
+                return await run_remote_push_upgrade(
+                    remote_spec,
+                    check_only=args.check,
+                    version=args.version,
+                    from_file=args.from_file,
+                    expected_sha256=args.sha256,
+                    repo=args.repo,
+                    mode=args.mode,
+                    target=args.target,
+                    python_exe=args.python,
+                    skip_deps=args.skip_deps,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                    timeout=args.timeout,
+                )
+        return run_local_upgrade(
+            check_only=args.check,
+            version=args.version,
+            from_file=args.from_file,
+            expected_sha256=args.sha256,
+            repo=args.repo,
+            mode=args.mode,
+            target=args.target,
+            python_exe=args.python,
+            skip_deps=args.skip_deps,
+            force=args.force,
+            dry_run=args.dry_run,
+            timeout=args.timeout,
+            home_overrides={"codex": Path(args.home)} if args.home else None,
+        )
 
     actor, explicit_actor = _resolve_actor(args)
     mutating = (
@@ -2058,10 +2117,11 @@ def main(argv=None):
         ConfigUsageError,
         HarnessNotInstalledError,
         UnsupportedCapabilityError,
+        UpgradeUsageError,
     ) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 2
-    except (RuntimeFailure, ConfigError, RpcError, TransportError, OSError, ValueError, TimeoutError) as error:
+    except (RuntimeFailure, ConfigError, RpcError, TransportError, UpgradeError, OSError, ValueError, TimeoutError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 1
     except KeyboardInterrupt:

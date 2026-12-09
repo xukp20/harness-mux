@@ -4,6 +4,15 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.8.1] - 2026-12-09
+
+### 新功能
+- **显式触发、强制 SHA-256 校验的一键升级命令（`hmux upgrade` 与独立 `scripts/upgrade.py`）**：严格按需手动触发（绝不做后台静默自更新），避免打断长周期会话、后台服务或离线 GPU 节点。
+  - `hmux upgrade --check` 只读查询最新 GitHub Release 并与本地（或 `--node <name>` 远端节点）版本对比，零副作用。
+  - `hmux upgrade [--version vX.Y.Z]` 自动下载 `SHA256SUMS.txt` 及对应版本的便携包/wheel，强制校验 SHA-256 并拦截压缩包路径穿越/软链，自动识别本机已安装的 `tool-sources` 目录与 venv/wheel `hmux` 入口（`--mode auto|tool-sources|wheel|both`），复用 `scripts/install.py` 的 `.before-*` 备份机制便于回滚，并在 wheel 升级后校验依赖版本区间（防范 `websockets >= 17` 等依赖冲突）。
+  - 支持内网/离线升级 `--from-file <本地 bundle/wheel/目录>`（支持 `--sha256` 或自动核验同目录 `SHA256SUMS.txt`），以及通过 `hmux --node <name> upgrade` 从本机校验后经 OpenSSH 推送升级远端节点（远端无需直连 GitHub）。
+  - `scripts/run.py` 为本地 `upgrade` 增加纯标准库快路径，跳过 `psutil` 等 C 扩展导入，避免 Windows 自升级时因 `.pyd` 占用导致目录替换失败。
+
 ## [0.8.0] - 2026-12-09
 
 ### 新功能

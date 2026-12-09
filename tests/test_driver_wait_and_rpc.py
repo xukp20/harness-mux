@@ -262,10 +262,9 @@ def test_packaging_manifests_and_skill_footer_links():
 
     repo = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.8.0"
-
     from harness_mux import __version__
-    assert __version__ == "0.8.0"
+    assert pyproject["project"]["version"] == __version__
+    assert re.match(r"^\d+\.\d+\.\d+", __version__)
 
     data_files = pyproject["tool"]["setuptools"]["data-files"]
     wheel_docs = set(data_files["share/harness-mux/docs"]) | set(data_files["share/harness-mux/docs/zh-CN"])

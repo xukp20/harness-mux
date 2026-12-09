@@ -78,6 +78,7 @@ FILES = (
     "assets/diagrams/zh-CN/wakeup-and-messaging.png",
     "scripts/run.py",
     "scripts/install.py",
+    "scripts/upgrade.py",
 )
 
 

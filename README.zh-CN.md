@@ -114,7 +114,7 @@ hmux send --thread <WORK_THREAD> --message "核验边界条件" --reply-to <OFFI
 
 ### 方式一：GitHub Release 便携包（推荐，内置全部 Skill 与依赖）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.8.0-bundle.tar.gz`（或 `.zip`），解压后执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.8.1-bundle.tar.gz`（或 `.zip`），解压后执行：
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -123,8 +123,17 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### 方式二：仅安装 CLI Wheel
 
 ```bash
-python -m pip install harness_mux-0.8.0-py3-none-any.whl
+python -m pip install harness_mux-0.8.1-py3-none-any.whl
 hmux doctor
+```
+
+### 显式一键升级（绝不做后台静默自更新）
+
+```bash
+hmux upgrade --check --format text          # 只读检查最新 GitHub Release（零副作用）
+hmux upgrade --format text                  # 强制校验 SHA256SUMS.txt 后自动升级 tool-sources 与 wheel
+hmux upgrade --from-file ./bundle.tar.gz    # 内网/离线主机从本地包升级
+hmux --node mac-local upgrade --format text # 本机校验后经 SSH 推送升级远端已登记节点
 ```
 
 > **从 `codex-provider-runtime`（`cpr`）升级？** 既有 `~/.codex/provider-runtime` 数据原地自动沿用，`cpr` 命令与 `CPR_*` 环境变量在 `v0.x` 全程兼容。Codex 原生子代理模板已拆至 [xukp20/codex-delegation](https://github.com/xukp20/codex-delegation)。详情见 [docs/zh-CN/usage.md](docs/zh-CN/usage.md)。

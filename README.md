@@ -114,7 +114,7 @@ hmux send --thread <WORK_THREAD> --message "Verify edge cases" --reply-to <OFFIC
 
 ### Option 1: Portable Release Bundle (Recommended, Includes Skills & Dependencies)
 
-Download `harness-mux-v0.8.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.8.1-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -123,8 +123,17 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-0.8.0-py3-none-any.whl
+python -m pip install harness_mux-0.8.1-py3-none-any.whl
 hmux doctor
+```
+
+### Explicit One-Line Upgrade (No Silent Auto-Updates)
+
+```bash
+hmux upgrade --check --format text          # Read-only check against latest GitHub Release
+hmux upgrade --format text                  # Download, verify SHA256SUMS.txt, upgrade tool-sources & wheel
+hmux upgrade --from-file ./bundle.tar.gz    # Offline upgrade for air-gapped hosts
+hmux --node mac-local upgrade --format text # Push verified bundle over SSH to a registered node
 ```
 
 > **Upgrading from `codex-provider-runtime` (`cpr`)?** Existing `~/.codex/provider-runtime` data is reused automatically in place, and `cpr` / `CPR_*` aliases remain compatible throughout `v0.x`. Native Codex subagent prompts live in [xukp20/codex-delegation](https://github.com/xukp20/codex-delegation). See [docs/usage.md](docs/usage.md) for details.

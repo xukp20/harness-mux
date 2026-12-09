@@ -4,6 +4,15 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.8.1] - 2026-12-09
+
+### Added
+- **Explicit, SHA-256-verified upgrade command (`hmux upgrade` & standalone `scripts/upgrade.py`)**: strictly user-triggered (zero silent background auto-updates) so long-running sessions, daemons, and offline GPU nodes are never disrupted.
+  - `hmux upgrade --check` compares local (or `--node <name>` remote) version against the latest GitHub Release with zero side effects.
+  - `hmux upgrade [--version vX.Y.Z]` downloads `SHA256SUMS.txt` plus the matching release bundle and/or wheel, enforces mandatory SHA-256 verification and traversal/symlink-safe extraction, auto-detects installed `tool-sources` homes and venv/wheel `hmux` shims (`--mode auto|tool-sources|wheel|both`), reuses `scripts/install.py` `.before-*` backups for rollback, and verifies wheel dependency ranges (preventing conflicts such as `websockets >= 17`).
+  - Supports offline/air-gapped upgrades via `--from-file <bundle.tar.gz|.zip|.whl|dir>` (with optional `--sha256` or automatic sibling `SHA256SUMS.txt` verification) and cross-node push upgrades via `hmux --node <name> upgrade` (downloads and verifies locally, streams verified artifacts over OpenSSH, and applies without requiring the remote node to reach GitHub).
+  - Pure-stdlib fast-path in `scripts/run.py` skips importing C extensions (`psutil`) during local upgrades to avoid Windows `.pyd` directory-rename locks.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

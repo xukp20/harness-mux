@@ -183,6 +183,31 @@ hmux --external --as Claude send --thread THREAD_ID --message-file /absolute/pat
 
 Read-only operations do not require identity attribution. Mutating operations require `--as` or `--sender`; this label records origin and adds no permission. External send/create/resume use the same automatic service ensure and provider checks. Claude's installed external skill resolves its own code tree and calls this shared CLI; no old wrapper is needed.
 
+## Upgrading (`hmux upgrade`)
+
+`hmux` never runs silent background auto-updates. Trigger upgrades explicitly when you are ready:
+
+```bash
+# Check latest GitHub Release vs local version (read-only, zero side effects)
+hmux upgrade --check --format text
+
+# Preview the exact upgrade plan without changing any files
+hmux upgrade --dry-run --format text
+
+# Download, verify SHA256SUMS.txt, and upgrade auto-detected tool-sources and/or venv wheel
+hmux upgrade --format text
+hmux upgrade --version v0.8.1 --format text
+
+# Offline / air-gapped upgrade from a locally transferred bundle or wheel
+hmux upgrade --from-file ./harness-mux-v0.8.1-bundle.tar.gz --format text
+
+# Check or push-upgrade a registered remote SSH node from this machine
+hmux --node mac-local upgrade --check --format text
+hmux --node win-y9000p upgrade --version v0.8.1 --format text
+```
+
+Upgrades preserve `.before-*` rollback copies created by `scripts/install.py` and never restart running `app-server` or reverse tunnel processes.
+
 ## Native delegation
 
 For a native subagent assignment, use the separately installed skill. Read `$CODEX_HOME/codex-delegation/division.md` if present, or use the default division shipped with the skill. Pass supported model and effort fields directly to `spawn_agent`. [Codex Delegation](https://github.com/xukp20/codex-delegation)

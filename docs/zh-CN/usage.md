@@ -145,6 +145,31 @@ hmux --external --as Claude send --thread THREAD_ID --message-file /absolute/pat
 
 外部只读查询无需署名；外部写入必须带 `--external` 及 `--as` / `--sender`。
 
+## 显式升级（`hmux upgrade`）
+
+`hmux` 绝不做后台静默自动更新；需要升级时手动显式触发：
+
+```bash
+# 只读检查最新 GitHub Release 与本地版本对比（零副作用）
+hmux upgrade --check --format text
+
+# 仅预览升级计划，不修改任何文件
+hmux upgrade --dry-run --format text
+
+# 下载并强制校验 SHA256SUMS.txt，自动按当前安装方式升级 tool-sources 与/或 venv wheel
+hmux upgrade --format text
+hmux upgrade --version v0.8.1 --format text
+
+# 离线/内网机器直接从本地便携包或 wheel 升级
+hmux upgrade --from-file ./harness-mux-v0.8.1-bundle.tar.gz --format text
+
+# 从本机检查或推送升级已登记的远端 SSH 节点（远端无需直连 GitHub）
+hmux --node mac-local upgrade --check --format text
+hmux --node win-y9000p upgrade --version v0.8.1 --format text
+```
+
+升级过程会复用 `scripts/install.py` 的 `.before-*` 备份机制便于回滚，且不会自动重启正在运行的 `app-server` 或反向隧道进程。
+
 ## 原生子代理分工
 
 Codex 原生子代理分工模板已独立维护于 [xukp20/codex-delegation](https://github.com/xukp20/codex-delegation)，可按需单独安装并读取 `$CODEX_HOME/codex-delegation/division.md`。
