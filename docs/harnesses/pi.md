@@ -2,11 +2,13 @@
 
 **English** | [简体中文](../zh-CN/harnesses/pi.md)
 
+> Operator / setup guide — agents read only when Pi setup, `pi-async`, or `doctor` troubleshooting requires it.
+
 Pi (`@earendil-works/pi-coding-agent`, verified on `1.8.0`) works out of the box with `harness-mux` for offline `mail`, outbound `inbox push`, and driving Codex threads. Adding the optional **`pi-async@0.5.4`** extension enables full idle background doorbell wakeups.
 
 ## 1. Capabilities
 
-- **Installed skills**: `agent-mailbox` and `codex-provider-external`.
+- **Installed skills**: `agent-mailbox`, `hmux-sessions`, and `codex-provider-external`.
 - **Default home**: `~/.pi/agent` (override with `PI_CODING_AGENT_DIR`).
 - **Out-of-the-box**: offline `hmux mail`, outbound `hmux inbox push`, and `hmux --external` Codex control work with Pi's built-in synchronous `bash` tool.
 - **Live idle wakeup (optional extension)**: Pi's built-in `bash` is synchronous-only. Installing the pinned community extension **`npm:pi-async@0.5.4`** lets Pi arm a background `hmux wait --inbox` listener and wake up automatically when an event arrives (verified in both interactive sessions and headless `pi -p`).

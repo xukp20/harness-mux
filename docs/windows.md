@@ -2,6 +2,8 @@
 
 **English** | [简体中文](zh-CN/windows.md)
 
+> Operator / setup guide — agents read only when setting up or troubleshooting Windows hosts, ACLs, or Codex Desktop coexistence.
+
 This guide explains how `harness-mux` (`hmux`) works on native Windows, why Windows Codex Desktop behaves differently from macOS/Linux SSH daemons, how to run standalone managed App Servers, and how to communicate cleanly between Codex Desktop sessions, managed Codex threads, and external harnesses (Antigravity/Gemini, Claude Code, Pi, DSH).
 
 ---

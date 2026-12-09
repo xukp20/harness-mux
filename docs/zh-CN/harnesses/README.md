@@ -2,6 +2,8 @@
 
 [English](../../harnesses/README.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在宿主安装、`doctor` 诊断或沙盒权限排障时按需阅读。
+
 `harness-mux`（`hmux`）通过统一、零侵入的协作总线（**第 2 层**）连接异构编程 Agent，同时保持原生 Codex 多 provider 控制（**第 1 层**）严格按需启用。
 
 所有已接入的 harness 共用同一套 CLI、同一个中立总线目录，以及同一套无破坏性的 `hmux harness` 诊断与配置助手。

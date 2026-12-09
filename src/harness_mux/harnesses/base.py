@@ -16,9 +16,9 @@ from ..compat import LEGACY_INSTALL_NAME
 
 
 INSTALL_NAME = "harness-mux"
-ALL_SKILLS = ("agent-mailbox", "codex-provider-external", "codex-provider-tasks")
-CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks")
-EXTERNAL_SKILLS = ("agent-mailbox", "codex-provider-external")
+ALL_SKILLS = ("agent-mailbox", "hmux-sessions", "codex-provider-external", "codex-provider-tasks")
+CODEX_SKILLS = ("agent-mailbox", "hmux-sessions", "codex-provider-tasks")
+EXTERNAL_SKILLS = ("agent-mailbox", "hmux-sessions", "codex-provider-external")
 
 
 def home_path(variable: str | None, *parts: str) -> Path:

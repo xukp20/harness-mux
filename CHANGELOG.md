@@ -20,8 +20,18 @@ Release history for [Harness Mux](https://github.com/xukp20/harness-mux), former
   - `--format {json,text,quiet}` across `list`, `read`, `status`, `doctor`, `create`, and `send` (default remains `json`; `--format quiet` prints only the final assistant text on stdout).
   - Stdin piping (`--message-file -` on `create`/`send`/`fork`/`resume` and `--body-file -` on `mail send`) with clean `\n\n` concatenation when combined with `--message` / `--body`, plus opaque `nextCursor` / `read --cursor` incremental reading.
 
+- **4-Skill Orthogonal & 3-Layer Progressive-Disclosure Skill/Doc Architecture** (benchmarked with `tiktoken` 0.12.0 `o200k_base` / `cl100k_base`):
+  - Added the 4th bundled skill **`hmux-sessions`** (installed across Codex, Claude, Gemini/AGY, Pi, DSH, and external homes) as the dedicated Layer 1 entry point for non-Codex CLI & ACP sessions (`--harness`), `--ephemeral`, read-only `watch`, and cross-node `--node` execution, with host-safe mutual-exclusion rules (`codex-provider-*`).
+  - Slimmed all 4 `SKILL.md` routers (`~608–788` `o200k_base` tokens each) with inline high-frequency commands and explicit conditional read tables; split monolithic `docs/usage.md` (4,319 tok) and `docs/messaging.md` (3,078 tok) into focused EN/`zh-CN` cards (`docs/mail.md`, `docs/inbox-wait.md` as unified `inbox`+`wait` SSOT, `docs/codex-threads.md`, and operator-only `docs/ops-and-config.md`), while preserving `usage.md` / `messaging.md` as slim backward-compatible anchor hubs.
+  - **Measured agent token reduction (`o200k_base` / `cl100k_base`)**:
+    - Offline `mail` workflow: `4,595` -> `2,046` (**-55.5%** with `mail.md`), or `749` (**-83.7%** skill fast-path).
+    - `inbox` doorbell + multi-target `wait`: `8,914` -> `2,403` (**-73.0%** with `inbox-wait.md`), or `749` (**-91.6%** skill fast-path).
+    - External agent driving Codex threads: `5,207` -> `2,127` (**-59.2%** with `codex-threads.md`), or `701` (**-86.5%** skill fast-path).
+    - Codex internal multi-provider tasks: `5,106` -> `2,034` (**-60.2%** with `codex-threads.md`), or `608` (**-88.1%** skill fast-path).
+    - Non-Codex / ACP session dispatch: `3,366` -> `2,741` (**-18.6%** with `drivers.md`), or `788` (**-76.6%** skill fast-path), now first-class discoverable via `hmux-sessions`.
+
 ### Documentation
-- Updated bilingual `README.md` / `README.zh-CN.md`, pure-vector `assets/diagrams/{en,zh-CN}/supported-harnesses.png` (showing the 5 zero-adapter native drivers alongside the 6th ACP pillar and ACP-bridged extended harnesses), `docs/drivers.md`, `docs/usage.md` (and `docs/zh-CN/` mirrors), and added Related Projects links to [`openclaw/acpx`](https://github.com/openclaw/acpx) and [ACP](https://agentclientprotocol.com).
+- Updated bilingual `README.md` / `README.zh-CN.md`, pure-vector `assets/diagrams/{en,zh-CN}/supported-harnesses.png` (showing the 5 zero-adapter native drivers alongside the 6th ACP pillar and ACP-bridged extended harnesses), all 5 EN/ZH host setup guides (`docs/harnesses/*`), operator banners on Layer-3 docs, and Related Projects links to [`openclaw/acpx`](https://github.com/openclaw/acpx) and [ACP](https://agentclientprotocol.com).
 
 ## [0.8.2] - 2026-12-09
 

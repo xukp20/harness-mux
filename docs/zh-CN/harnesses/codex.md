@@ -2,11 +2,13 @@
 
 [English](../../harnesses/codex.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在 Codex 安装、`doctor` 诊断或 Provider 路由排障时按需阅读。
+
 Codex 是唯一同时使用 **第 2 层**（`agent-mailbox` 对等消息总线）与 **第 1 层**（`codex-provider-tasks` 多 provider 隔离 App Server 控制）的 harness。
 
 ## 1. 能力说明
 
-- **安装的技能**：`agent-mailbox` 与 `codex-provider-tasks`（刻意不为 Codex 安装 `codex-provider-external`；从旧版本升级时会自动清理遗留的 `codex-provider-external` 软链）。
+- **安装的技能**：`agent-mailbox`、`hmux-sessions` 与 `codex-provider-tasks`（刻意不为 Codex 安装 `codex-provider-external`；从旧版本升级时会自动清理遗留的 `codex-provider-external` 软链）。
 - **默认目录**：`~/.codex`（可通过 `CODEX_HOME` 覆盖）。
 - **多 provider 隔离**：保持官方 Codex CLI / Desktop App 原样运行（默认只连接、绝不重启），同时为 `config.toml` 中配置的第三方 provider 托管隔离的后台 App Server。
 - **默认 provider 路由模式**：支持 `managed`（默认，优先连接控制 socket、不可达时自动托管）与 `app-only`（严格只连外部控制 socket）两档（兼容旧值 `auto`）。Windows 平台详解见 [Windows 平台指南](../windows.md)。

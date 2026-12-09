@@ -2,11 +2,13 @@
 
 [English](../../harnesses/dsh.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在 DSH 安装、沙盒 `--add-dir` 或 `doctor` 排障时按需阅读。
+
 DSH（`@deepseek-ai/dsh`，已在 `0.2.2-rc.5` 实机验证）原生兼容 `harness-mux`——包括在 `workspace-write` 沙盒（Linux `Landlock` / `bwrap` / macOS `Seatbelt`）下正常运行，并通过内置后台 bash 工具实现空闲自动唤醒。
 
 ## 1. 能力说明
 
-- **安装的技能**：`agent-mailbox` 与 `codex-provider-external`。
+- **安装的技能**：`agent-mailbox`、`hmux-sessions` 与 `codex-provider-external`。
 - **默认目录**：`~/.dsh`（可通过 `DSH_HOME` 覆盖）。
 - **单目录沙盒安全的第 2 层**：`hmux` 将全部第 2 层状态（邮件、收件箱、回执、提交记录、在线状态与自声明 doorbell）严格收敛在 `busDir` 内。通过 `--add-dir` 仅向 DSH 放行**这一个 `busDir`** 即可工作——总线命令绝不触碰 `~/.codex` 或其他目录。
 - **实时空闲唤醒**：使用 DSH 内置的 `bash(run_in_background=true)` 运行 `hmux wait --inbox ...`，DSH 空闲期间收到门铃后自动触发下一回合。

@@ -154,11 +154,15 @@ hmux --node mac-local upgrade --format text # 本机校验后经 SSH 推送升�
 | 专题文档 | 核心内容 |
 | --- | --- |
 | [多 Harness 驱动指南](docs/zh-CN/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`、ACP 协议配置与红线、能力矩阵、`watch` 与 `wait`、`schemaFallback` |
-| [按需反向 SSH 隧道指南](docs/zh-CN/tunnel.md) | `hmux tunnel setup / up / down / status / list`、回环核验、桥接临时注册、用户级 `tunnel autostart` |
-| [消息协作总线指南](docs/zh-CN/messaging.md) | Layer 2 `mail`、`inbox`、`wait --inbox`、3 个 Skill 分工、投递模式对比、单目录 `busDir` 沙箱隔离、`gc` |
+| [Codex 第 1 层线程参考](docs/zh-CN/codex-threads.md) | Codex `doctor`、`server`、`create/fork/resume`、`send --mode`、`--reply-to`、`defaultProviderMode`、`--external` 署名 |
+| [离线邮箱指南](docs/zh-CN/mail.md) | Layer 2 零打扰拉取式 `hmux mail`（`send/check/list/read/ack`）、`--scope`、`--broadcast`、`--notify-inbox`、64 KiB 护栏 |
+| [实时门铃与统一 `wait`](docs/zh-CN/inbox-wait.md) | `hmux inbox`、单/多目标 `wait`、`--consumer` 租约、`--wake-on-marker`、`--doorbell`、标准退出码（`0`–`130`） |
+| [消息总线与 4-Skill 总览](docs/zh-CN/messaging.md) | Layer 2 总览、Mail vs Inbox 对比、4 个正交 Skill 分工（`agent-mailbox`、`hmux-sessions`、`codex-provider-external`、`codex-provider-tasks`） |
 | [多节点与三端异构指南](docs/zh-CN/multi-node.md) | 零守护进程 SSH JSON-RPC、四层实体模型（`node`/`provider`/`harness`/`session`）、可选共享 `busDir` |
+| [按需反向 SSH 隧道指南](docs/zh-CN/tunnel.md) | `hmux tunnel setup / up / down / status / list`、回环核验、桥接临时注册、用户级 `tunnel autostart` |
+| [运维、配置、清理与升级](docs/zh-CN/ops-and-config.md) | 持久化 `config`、`cpr` 兼容迁移、`hmux gc`、显式 `hmux upgrade`、独立 `codex-delegation` |
+| [CLI 使用索引](docs/zh-CN/usage.md) | 全局选项速查与各单主题参考卡片直达入口 |
 | [架构与安全边界](docs/zh-CN/architecture.md) | 目录布局、Codex 多 Provider 隔离、门铃机制与安全红线 |
-| [全量 CLI 手册](docs/zh-CN/usage.md) | 全部子命令参数、`defaultProviderMode`、`--reply-to`、退出码（`0`–`130`）、`cpr` 兼容与配置优先级 |
 | [Windows 平台指南](docs/zh-CN/windows.md) | Codex Desktop `stdio://` 共存、Win32 ACL 私有目录、PowerShell / OpenSSH 排查 |
 | [各 Harness 接入指南](docs/zh-CN/harnesses/README.md) | [Codex](docs/zh-CN/harnesses/codex.md)、[Claude Code](docs/zh-CN/harnesses/claude.md)、[Gemini/AGY](docs/zh-CN/harnesses/gemini.md)、[DSH](docs/zh-CN/harnesses/dsh.md)、[Pi](docs/zh-CN/harnesses/pi.md) 独立手册 |
 

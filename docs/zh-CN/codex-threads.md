@@ -1,0 +1,95 @@
+# Codex 第 1 层线程操作参考
+
+[English](../codex-threads.md) | **简体中文**
+
+本手册覆盖本地或远端 Codex App Server 线程的检查、创建、分叉、发送、回传与中断操作（跨官方与第三方 Provider）。
+
+全局选项须放在子命令之前（`hmux [--home PATH] [--state-dir PATH] [--node NAME] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND`）。Provider ID 与认证凭据全部来自原生 Codex 配置/环境变量，切勿把密钥写入参数或消息正文。
+
+## 检查与连接
+
+```bash
+hmux doctor --format text
+hmux server status --provider PROVIDER_ID
+hmux list --name "标题片段" --limit 10 --format text
+hmux find --name "精确或唯一标题" --provider PROVIDER_ID
+hmux list --archived
+hmux read --thread THREAD_ID
+```
+
+- `list`、`find`、`read` 与 `wait` 均不触发推理。按标题查找时优先精确匹配，其次唯一不区分大小写子串；存在歧义时返回候选列表且不投递。写入操作优先传解析出的线程 ID（或 `--thread last` / 唯一短前缀）。
+- 已有线程始终按其元数据记录的 `modelProvider`（以及当前加载该线程的具体 App/托管实例）路由；传入冲突 `--provider` 会在投递前快速失败。
+- 每个第三方本地 Provider 最多维护一个托管服务：
+  ```bash
+  hmux server ensure --provider PROVIDER_ID --request-id ENSURE_REQ
+  hmux server stop --provider PROVIDER_ID --request-id STOP_REQ
+  ```
+- `server stop` 严格校验 PID、创建时间、精确 `--listen` 参数及无活跃 `inProgress` 回合，**绝不会停止外部 Codex App**。
+
+### 默认 Provider 路由模式（`defaultProviderMode`）
+
+- **`managed`（默认）**：`app-server-control.sock` 可达时优先复用；不可达时（如 Windows Codex Desktop `stdio://` 或无头服务器）自动拉起隔离的托管默认服务（兼容旧值 `auto`）。
+- **`app-only`**：严格只连外部 App 控制 socket，不可达直接失败。
+
+```bash
+hmux config set --default-provider-mode app-only
+hmux config unset --default-provider-mode
+```
+
+Windows 字节代理、Win32 ACL 与 Desktop 共存详见 [windows.md](windows.md)。
+
+## 创建、分叉与恢复
+
+```bash
+hmux create --provider PROVIDER_ID --title "Review" --cwd /abs/project \
+  --model gpt-6.2-sol --effort high --context-window 100000 --auto-compact-token-limit 80000 \
+  --request-id CREATE_REQ
+hmux fork --thread SOURCE_THREAD --provider TARGET_PROVIDER_ID --title "Experiment" --request-id FORK_REQ
+hmux resume --thread THREAD_ID --request-id RESUME_REQ
+```
+
+- 不带 `--message` 的 `create`/`fork` 只建线程不启动回合；追加 `--message "..." --wait` 立即执行并等待结果。
+- 完全访问且无审批为固定任务设定；未知原生反向请求绝不自动批准，须如实报告等待中。
+- 自定义上下文窗口与首轮前模型/强度独立持久化，冷恢复自动带回；修改已加载线程的上下文上限或切换 Provider 请使用 `fork`。原生子代理继承父线程 Provider。
+
+## 发送、中断与单线程 `wait`
+
+```bash
+hmux send --thread THREAD_ID --message "后续指令" --mode followup --request-id SEND_REQ
+git diff | hmux send --thread THREAD_ID --message-file - --message "检查边界条件" --mode start --wait --format quiet --request-id SEND_REQ_2
+hmux wait --thread THREAD_ID --turn TURN_ID --timeout 3600
+hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INT_REQ
+```
+
+`send` / `create` / `fork` / `resume` 支持 `--message`、`--message-file <path|->` 或两者拼接（空行分隔）。Codex 线程显式拒绝 `read --cursor` / `watch --cursor`。
+
+| `--mode` | 行为 |
+| --- | --- |
+| `followup`（默认） | 线程活跃时 `steer` 追问，空闲时启动新回合。 |
+| `start` | 仅在空闲时启动新回合；已有活跃回合则拒绝。 |
+| `steer` | 要求存在活跃回合；追问期间不可修改模型或推理强度。 |
+| `queue` | 提交原生队列输入；不返回 `turnId`，不可配 `--wait`、`--reply-to` 或模型/强度覆盖。 |
+
+- 投递受理不等于推理完成，有限超时也不代表远端回合已停止；重试前请保留原 `--request-id` 先读状态与回执。
+- 多目标混合 `wait`（线程 + 会话 + inbox + 标记）及完整退出码表（`0`–`7`、`130`）见 [inbox-wait.md](inbox-wait.md)。
+
+## 回传投递（`--reply-to` 与 `reply`）
+
+```bash
+hmux send --thread WORK_THREAD --message "任务说明" --reply-to DEST_THREAD --request-id WORK_REQ
+hmux reply --thread DEST_THREAD --source WORK_THREAD --turn SOURCE_TURN --wait --request-id REPLY_REQ
+```
+
+- `--reply-to` 启动一次性守护进程，源回合结束后以 `followup` 将结果投递至目标线程并核验回读。
+- `reply --wait` 等待的是**源回合**结束，而非目标线程推理完成；请分别检查 `sourceStatus`、`replyVerified` 与 `newTurnStarted`（`steer` 成功时 `newTurnStarted: false`）。
+- 仅在人类明确授权向目标线程发消息时使用。
+
+## 外部 Agent 调用（`--external`）
+
+```bash
+hmux --external find --name "任务标题"
+hmux --external --as Claude send --thread THREAD_ID --message-file /abs/brief.txt --wait --request-id EXT_REQ
+```
+
+- 外部**只读**命令无需身份参数；外部**写入**命令必须显式提供全局 `--as <NAME>` 或 `--sender <NAME>`（仅设 `HMUX_AGENT` 不满足 `--external` 校验）。
+- 身份标签仅记录来源归属，不赋予任何额外权限。

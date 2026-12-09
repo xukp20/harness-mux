@@ -20,8 +20,18 @@
   - `--format {json,text,quiet}`（覆盖 `list`、`read`、`status`、`doctor`、`create`、`send`，默认仍为 `json`；`quiet` 仅输出最终回复正文）。
   - 标准输入管道（`--message-file -` 与 `mail send --body-file -`），并支持与 `--message` / `--body` 组合空行拼接；`read` 新增返回不透明 `nextCursor` 与 `--cursor` 增量读取。
 
+- **4-Skill 正交分工与 3 层按需披露文档体系重构**（基于 `tiktoken` 0.12.0 `o200k_base` / `cl100k_base` 实测）：
+  - 新增第 4 个内置技能 **`hmux-sessions`**（全平台安装至 Codex、Claude、Gemini/AGY、Pi、DSH 与外部宿主），作为非 Codex CLI 与 ACP 会话调度（`--harness`）、`--ephemeral`、只读 `watch` 及跨节点 `--node` 执行的一等入口，并统一跨宿主安全的互斥边界措辞（`codex-provider-*`）。
+  - 全部 4 份 `SKILL.md` 瘦身为轻量路由卡（每份 `608–788` `o200k_base` tokens，含高频速查命令与显式按需阅读表）；将原本冗长的 `docs/usage.md`（4,319 tok）与 `docs/messaging.md`（3,078 tok）拆分为单主题中英文卡片（`docs/mail.md`、作为 `inbox`+`wait` 单一权威源的 `docs/inbox-wait.md`、`docs/codex-threads.md` 以及纯运维向的 `docs/ops-and-config.md`），同时保留 `usage.md` / `messaging.md` 作为向后兼容的轻索引与旧锚点跳转页。
+  - **实测 Agent Token 节省幅度（`o200k_base` / `cl100k_base`）**：
+    - 离线 `mail` 收发：`4,595` -> `2,046`（读 `mail.md` **-55.5%**），仅用 Skill 速查路径 `749`（**-83.7%**）。
+    - 在线 `inbox` 门铃 + 多目标 `wait`：`8,914` -> `2,403`（读 `inbox-wait.md` **-73.0%**），仅用 Skill 速查 `749`（**-91.6%**）。
+    - 外部 Agent 驱动 Codex 线程：`5,207` -> `2,127`（读 `codex-threads.md` **-59.2%**），仅用 Skill 速查 `701`（**-86.5%**）。
+    - Codex 内部多 Provider 编排：`5,106` -> `2,034`（读 `codex-threads.md` **-60.2%**），仅用 Skill 速查 `608`（**-88.1%**）。
+    - 非 Codex / ACP 会话调度：`3,366` -> `2,741`（读 `drivers.md` **-18.6%**），仅用 Skill 速查 `788`（**-76.6%**），且彻底解决此前入口“隐身”问题。
+
 ### 文档
-- 同步更新中英文 `README.md` / `README.zh-CN.md`、纯矢量重绘中英文 `assets/diagrams/{en,zh-CN}/supported-harnesses.png`（5 原生驱动并列第 6 支柱 ACP 及下方 ACP 桥接扩展工具展示）、`docs/drivers.md`、`docs/usage.md`（及 `docs/zh-CN/` 中文镜像），并在 README 新增 [`openclaw/acpx`](https://github.com/openclaw/acpx) 与 [ACP](https://agentclientprotocol.com) 参考链接。
+- 同步更新中英文 `README.md` / `README.zh-CN.md`、纯矢量重绘中英文 `assets/diagrams/{en,zh-CN}/supported-harnesses.png`（5 原生驱动并列第 6 支柱 ACP 及下方 ACP 桥接扩展工具展示）、全部 5 份中英文宿主指南（`docs/harnesses/*`）、第 3 层运维文档顶栏提示，并在 README 新增 [`openclaw/acpx`](https://github.com/openclaw/acpx) 与 [ACP](https://agentclientprotocol.com) 参考链接。
 
 ## [0.8.2] - 2026-12-09
 

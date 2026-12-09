@@ -169,7 +169,7 @@ def test_dsh_doctor_preserves_dynamic_config_at_the_effective_layer(homes, capsy
 
 
 def seed_codex_sources(home):
-    for name in ("agent-mailbox", "codex-provider-tasks"):
+    for name in ("agent-mailbox", "hmux-sessions", "codex-provider-tasks"):
         path = home / "tool-sources/harness-mux/skills" / name / "SKILL.md"
         path.parent.mkdir(parents=True)
         path.write_text("fixture")
@@ -195,7 +195,7 @@ def test_setup_dry_run_apply_and_revert_exact_skill_set(homes, name, tmp_path, c
     home = homes[name]
     if name == "codex":
         seed_codex_sources(home)
-    expected = {"agent-mailbox", "codex-provider-tasks" if name == "codex" else "codex-provider-external"}
+    expected = {"agent-mailbox", "hmux-sessions", "codex-provider-tasks" if name == "codex" else "codex-provider-external"}
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     preview = call(capsys, "harness", "setup", name)
     assert preview["dryRun"] and not (home / "skills").exists()

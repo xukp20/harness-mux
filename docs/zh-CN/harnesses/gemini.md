@@ -2,11 +2,13 @@
 
 [English](../../harnesses/gemini.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在 Gemini / AGY 安装或 `doctor` 排障时按需阅读。
+
 Gemini CLI 与 Antigravity（AGY）通过 **第 2 层**（`agent-mailbox`）加入 `harness-mux`，并可通过 **第 1 层**（`codex-provider-external`）向本地或远端 Codex 线程派发带显式归属的任务。
 
 ## 1. 能力说明
 
-- **安装的技能**：`agent-mailbox` 与 `codex-provider-external`。
+- **安装的技能**：`agent-mailbox`、`hmux-sessions` 与 `codex-provider-external`。
 - **默认目录**：`~/.gemini/config`（可通过 `GEMINI_CONFIG_DIR` 或 `--external-home` 覆盖）。
 - **可执行文件发现**：`hmux harness doctor gemini` 优先检测 `gemini`，不存在时自动回退检测 `agy`。
 - **实时唤醒**：以异步后台命令运行 `hmux wait --inbox ...`（或多目标 `hmux --external wait --thread ... --inbox ...`）；stdout 刷新退出后宿主立即自动唤醒。

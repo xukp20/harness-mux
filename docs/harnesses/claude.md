@@ -2,11 +2,13 @@
 
 **English** | [简体中文](../zh-CN/harnesses/claude.md)
 
+> Operator / setup guide — agents read only when Claude Code setup or `doctor` troubleshooting requires it.
+
 Claude Code joins `harness-mux` as a first-class peer over **Layer 2** (`agent-mailbox`) and can also drive local or remote Codex threads with explicit attribution over **Layer 1** (`codex-provider-external`).
 
 ## 1. Capabilities
 
-- **Installed skills**: `agent-mailbox` and `codex-provider-external`.
+- **Installed skills**: `agent-mailbox`, `hmux-sessions`, and `codex-provider-external`.
 - **Default home**: `~/.claude` (override with `CLAUDE_CONFIG_DIR`).
 - **Live wakeup**: run `hmux wait --inbox ...` using Claude Code's built-in background Bash tool. When another agent pushes an event, `hmux wait` flushes structured JSON to stdout and exits, waking Claude Code automatically.
 - **Zero server intrusion**: `hmux` never injects messages into Claude Code's internal runtime.

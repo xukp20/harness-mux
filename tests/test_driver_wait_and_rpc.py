@@ -257,31 +257,103 @@ def test_parse_qualified_target_configured_node_beats_harness_prefix(tmp_path: P
 
 
 def test_packaging_manifests_and_skill_footer_links():
-    """Verify every ../../docs/... link in SKILL.md exists and is listed in BOTH pyproject.toml and scripts/install.py."""
+    """Verify EN/ZH docs, skills, relative links, legacy anchors, and mutual exclusions across packaging manifests."""
     import tomllib
 
     repo = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     from harness_mux import __version__
+    from harness_mux.harnesses.base import ALL_SKILLS
+
     assert pyproject["project"]["version"] == __version__
     assert re.match(r"^\d+\.\d+\.\d+", __version__)
 
     data_files = pyproject["tool"]["setuptools"]["data-files"]
-    wheel_docs = set(data_files["share/harness-mux/docs"]) | set(data_files["share/harness-mux/docs/zh-CN"])
-    install_src = (repo / "scripts" / "install.py").read_text(encoding="utf-8")
+    wheel_docs = (
+        set(data_files["share/harness-mux/docs"])
+        | set(data_files["share/harness-mux/docs/harnesses"])
+        | set(data_files["share/harness-mux/docs/zh-CN"])
+        | set(data_files["share/harness-mux/docs/zh-CN/harnesses"])
+    )
+    # Extract installer FILES tuple cleanly by importing scripts/install.py
+    import importlib.util
 
-    for required in ("docs/tunnel.md", "docs/drivers.md", "docs/zh-CN/tunnel.md", "docs/zh-CN/drivers.md"):
-        assert (repo / required).is_file(), f"Missing doc file: {required}"
-        assert required in wheel_docs, f"Missing from pyproject.toml data-files: {required}"
-        assert f'"{required}"' in install_src, f"Missing from scripts/install.py FILES: {required}"
+    spec = importlib.util.spec_from_file_location("_hmux_install_check", repo / "scripts" / "install.py")
+    assert spec and spec.loader
+    inst_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst_mod)
+    installer_docs = {p for p in inst_mod.FILES if p.startswith("docs/")}
 
-    link_re = re.compile(r"\(\.\./\.\./(docs/[^)]+\.md)\)")
+    # 1. Exact destination-relative parity between pyproject.toml data-files and scripts/install.py FILES for all EN/ZH docs
+    assert wheel_docs == installer_docs, f"Doc manifest mismatch: wheel-only={wheel_docs - installer_docs}, install-only={installer_docs - wheel_docs}"
+    for rel in sorted(wheel_docs):
+        assert (repo / rel).is_file(), f"Missing doc file listed in manifest: {rel}"
+
+    # 2. Exact skill manifest parity between ALL_SKILLS, repo skills/, and pyproject.toml wheel data-files
+    repo_skills = {p.parent.name for p in (repo / "skills").glob("*/SKILL.md")}
+    assert set(ALL_SKILLS) == repo_skills
+    for skill_name in ALL_SKILLS:
+        key_name = f"share/harness-mux/skills/{skill_name}"
+        assert data_files.get(key_name) == [f"skills/{skill_name}/SKILL.md"], f"Missing wheel skill entry: {key_name}"
+
+    def _github_heading_slugs(md_path: Path) -> set[str]:
+        slugs: set[str] = set()
+        for line in md_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+            if not m:
+                continue
+            raw = m.group(1).strip().lower()
+            # GitHub heading slugger: strip punctuation (keeping letters, digits, CJK, underscores, hyphens, spaces), spaces -> '-'
+            cleaned = re.sub(r"[^\w\s-]", "", raw)
+            slug = cleaned.replace(" ", "-")
+            slugs.add(slug)
+        return slugs
+
+    # 3. Every relative ../../docs/... link (with optional #fragment) in SKILL.md resolves in BOTH repo and installed layouts
+    link_re = re.compile(r"\(\.\./\.\./(docs/[^)#\s]+\.md)(?:#([^)\s]+))?\)")
     for skill_md in sorted((repo / "skills").glob("*/SKILL.md")):
         text = skill_md.read_text(encoding="utf-8")
-        for rel in link_re.findall(text):
-            assert (repo / rel).is_file(), f"Broken link {rel} in {skill_md}"
+        # Skills link EN docs only (never EN + zh-CN duplication)
+        assert "docs/zh-CN/" not in text, f"Skill {skill_md.parent.name} must link EN docs only"
+        links = link_re.findall(text)
+        assert links, f"Skill {skill_md.parent.name} has no doc links"
+        for rel, frag in links:
+            target = (skill_md.parent / ".." / ".." / rel).resolve()
+            assert target.is_file(), f"Broken link {rel} in {skill_md}"
             assert rel in wheel_docs, f"Skill link {rel} missing from pyproject.toml"
-            assert f'"{rel}"' in install_src, f"Skill link {rel} missing from scripts/install.py"
+            assert rel in installer_docs, f"Skill link {rel} missing from scripts/install.py"
+            if frag:
+                assert frag in _github_heading_slugs(target), f"Broken anchor #{frag} in {skill_md} -> {rel}"
+
+    # 4. Verify all internal relative markdown links + exact GitHub heading anchors on the 4 slim hub pages
+    hub_link_re = re.compile(r"\]\(([^)#\s:]+\.md)(?:#([^)\s]+))?\)")
+    for hub_rel in ("docs/usage.md", "docs/messaging.md", "docs/zh-CN/usage.md", "docs/zh-CN/messaging.md"):
+        hub_path = repo / hub_rel
+        for rel, frag in hub_link_re.findall(hub_path.read_text(encoding="utf-8")):
+            target = (hub_path.parent / rel).resolve()
+            assert target.is_file(), f"Broken link {rel} in {hub_rel}"
+            if frag:
+                assert frag in _github_heading_slugs(target), f"Broken anchor #{frag} in {hub_rel} -> {rel}"
+
+    # 5. Preserve key legacy deep-link anchors on slim usage.md / messaging.md hubs (EN & ZH)
+    assert {"persistent-configuration", "reply-delivery", "external-agents", "upgrading-hmux-upgrade"} <= _github_heading_slugs(repo / "docs/usage.md")
+    assert {"send-mail", "check-list-read--ack", "pi-and-dsh", "state-hygiene-hmux-gc"} <= _github_heading_slugs(repo / "docs/messaging.md")
+    assert {"持久化配置", "回复投递与外部-agent", "显式升级hmux-upgrade"} <= _github_heading_slugs(repo / "docs/zh-CN/usage.md")
+    assert {"发送邮件", "查收列表阅读与确认", "pi-与-dsh-专项说明", "状态清理hmux-gc"} <= _github_heading_slugs(repo / "docs/zh-CN/messaging.md")
+
+    # 5. Mutual-exclusion lint across the 4 orthogonal skills (accepting host-safe `codex-provider-*` glob wording)
+    descriptions: dict[str, str] = {}
+    for skill_name in ALL_SKILLS:
+        raw = (repo / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+        m = re.search(r"^description:\s*(.+)$", raw, re.MULTILINE)
+        assert m, f"Missing YAML description in {skill_name}"
+        descriptions[skill_name] = m.group(1).strip()
+        assert len(descriptions[skill_name].split()) <= 65, f"Description too long in {skill_name}"
+
+    assert "codex-provider-*" in descriptions["agent-mailbox"] and "hmux-sessions" in descriptions["agent-mailbox"]
+    assert "codex-provider-*" in descriptions["hmux-sessions"] and "agent-mailbox" in descriptions["hmux-sessions"]
+    assert "agent-mailbox" in descriptions["codex-provider-external"] and "hmux-sessions" in descriptions["codex-provider-external"]
+    assert "agent-mailbox" in descriptions["codex-provider-tasks"] and "hmux-sessions" in descriptions["codex-provider-tasks"]
 
 
 def test_format_inventory_text_handles_dict_harnesses_and_rpc_global_flags(tmp_path: Path):

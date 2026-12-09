@@ -154,11 +154,15 @@ hmux --node mac-local upgrade --format text # Push verified bundle over SSH to a
 | Guide | What It Covers |
 | --- | --- |
 | [Multi-Harness Drivers](docs/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`, ACP profiles & invariants, capability matrix, `watch` vs `wait`, `schemaFallback` |
-| [Reverse SSH Tunnels](docs/tunnel.md) | `hmux tunnel setup / up / down / status / list`, bridge loopback checks, ephemeral registration, user-level `tunnel autostart` |
-| [Messaging Bus](docs/messaging.md) | Layer 2 `mail`, `inbox`, `wait --inbox`, 3-skill division, delivery modes, sandbox `busDir` isolation, `gc` |
+| [Codex Layer 1 Threads](docs/codex-threads.md) | Codex `doctor`, `server`, `create/fork/resume`, `send --mode`, `--reply-to`, `defaultProviderMode`, `--external` attribution |
+| [Offline Mail](docs/mail.md) | Layer 2 pull-only `hmux mail` (`send/check/list/read/ack`), `--scope`, `--broadcast`, `--notify-inbox`, 64 KiB cap |
+| [Online Wakeups & `wait`](docs/inbox-wait.md) | `hmux inbox`, single & multi-target `wait`, `--consumer` leases, `--wake-on-marker`, `--doorbell`, exit codes (`0`–`130`) |
+| [Messaging & 4-Skill Overview](docs/messaging.md) | Layer 2 overview, Mail vs Inbox comparison, 4 orthogonal skills (`agent-mailbox`, `hmux-sessions`, `codex-provider-external`, `codex-provider-tasks`) |
 | [Multi-Node & Cross-OS](docs/multi-node.md) | Zero-daemon SSH JSON-RPC, 4-layer model (`node` / `provider` / `harness` / `session`), optional shared `busDir` |
+| [Reverse SSH Tunnels](docs/tunnel.md) | `hmux tunnel setup / up / down / status / list`, bridge loopback checks, ephemeral registration, user-level `tunnel autostart` |
+| [Ops, Config, GC & Upgrade](docs/ops-and-config.md) | Persistent `config`, `cpr` migration, `hmux gc`, explicit `hmux upgrade`, standalone `codex-delegation` |
+| [CLI Topic Index](docs/usage.md) | Global flags summary and quick links to all focused task references |
 | [Architecture & Safety](docs/architecture.md) | Storage layout, multi-provider Codex isolation, doorbell internals, safety boundaries |
-| [Full CLI Reference](docs/usage.md) | All flags, `defaultProviderMode`, `--reply-to`, exit codes (`0`–`130`), `cpr` migration & config precedence |
 | [Windows Platform Guide](docs/windows.md) | Codex Desktop `stdio://` coexistence, Win32 ACL socket security, PowerShell / OpenSSH tips |
 | [Per-Harness Setup](docs/harnesses/README.md) | Dedicated guides for [Codex](docs/harnesses/codex.md), [Claude Code](docs/harnesses/claude.md), [Gemini/AGY](docs/harnesses/gemini.md), [DSH](docs/harnesses/dsh.md), [Pi](docs/harnesses/pi.md) |
 

@@ -2,11 +2,13 @@
 
 **English** | [简体中文](../zh-CN/harnesses/codex.md)
 
+> Operator / setup guide — agents read only when Codex setup, `doctor`, or provider routing troubleshooting requires it.
+
 Codex is the only harness that uses both **Layer 2** (`agent-mailbox` for peer messaging) and **Layer 1** (`codex-provider-tasks` for multi-provider isolated App Servers).
 
 ## 1. Capabilities
 
-- **Installed skills**: `agent-mailbox` and `codex-provider-tasks` (the external skill `codex-provider-external` is intentionally omitted on Codex; upgrading from older versions automatically prunes any legacy `codex-provider-external` link).
+- **Installed skills**: `agent-mailbox`, `hmux-sessions`, and `codex-provider-tasks` (the external skill `codex-provider-external` is intentionally omitted on Codex; upgrading from older versions automatically prunes any legacy `codex-provider-external` link).
 - **Default home**: `~/.codex` (override with `CODEX_HOME`).
 - **Multi-provider isolation**: keeps your official Codex CLI / Desktop App untouched (connect-only) while hosting isolated background App Servers for third-party providers configured in `config.toml`.
 - **Native subagent delegation**: moved to a standalone repository ([xukp20/codex-delegation](https://github.com/xukp20/codex-delegation)) so you can install or customize delegation templates independently.

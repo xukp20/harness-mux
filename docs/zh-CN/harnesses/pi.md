@@ -2,11 +2,13 @@
 
 [English](../../harnesses/pi.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在 Pi 安装、`pi-async` 扩展或 `doctor` 排障时按需阅读。
+
 Pi（`@earendil-works/pi-coding-agent`，已在 `1.8.0` 实机验证）开箱即用支持 `harness-mux` 的离线 `mail`、主动 `inbox push` 以及驱动 Codex 线程；安装可选扩展 **`pi-async@0.5.4`** 后，即可启用完整的空闲后台门铃自动唤醒。
 
 ## 1. 能力说明
 
-- **安装的技能**：`agent-mailbox` 与 `codex-provider-external`。
+- **安装的技能**：`agent-mailbox`、`hmux-sessions` 与 `codex-provider-external`。
 - **默认目录**：`~/.pi/agent`（可通过 `PI_CODING_AGENT_DIR` 覆盖）。
 - **开箱能力**：通过 Pi 内置同步 `bash` 工具即可直接使用离线 `hmux mail`、发送 `hmux inbox push` 以及 `hmux --external` 控制 Codex。
 - **实时空闲唤醒（可选扩展）**：Pi 内置 `bash` 仅支持同步执行。安装锁定版本的社区扩展 **`npm:pi-async@0.5.4`** 后，Pi 可在后台挂载 `hmux wait --inbox` 并在事件到达时自动唤醒（交互模式与无头 `pi -p` 均已实机验证）。

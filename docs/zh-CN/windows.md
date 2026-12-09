@@ -2,6 +2,8 @@
 
 [English](../windows.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在配置或排查 Windows 宿主、Win32 ACL 或 Codex Desktop 共存问题时按需阅读。
+
 本指南说明 `harness-mux`（`hmux`）在原生 Windows 上的运行机制：为什么 Windows 版 Codex Desktop 不会暴露 `app-server-control.sock`、如何独立于桌面端运行托管 `app-server`、桌面端与托管实例如何共存并双向通信，以及常见报错排查。
 
 ---

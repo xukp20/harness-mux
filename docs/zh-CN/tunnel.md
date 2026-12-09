@@ -2,6 +2,8 @@
 
 [English](../tunnel.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在搭建或排查按需反向 SSH 隧道时按需阅读。
+
 `hmux tunnel` 提供**按需拉起、仅绑定回环地址（loopback-only）的 OpenSSH `-R` 反向隧道管理**，让位于 NAT 后的 Windows、macOS 或 Linux 工作站经由跳板机（bridge）安全接入跨节点协作，全程不部署常驻公网中继守护进程，也不安装系统自启动服务。
 
 ## 设计原则与安全模型

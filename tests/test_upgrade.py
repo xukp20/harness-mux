@@ -648,3 +648,53 @@ class TestAuditRegressions:
                 assert any("without external SHA-256 verification" in n for n in res["notes"])
 
         asyncio.run(_check_unverified())
+
+    def test_v082_three_skill_to_v090_four_skill_upgrade_links_hmux_sessions(self, tmp_path, monkeypatch):
+        """Regression: upgrading a v0.8.2 host (3 skills, no hmux-sessions) to v0.9.0 adds hmux-sessions cleanly."""
+        from harness_mux.harnesses.base import create_skill_link
+
+        codex_home = tmp_path / "codex"
+        claude_home = tmp_path / "claude"
+        # Seed v0.8.2 tool-sources install with ONLY the old 3-skill layout
+        old_dest_codex = codex_home / "tool-sources" / "harness-mux"
+        old_dest_claude = claude_home / "tool-sources" / "harness-mux"
+        for home, dest, old_skills in (
+            (codex_home, old_dest_codex, ("agent-mailbox", "codex-provider-tasks")),
+            (claude_home, old_dest_claude, ("agent-mailbox", "codex-provider-external")),
+        ):
+            (dest / "src" / "harness_mux").mkdir(parents=True)
+            (dest / "src" / "harness_mux" / "__init__.py").write_text('__version__ = "0.8.2"\n', encoding="utf-8")
+            (home / "skills").mkdir(parents=True)
+            for s in old_skills:
+                sdir = dest / "skills" / s
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(f"# {s}\n", encoding="utf-8")
+                create_skill_link(home / "skills" / s, sdir)
+
+        assert not (codex_home / "skills" / "hmux-sessions").exists()
+        assert not (claude_home / "skills" / "hmux-sessions").exists()
+
+        # Pack a v0.9.0 bundle containing the new 4-skill layout
+        new_src = _make_fake_bundle_source(tmp_path / "src090", version="0.9.0")
+        bundle = tmp_path / "harness-mux-v0.9.0-bundle.tar.gz"
+        _pack_tar_gz(new_src, bundle)
+
+        homes = {
+            "codex": codex_home,
+            "claude": claude_home,
+            "gemini": tmp_path / "unused-gemini",
+            "pi": tmp_path / "unused-pi",
+            "dsh": tmp_path / "unused-dsh",
+        }
+        res = upg.run_local_upgrade(
+            from_file=bundle,
+            mode="tool-sources",
+            skip_deps=True,
+            force=True,
+            home_overrides=homes,
+        )
+        assert res["status"] == "upgraded"
+        assert (codex_home / "skills" / "hmux-sessions" / "SKILL.md").is_file()
+        assert (claude_home / "skills" / "hmux-sessions" / "SKILL.md").is_file()
+        assert not (codex_home / "skills" / "codex-provider-external").exists()
+        assert not (claude_home / "skills" / "codex-provider-tasks").exists()

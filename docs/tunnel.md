@@ -2,6 +2,8 @@
 
 **English** | [简体中文](zh-CN/tunnel.md)
 
+> Operator / setup guide — agents read only when setting up or troubleshooting on-demand reverse SSH tunnels.
+
 `hmux tunnel` manages **on-demand, loopback-only OpenSSH `-R` reverse tunnels** so NAT-bound Windows, macOS, or Linux workstations can be reached through a bridge host without deploying any persistent public relay daemon or OS auto-start service.
 
 ## Design & Safety Model

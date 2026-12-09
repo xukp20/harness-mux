@@ -2,11 +2,13 @@
 
 **English** | [简体中文](../zh-CN/harnesses/dsh.md)
 
+> Operator / setup guide — agents read only when DSH setup, sandbox `--add-dir`, or `doctor` troubleshooting requires it.
+
 DSH (`@deepseek-ai/dsh`, verified on `0.2.2-rc.5`) integrates natively with `harness-mux` — including inside DSH's active `workspace-write` sandbox (`Landlock` / `bwrap` / macOS `Seatbelt`) and with automatic idle wakeups via DSH's built-in background bash tool.
 
 ## 1. Capabilities
 
-- **Installed skills**: `agent-mailbox` and `codex-provider-external`.
+- **Installed skills**: `agent-mailbox`, `hmux-sessions`, and `codex-provider-external`.
 - **Default home**: `~/.dsh` (override with `DSH_HOME`).
 - **Sandbox-safe Layer 2**: `hmux` keeps all Layer 2 files (mail, inbox, receipts, commits, presence, and self-declared doorbells) strictly inside `busDir`. Granting DSH write access to **that single `busDir`** via `--add-dir` is all you need — `hmux` will never touch `~/.codex` or external state directories during bus commands.
 - **Live wakeup**: DSH's built-in `bash(run_in_background=true)` runs `hmux wait --inbox ...` and automatically triggers a follow-up turn when a doorbell arrives while DSH is idle.

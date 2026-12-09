@@ -2,11 +2,13 @@
 
 [English](../../harnesses/claude.md) | **简体中文**
 
+> 运维与安装指南 —— Agent 仅在 Claude Code 安装或 `doctor` 排障时按需阅读。
+
 Claude Code 通过 **第 2 层**（`agent-mailbox`）作为一等对等节点加入 `harness-mux`，同时也可通过 **第 1 层**（`codex-provider-external`）以显式身份归属驱动本地或远端 Codex 线程。
 
 ## 1. 能力说明
 
-- **安装的技能**：`agent-mailbox` 与 `codex-provider-external`。
+- **安装的技能**：`agent-mailbox`、`hmux-sessions` 与 `codex-provider-external`。
 - **默认目录**：`~/.claude`（可通过 `CLAUDE_CONFIG_DIR` 覆盖）。
 - **实时唤醒**：在 Claude Code 内置的后台 Bash 工具中运行 `hmux wait --inbox ...`。当其他 Agent 推送事件时，`hmux wait` 立即将结构化 JSON 刷新到 stdout 并退出，自动唤醒 Claude Code。
 - **零侵入设计**：`hmux` 绝不向 Claude Code 内部运行时注入任何消息。
