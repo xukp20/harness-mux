@@ -960,7 +960,7 @@ def resolve_state_dir(
 
 
 def redact_drivers_config(drivers: dict | None) -> dict:
-    """Return a deep copy of `drivers` with ACP profile `env` values redacted for CLI/RPC display."""
+    """Hide ACP arguments, environment values and MCP definitions from CLI/RPC output."""
     if not isinstance(drivers, dict):
         return {}
     out: dict = {}
@@ -975,6 +975,8 @@ def redact_drivers_config(drivers: dict | None) -> dict:
                 if isinstance(pcfg, dict):
                     pcopy = dict(pcfg)
                     pcopy.pop("mcpProfiles", None)
+                    if isinstance(pcopy.get("command"), list):
+                        pcopy["command"] = pcopy["command"][:1]
                     if isinstance(pcopy.get("env"), dict):
                         pcopy["env"] = {str(ek): "<redacted>" for ek in pcopy["env"]}
                     redacted_profiles[pname] = pcopy

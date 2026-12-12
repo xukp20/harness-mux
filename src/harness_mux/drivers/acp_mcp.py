@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -128,8 +129,10 @@ def validate_mcp_profiles(raw: Any) -> dict:
 
 def redact_profile(profile: dict) -> dict:
     """For config display. Omit whole definitions, even if validation failed."""
-    return {key: profile[key] for key in ("command", "permissionPolicy", "initTimeout", "legacySetModel")
-            if key in profile}
+    result = {key: profile[key] for key in ("permissionPolicy", "initTimeout", "legacySetModel") if key in profile}
+    if isinstance(profile.get("command"), list):
+        result["command"] = profile["command"][:1]
+    return result
 
 
 def _revision(path: Path) -> list[int]:
@@ -179,17 +182,89 @@ def worker_profile(spec: dict, binary: str) -> dict:
         raise ConfigUsageError("MCP adapter unavailable or changed on target") from None
 
 
-class McpServers:
+class AcpRedactor:
+    """One credential set for the adapter and its servers, with independent text streams."""
+
+    def __init__(self):
+        self._sensitive: set[str] = set()
+        self._tails: dict[str, str] = {}
+        self._pattern = None
+
+    def protect(self, args: list[str], env: dict[str, str]) -> None:
+        self._sensitive.update(value for value in env.values() if value)
+        for arg in args:
+            if arg:
+                self._sensitive.add(arg)
+                # Also protect a value echoed without its --key= prefix. Padding is data.
+                key, _, value = arg.partition("=")
+                if key and value.strip("="):
+                    self._sensitive.add(value)
+        self._pattern = None
+
+    def stderr(self, chunk: bytes) -> bytes:
+        return b"" if self._sensitive else chunk
+
+    def text_chunk(self, kind: str, text: str, *, final: bool = False) -> str:
+        """Publish only text that cannot start a credential spanning the next frame."""
+        if not self._sensitive:
+            return text
+        data = self._tails.pop(kind, "") + text
+        if self._pattern is None:
+            secrets = sorted(self._sensitive, key=len, reverse=True)
+            self._pattern = re.compile("|".join(map(re.escape, secrets)))
+        cut = len(data)
+        if not final:
+            for secret in self._sensitive:
+                start = max(0, len(data) - len(secret) + 1)
+                pos = data.find(secret[0], start, cut)
+                while pos >= 0:
+                    if secret.startswith(data[pos:]):
+                        cut = pos
+                        break
+                    pos = data.find(secret[0], pos + 1, cut)
+
+        # A full match starting before the cut can extend into the tentative tail.
+        parts = []
+        cursor = 0
+        for match in self._pattern.finditer(data):
+            if match.start() >= cut:
+                break
+            parts.extend((data[cursor:match.start()], "<redacted>"))
+            cursor = match.end()
+        parts.append(data[cursor:cut])
+        if max(cursor, cut) < len(data):
+            self._tails[kind] = data[max(cursor, cut):]
+        return "".join(parts)
+
+    def flush(self) -> dict[str, str]:
+        return {kind: self.text_chunk(kind, "", final=True) for kind in list(self._tails)}
+
+    def public(self, value: Any) -> Any:
+        """Scrub projected output. Only availableValues has adapter-defined keys."""
+        if isinstance(value, dict):
+            result = {k: self.public(v) for k, v in value.items()}
+            if isinstance(result.get("availableValues"), dict):
+                result["availableValues"] = {self.public(k): v for k, v in result["availableValues"].items()}
+            return result
+        if isinstance(value, list):
+            return [self.public(v) for v in value]
+        if isinstance(value, str) and any(secret in value for secret in self._sensitive):
+            return "<redacted>"
+        return value
+
+
+class McpServers(AcpRedactor):
     """Worker-only wire data. Never persist this object or adapter stderr."""
 
-    def __init__(self, spec: dict, *, trusted_path: Path, agent: str, command: list[str]):
+    def __init__(self, spec: dict, *, trusted_path: Path, agent: str, command: list[str],
+                 env: dict[str, str] | None = None):
         self.name = spec.get("mcpProfile")
         self._path = trusted_path
         self._agent = agent
         self._command = command
         self._revision = spec.get("mcpConfigRevision")
-        self._sensitive = set()
-        self._tails = {}
+        super().__init__()
+        self.protect(command[1:], env or {})
         if "mcpProfile" in spec:
             profile_name(self.name)
         elif "mcpConfigRevision" in spec:
@@ -205,37 +280,8 @@ class McpServers:
         for server in servers:
             env = server["env"]
             wire.append({**server, "env": [{"name": k, "value": v} for k, v in env.items()]})
-            for value in [server["command"], *server["args"], *env.values()]:
-                if value:
-                    self._sensitive.add(value)
-                    if "=" in value and value.partition("=")[2]:
-                        self._sensitive.add(value.partition("=")[2])
-
+            self.protect([server["command"], *server["args"]], env)
         return wire
 
     def stderr(self, chunk: bytes) -> bytes:
-        return b"" if self.name else chunk
-
-    def text_chunk(self, kind: str, text: str) -> str:
-        """Check across chunk boundaries before a consumer concatenates deltas."""
-        if not self._sensitive:
-            return text
-        joined = self._tails.get(kind, "") + text
-        if any(secret in joined for secret in self._sensitive):
-            self._tails.pop(kind, None)
-            return "<redacted>"
-        self._tails[kind] = joined[-max(map(len, self._sensitive)):]
-        return text
-
-    def public(self, value: Any) -> Any:
-        """Scrub projected output. Only availableValues has adapter-defined keys."""
-        if isinstance(value, dict):
-            result = {k: self.public(v) for k, v in value.items()}
-            if isinstance(result.get("availableValues"), dict):
-                result["availableValues"] = {self.public(k): v for k, v in result["availableValues"].items()}
-            return result
-        if isinstance(value, list):
-            return [self.public(v) for v in value]
-        if isinstance(value, str) and any(secret in value for secret in self._sensitive):
-            return "<redacted>"
-        return value
+        return b"" if self.name else super().stderr(chunk)

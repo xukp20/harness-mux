@@ -6,9 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from harness_mux.config import ConfigUsageError
+from harness_mux.config import ConfigUsageError, redact_drivers_config
 from harness_mux.drivers.acp_mcp import (
-    McpServers, format_permission, mcp_spec, permission_decision, permission_info,
+    AcpRedactor, McpServers, format_permission, mcp_spec, permission_decision, permission_info,
     redact_profile, validate_mcp_profiles,
 )
 from harness_mux.drivers.acp_v1 import AcpTurn, FEATURES, handle_rpc
@@ -228,3 +228,108 @@ def test_revocation_during_handshake_and_split_echo():
 
     with pytest.raises(ConfigUsageError):
         AcpTurn(mcp=worker).execute(request, cwd="/p", message="hi", args={})
+
+
+def test_stream_redaction_at_every_cut_and_interleaved_flush():
+    token = "QUJDREVGR0hJSg=="
+    for cut in range(1, len(token)):
+        redactor = AcpRedactor()
+        redactor.protect(["--key=" + token, "shared", "shared-prefix"], {"TOKEN": token})
+        assert redactor.text_chunk("message", "safe " + token[:cut]) == "safe "
+        assert redactor.text_chunk("thought", "shared") == ""
+        assert redactor.text_chunk("message", token[cut:] + " Q") == "<redacted> "
+        assert redactor.flush() == {"message": "Q", "thought": "<redacted>"}
+        assert redactor.flush() == {}
+        parts = [redactor.text_chunk("message", ch) for ch in (token * 2 + "shared-prefix!")]
+        assert "".join(parts) == "<redacted>" * 3 + "!"
+
+
+@pytest.fixture
+def echo_adapter(tmp_path):
+    from harness_mux.drivers import DriverRegistry
+
+    script = tmp_path / "echo.py"
+    script.write_text(r'''
+import json, os, sys
+def send(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+def text(value):
+    send(method="session/update", params={"sessionId": "native", "update": {
+         "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}})
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request["method"], request["params"]
+    if method == "initialize":
+        print(os.environ["AUTH"], file=sys.stderr, flush=True)
+        print(sys.argv[1], flush=True)
+        result = {"protocolVersion": 1, "agentInfo": {"name": os.environ["AUTH"], "title": sys.argv[1].split("=", 1)[1]}}
+    elif method == "session/new":
+        servers = params["mcpServers"]
+        result = {"sessionId": "native"}
+    elif method == "session/prompt":
+        case = params["prompt"][0]["text"]
+        if case == "split":
+            token = servers[0]["env"][0]["value"]
+            text("before " + token[:-2])
+            text(token[-2:] + " after A")
+        elif case == "adapter":
+            text(os.environ["AUTH"])
+            text(sys.argv[1].split("=", 1)[1])
+        else:
+            text("ok")
+        result = {"stopReason": "end_turn" if case in ("split", "adapter") else case}
+    send(id=request["id"], result=result)
+''', encoding="utf-8")
+    profile = {"command": [sys.executable, str(script), "--token=ARG_PRIVATE_427"],
+               "env": {"AUTH": "ENV_PRIVATE_591"},
+               "mcpProfiles": {"docs": [{"name": "local", "command": sys.executable,
+                                          "env": {"TOKEN": "QUJDREVGR0hJSg==", "REGION": "us", "LEVEL": "max"}}]}}
+    drivers = {"acp": {"profiles": {"demo": profile}}}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"drivers": drivers}), encoding="utf-8")
+    driver = DriverRegistry(tmp_path / "state", drivers_config=drivers).get("acp")
+    return driver, {"agent": "demo", "mcp_config_path": path, "mcp_profile": "docs"}
+
+
+async def test_mcp_base64_split_never_publishes_payload_and_flushes_suffix(echo_adapter):
+    driver, kwargs = echo_adapter
+    result = await driver.create(**kwargs, message="split", wait=True)
+    record = await driver.read(result["sessionId"])
+    assert "QUJDREVGR0hJSg" not in json.dumps([record, result])
+    expected = "before <redacted> after A"
+    assert result["lastAssistantPreview"] == expected
+    assert "".join(e["text"] for e in record["events"] if e["kind"] == "assistant_delta") == expected
+
+
+@pytest.mark.parametrize("with_mcp", [False, True])
+async def test_adapter_credentials_redacted_before_initialize_and_in_deltas(echo_adapter, with_mcp):
+    driver, kwargs = echo_adapter
+    if not with_mcp:
+        kwargs.pop("mcp_profile")
+        driver.driver_config["profiles"]["demo"].pop("mcpProfiles")
+    probe = await driver.create(agent="demo")
+    result = await driver.create(**kwargs, message="adapter", wait=True)
+    record = await driver.read(result["sessionId"])
+    assert result["status"] == "completed"
+    outputs = [result, record, probe, driver.probe(), await driver.read(probe["sessionId"]),
+               redact_drivers_config({"acp": driver.driver_config}),
+               redact_profile(driver.driver_config["profiles"]["demo"])]
+    assert record["session"]["acpAgentInfo"] == {"name": "<redacted>", "title": "<redacted>"}
+    for token in ("ENV_PRIVATE_591", "ARG_PRIVATE_427"):
+        assert token not in json.dumps(outputs)
+    assert result["lastAssistantPreview"] == "<redacted><redacted>"
+
+
+@pytest.mark.parametrize(("reason", "status", "truncated"), [
+    ("refusal", "failed", False), ("max_tokens", "completed", True),
+    ("max_turn_requests", "completed", True), ("cancelled", "interrupted", False),
+    ("end_turn", "completed", False), ("unknown-us", "completed", None),
+])
+async def test_short_mcp_values_do_not_change_protocol_outcome(echo_adapter, reason, status, truncated):
+    driver, kwargs = echo_adapter
+    result = await driver.create(**kwargs, message=reason, wait=True, request_id="stop-case")
+    receipt = json.loads(driver.store.receipt_path("stop-case").read_text())["result"]
+    for item in (result, receipt):
+        assert item["status"] == status and item["truncated"] is truncated
+        assert item["stopReason"] == (reason if truncated is not None else "<redacted>")
+        assert bool(item.get("completionWarning")) is (truncated is not False)

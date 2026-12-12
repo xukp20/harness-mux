@@ -150,7 +150,7 @@ def probe_acp_profiles(driver_config: dict[str, Any] | None = None) -> list[dict
             "name": name,
             "installed": bool(binary),
             "binary": binary,
-            "command": cmd[:1] if spec.get("mcpProfileNames") else cmd,
+            "command": cmd if spec["source"] == "builtin" else cmd[:1],
             "source": spec["source"],
             "permissionPolicy": spec["permissionPolicy"],
         })

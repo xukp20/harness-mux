@@ -32,7 +32,7 @@ import psutil
 from ..config import ConfigUsageError, default_config_path
 from ..runtime import RuntimeFailure
 from . import acp_v1
-from .acp_mcp import McpServers, mcp_spec, permission_info, worker_profile
+from .acp_mcp import AcpRedactor, McpServers, mcp_spec, permission_info, worker_profile
 from .acp_options import preferences
 from .acp_profiles import (
     DEFAULT_ACP_INIT_TIMEOUT,
@@ -121,6 +121,8 @@ def _probe_acp_initialize(
     init_timeout: float,
 ) -> dict[str, Any]:
     """Run a bounded `initialize`-only ACP handshake for promptless `create` and clean up process group."""
+    redactor = AcpRedactor()
+    redactor.protect(cli_args, env_overrides or {})
     argv = resolve_executable_argv(binary, list(cli_args))
     env = {**os.environ, **(env_overrides or {})}
     if os.name == "nt":
@@ -237,7 +239,7 @@ def _probe_acp_initialize(
                 init_res = msg.get("result")
                 if not isinstance(init_res, dict):
                     raise RuntimeFailure("ACP initialize response did not contain a valid JSON object result")
-                return acp_v1.parse_initialize(init_res)
+                return acp_v1.parse_initialize(init_res, redactor=redactor)
     finally:
         if child is not None:
             with suppress(OSError):
@@ -266,19 +268,6 @@ def _cancel_sentinel_path(store: SessionOverlayStore, session_id: str, turn_id: 
     return store.session_dir("acp", session_id) / f".cancel-{turn_id}"
 
 
-def _prompt_completion(raw: Any) -> dict[str, Any]:
-    reason = raw if isinstance(raw, str) else None
-    key = reason.strip().lower() if reason else ""
-    fields = {"stopReason": reason, "truncated": False}
-    if key in {"max_tokens", "max_turn_requests"}:
-        limit = "token" if key == "max_tokens" else "turn request"
-        fields.update(truncated=True, completionWarning=f"Reached the {limit} limit. The answer may be incomplete.")
-    elif key not in {"end_turn", "cancelled", "refusal"}:
-        problem = "Unknown" if key else "Missing or invalid"
-        fields.update(truncated=None, completionWarning=f"{problem} stop reason. Normal completion is unconfirmed.")
-    return fields
-
-
 def run_acp_worker(
     store: SessionOverlayStore,
     spec: dict[str, Any],
@@ -300,7 +289,7 @@ def run_acp_worker(
                                                 "profile": agent_name, "shadowed": [], "warningCodes": []}
     cwd = spec.get("cwd") or str(Path.cwd())
     cli_args = list(spec.get("cliArgs") or [])
-    env = {**os.environ, **(spec.get("envOverrides") or {})}
+    env_overrides = spec.get("envOverrides") or {}
     prompt_text = prompt_bytes.decode("utf-8", errors="replace")
 
     cancel_path = _cancel_sentinel_path(store, session_id, turn_id)
@@ -389,9 +378,13 @@ def run_acp_worker(
         if acp_spec.get("mcpProfile") is not None:
             profile = worker_profile(acp_spec, spec["binary"])
             cli_args = profile["args"]
-            env.update(profile["env"])
+            env_overrides = profile["env"]
             turn.mcp = McpServers(acp_spec, trusted_path=Path(acp_spec["mcpConfigPath"]),
-                                  agent=agent_name, command=profile["command"])
+                                  agent=agent_name, command=profile["command"], env=env_overrides)
+            turn.redactor = turn.mcp
+        else:
+            turn.redactor.protect(cli_args, env_overrides)
+        env = {**os.environ, **env_overrides}
         argv = resolve_executable_argv(spec["binary"], cli_args)
         with store.lock_native_session(harness, native_root, lock_native_id, timeout=0.0):
             if os.name == "nt":
@@ -470,8 +463,8 @@ def run_acp_worker(
                         chunk = child.stderr.read(4096)
                         if not chunk:
                             break
-                        if not turn.mcp:
-                            store.append_stderr(harness, session_id, chunk)
+                        if safe := turn.redactor.stderr(chunk):
+                            store.append_stderr(harness, session_id, safe)
                 except OSError:
                     pass
 
@@ -479,17 +472,20 @@ def run_acp_worker(
             stderr_thread.start()
 
             # Concurrent stdout JSON-RPC line reader -> thread-safe queue (works identically on Linux/macOS/Windows)
-            inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+            prompt_started = threading.Event()
+            inbox: queue.Queue[tuple[bool, dict[str, Any]] | None] = queue.Queue()
 
             def _read_stdout() -> None:
                 assert child is not None and child.stdout is not None
                 try:
                     while True:
                         raw_bytes, truncated = _readline_checked(child.stdout, MAX_ACP_FRAME_BYTES)
+                        # Bind the frame to its arrival phase, before decoding or queueing.
+                        live = prompt_started.is_set()
                         if not raw_bytes:
                             break
                         if truncated:
-                            inbox.put({"__hmux_acp_frame_overflow__": True, "limit": MAX_ACP_FRAME_BYTES})
+                            inbox.put((live, {"__hmux_acp_frame_overflow__": True, "limit": MAX_ACP_FRAME_BYTES}))
                             return
                         line = raw_bytes.decode("utf-8", errors="replace").strip()
                         if not line:
@@ -498,11 +494,11 @@ def run_acp_worker(
                             frame = json.loads(line)
                         except json.JSONDecodeError:
                             # Non-JSON banner noise goes to stderr log so protocol stays uncorrupted.
-                            if not turn.mcp:
-                                store.append_stderr(harness, session_id, (line + "\n").encode("utf-8", errors="replace"))
+                            if safe := turn.redactor.stderr(raw_bytes):
+                                store.append_stderr(harness, session_id, safe)
                             continue
                         if isinstance(frame, dict):
-                            inbox.put(frame)
+                            inbox.put((live, frame))
                 except OSError:
                     pass
                 finally:
@@ -519,6 +515,8 @@ def run_acp_worker(
                 assert child is not None and child.stdin is not None
                 wire = (json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
                 with write_lock:
+                    if payload.get("method") == "session/prompt":
+                        prompt_started.set()
                     child.stdin.write(wire)
                     child.stdin.flush()
 
@@ -552,13 +550,13 @@ def run_acp_worker(
                         },
                     )
 
-            def _handle_server_request(msg: dict[str, Any]) -> None:
+            def _handle_server_request(msg: dict[str, Any], *, live: bool) -> None:
                 nonlocal denied_permissions
                 req_id = msg.get("id")
                 method = str(msg.get("method") or "")
                 params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if method == "session/request_permission":
-                    reply, event = turn.permission(params, permission, cancelled=_is_cancel_requested())
+                    reply, event = turn.permission(params, permission, cancelled=not live or _is_cancel_requested())
                     _send_json({"jsonrpc": "2.0", "id": req_id, "result": reply})
                     if event is not None:
                         decision = event["decision"]
@@ -582,11 +580,8 @@ def run_acp_worker(
                     },
                 })
 
-            def _handle_session_update(params: dict[str, Any]) -> None:
+            def _emit_update(update: dict[str, Any]) -> None:
                 nonlocal last_text_bytes
-                update = turn.update(params)
-                if update is None:
-                    return
                 utype = update["sessionUpdate"]
                 if utype == "agent_message_chunk":
                     text = update["content"]["text"]
@@ -660,24 +655,27 @@ def run_acp_worker(
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError(f"ACP {phase} timed out after {timeout:.1f}s")
                     try:
-                        msg = inbox.get(timeout=0.05)
+                        entry = inbox.get(timeout=0.05)
                     except queue.Empty:
                         continue
-                    if msg is None:
+                    if entry is None:
                         if _is_cancel_requested():
                             raise _AcpCancelledError("ACP adapter exited after session/cancel")
                         raise _AcpEofError(f"ACP adapter closed stdout before answering {phase}")
+                    live, msg = entry
                     if msg.get("__hmux_acp_frame_overflow__"):
                         raise RuntimeError(
                             f"ACP JSON-RPC frame exceeded {msg.get('limit')} byte limit during {phase}"
                         )
                     if "method" in msg and "id" in msg:
-                        _handle_server_request(msg)
+                        _handle_server_request(msg, live=live)
                         continue
                     if "method" in msg:
                         if msg.get("method") == "session/update":
                             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                            _handle_session_update(params)
+                            update = turn.update(params, live=live)
+                            if update is not None:
+                                _emit_update(update)
                         continue
                     if msg.get("id") == req_id:
                         return msg
@@ -701,16 +699,19 @@ def run_acp_worker(
                 if _update_session_if_turn_owned(store, harness, session_id, turn_id, snapshot) is None:
                     raise _AcpCancelledError()
 
-            p_result = turn.execute(
-                _request, cwd=cwd, message=prompt_text, args=acp_spec,
-                publish=_publish, cancelled=_is_cancel_requested,
-            )
-            completion = _prompt_completion(p_result.get("stopReason"))
-            stop_reason = (completion["stopReason"] or "").strip().lower()
-            if stop_reason == "cancelled":
+            try:
+                turn.execute(
+                    _request, cwd=cwd, message=prompt_text, args=acp_spec,
+                    publish=_publish, cancelled=_is_cancel_requested,
+                )
+            finally:
+                for kind, text in turn.redactor.flush().items():
+                    _emit_update({"sessionUpdate": kind, "content": {"text": text}})
+            completion = turn.completion
+            if turn.stop_reason == "cancelled":
                 final_status = "interrupted"
                 final_error = "Session interrupted by user"
-            elif stop_reason == "refusal":
+            elif turn.stop_reason == "refusal":
                 final_status = "permission_denied" if denied_permissions > 0 else "failed"
                 final_error = (
                     "ACP adapter refused tool execution after permission denial"
@@ -1055,7 +1056,10 @@ class AcpDriver(DetachedCliDriver):
             ephemeral=ephemeral,
             extra={
                 "acpAgent": profile["name"],
-                **({"acpCommand": list(profile["command"])} if not profile.get("mcpProfileNames") else {}),
+                # Only persist a complete fallback command when it has no private arguments.
+                **({"acpCommand": list(profile["command"])}
+                   if not profile.get("mcpProfileNames") and (profile["source"] == "builtin" or not profile["args"])
+                   else {}),
                 "acpPermissionPolicy": eff_policy,
                 "acpInitTimeout": init_timeout,
                 "permission": permission,

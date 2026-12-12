@@ -761,3 +761,78 @@ def test_acp_quiet_last_recovers_long_answer(tmp_path, capsys, message):
     output = capsys.readouterr()
     assert len(output.out) == len(expected) + 1
     assert output.out == expected + "\n"
+
+
+async def test_load_response_followed_by_queued_history(tmp_path, monkeypatch):
+    import sys
+    import threading
+    from harness_mux.drivers import acp
+
+    script = tmp_path / "late.py"
+    decisions = tmp_path / "decisions"
+    script.write_text(r'''
+import json, sys
+def send(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+def update(kind, **fields):
+    send(method="session/update", params={"sessionId": "native", "update": {"sessionUpdate": kind, **fields}})
+def ask(i):
+    send(method="session/request_permission", id=i, params={"sessionId": "native", "toolCall": {"kind": "read"},
+         "options": [{"kind": "allow_once", "optionId": "once"}]})
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame.get("method")
+    if method == "initialize":
+        send(id=frame["id"], result={"agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        send(id=frame["id"], result={})
+        update("agent_message_chunk", content={"type": "text", "text": "OLD_DONE\n"})
+        update("tool_call", toolCallId="old-tool")
+        ask(81)
+        update("current_mode_update", currentModeId="queue-fence")
+    elif method == "session/prompt":
+        prompt = frame["id"]
+        ask(82)
+    elif frame["id"] in (81, 82):
+        with open(sys.argv[1], "a") as out:
+            print(json.dumps(frame["result"]["outcome"]), file=out)
+        if frame["id"] == 82:
+            update("agent_message_chunk", content={"type": "text", "text": "fresh"})
+            send(id=prompt, result={"stopReason": "end_turn"})
+''', encoding="utf-8")
+    # Hold the worker after load until the reader has enqueued both the marker and request.
+    queued = threading.Event()
+    read, publish = acp._readline_checked, acp._update_session_if_turn_owned
+
+    def observed_read(*args):
+        raw, overflow = read(*args)
+        if b"queue-fence" in raw:
+            queued.set()
+        return raw, overflow
+
+    def gated_publish(store, harness, sid, tid, patch):
+        if patch.get("acpPhase") == "load":
+            assert queued.wait(timeout=5)
+        return publish(store, harness, sid, tid, patch)
+
+    monkeypatch.setattr(acp, "_readline_checked", observed_read)
+    monkeypatch.setattr(acp, "_update_session_if_turn_owned", gated_publish)
+    reg = DriverRegistry(tmp_path / "state")
+    reg.store.create_session("acp", session_id="s", extra={
+        "activeTurnId": "t", "lastTurnId": "t", "turnCount": 2, "nativeSessionId": "native"})
+    spec = {"sessionId": "s", "turnId": "t", "binary": sys.executable, "cliArgs": [str(script), str(decisions)],
+            "acpSpec": {"permissionPolicy": "auto"}}
+    result = acp.run_acp_worker(reg.store, spec, b"hi", 1, 0)
+    assert result["status"] == "completed" and queued.is_set()
+    readback = await reg.get("acp").read("s")
+    assert readback["session"]["acpModes"]["currentModeId"] == "queue-fence"
+    assert [json.loads(line) for line in decisions.read_text().splitlines()] == [
+        {"outcome": "cancelled"}, {"outcome": "selected", "optionId": "once"}]
+    assert readback["session"]["lastAssistantPreview"] == "fresh"
+    assert "OLD_DONE" not in json.dumps(readback) and "old-tool" not in json.dumps(readback)
+    cursors = CursorStore(tmp_path / "state", tmp_path / "bell")
+    await cursors.anchor_session("watcher", "local:acp:s", node="local", harness="acp", session_id="s",
+                                 last_seq=0, log_generation=readback["logGeneration"])
+    waited = await wait_driver_sessions(reg.store, cursors, [{"harness": "acp", "sessionId": "s"}],
+                                        node_id="local", markers=["OLD_DONE"], consumer="watcher", timeout=0.2)
+    assert waited["status"] == "timeout"

@@ -9,7 +9,7 @@ from typing import Any
 from .. import __version__
 from ..config import ConfigUsageError
 from ..runtime import RuntimeFailure
-from .acp_mcp import McpServers, permission_decision, profile_name
+from .acp_mcp import AcpRedactor, McpServers, permission_decision, profile_name
 from .acp_options import OptionFailure, OptionState, Request, preferences
 from .base import UnsupportedCapabilityError
 from .detached import DETACHED_EFFORTS
@@ -106,7 +106,7 @@ def _strings(data: dict, *keys: str) -> dict:
     return {k: data[k][:256] for k in keys if isinstance(data.get(k), str)}
 
 
-def parse_initialize(result: dict, *, clock=time.time) -> dict:
+def parse_initialize(result: dict, *, clock=time.time, redactor: AcpRedactor | None = None) -> dict:
     """Shared probe and worker parser. Tolerate omitted version as in the original probe."""
     if not isinstance(result, dict) or "error" in result:
         raise RuntimeFailure("Invalid ACP initialize result")
@@ -120,6 +120,8 @@ def parse_initialize(result: dict, *, clock=time.time) -> dict:
     load = caps.get("loadSession") is True
     method = "session/resume" if resume else "session/load" if load else None
     info = result.get("agentInfo")
+    if isinstance(info, dict) and redactor:
+        info = {k: redactor.public(info[k]) for k in ("name", "title", "version") if isinstance(info.get(k), str)}
     public_caps = {"loadSession": load}
     if resume:
         public_caps["sessionCapabilities"] = {"resume": {}}
@@ -129,6 +131,22 @@ def parse_initialize(result: dict, *, clock=time.time) -> dict:
         "singleTurnOnly": method is None,
         "acpRecovery": {"resume": resume, "loadSession": load, "method": method, "observedAt": clock()},
     }
+
+
+def _prompt_completion(raw: Any, redactor: AcpRedactor) -> tuple[str, dict[str, Any]]:
+    """Classify the original wire enum. Only unknown reasons are free text."""
+    reason = raw if isinstance(raw, str) else None
+    key = reason.strip().lower() if reason else ""
+    fields = {"stopReason": reason, "truncated": False}
+    if key in {"max_tokens", "max_turn_requests"}:
+        limit = "token" if key == "max_tokens" else "turn request"
+        fields.update(truncated=True, completionWarning=f"Reached the {limit} limit. The answer may be incomplete.")
+    elif key not in {"end_turn", "cancelled", "refusal"}:
+        problem = "Unknown" if key else "Missing or invalid"
+        fields.update(truncated=None, completionWarning=f"{problem} stop reason. Normal completion is unconfirmed.")
+        fields["stopReason"] = redactor.public(reason)
+        key = ""
+    return key, fields
 
 
 def session_method(native_id: str | None, consumed: bool, handshake: dict) -> str:
@@ -189,9 +207,12 @@ class AcpTurn:
         self.consumed = consumed
         self.clock = clock
         self.mcp = mcp
+        self.redactor = mcp or AcpRedactor()
         self.phase = "initialize"
         self.failed_phase = None
         self.prompt_sent = False
+        self.stop_reason = ""
+        self.completion: dict[str, Any] = {}
         self.handshake = {"acpRecovery": None, "singleTurnOnly": None}
         self.config = OptionState(legacy_set_model=legacy_set_model, clock=clock)
         self.commands = None
@@ -202,21 +223,23 @@ class AcpTurn:
         self.failure = None
 
     def public(self, value: Any) -> Any:
-        return self.mcp.public(value) if self.mcp else value
+        return self.redactor.public(value)
 
     def snapshot(self) -> dict:
         snapshot = self.public({
-            **self.handshake, **self.config.snapshot(),
+            **self.config.snapshot(),
             "acpAvailableCommands": self.commands, "acpPlan": self.plan, "acpTools": list(self.tools.values()),
-            "acpIgnoredUpdates": self.ignored, "acpPhase": self.phase, "acpFailedPhase": self.failed_phase,
+            "acpIgnoredUpdates": self.ignored,
             "promptSent": self.prompt_sent, "acpConfigFailure": self.failure,
         })
+        snapshot.update(self.handshake, acpPhase=self.phase, acpFailedPhase=self.failed_phase)
         # Existing IDs are trusted overlay data. Validate new IDs before accepting them.
         snapshot["nativeSessionId"] = self.native_id
         return snapshot
 
     def permission(self, params: dict, info: dict, *, cancelled: bool) -> tuple[dict, dict | None]:
-        active = self.phase == "prompt" and self.native_id is not None and params.get("sessionId") == self.native_id
+        active = (self.phase == "prompt" and self.prompt_sent and self.native_id is not None
+                  and params.get("sessionId") == self.native_id)
         result, event = permission_decision(info, params, active=active, cancelled=cancelled)
         return result, self.public(event)
 
@@ -233,7 +256,7 @@ class AcpTurn:
         else:
             self.config.observe({"currentModeId": update.get("currentModeId")}, kind)
 
-    def update(self, params: dict) -> dict | None:
+    def update(self, params: dict, *, live: bool = True) -> dict | None:
         """Return only live, projected updates for the existing event/text collector."""
         sid, update = params.get("sessionId"), params.get("update")
         if (self.phase == "terminal" or not isinstance(sid, str) or not sid.strip()
@@ -255,14 +278,15 @@ class AcpTurn:
             else:
                 self.ignored += 1
             return None
-        if self.phase != "prompt":
+        if not live or self.phase != "prompt" or not self.prompt_sent:
             self.ignored += 1
             return None
         if kind in {"agent_message_chunk", "agent_thought_chunk"}:
             text = _extract_content_text(update.get("content"))
             if text:
-                if self.mcp:
-                    text = self.mcp.text_chunk(kind, text)
+                text = self.redactor.text_chunk(kind, text)
+                if not text:
+                    return None
                 return {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
         elif kind in {"tool_call", "tool_call_update"}:
             ident = update.get("toolCallId")
@@ -300,7 +324,8 @@ class AcpTurn:
                 raise ConfigUsageError("ACP MCP profile was not authorized for this turn")
             if message is None and (self.native_id is not None or self.consumed or profile):
                 raise ConfigUsageError("Only a new ACP session without MCP can be probed")
-            self.handshake = parse_initialize(call("initialize", initialize_params()), clock=self.clock)
+            self.handshake = parse_initialize(call("initialize", initialize_params()), clock=self.clock,
+                                              redactor=self.redactor)
             if publish:
                 publish(self.snapshot())
             if message is None:
@@ -336,14 +361,18 @@ class AcpTurn:
             result = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": message}]})
             if not isinstance(result, dict) or "error" in result:
                 raise RuntimeFailure("Invalid ACP prompt result")
-            return self.public({k: result[k] for k in ("stopReason", "truncated", "completionWarning")
-                                if isinstance(result.get(k), (str, bool))})
+            self.stop_reason, self.completion = _prompt_completion(result.get("stopReason"), self.redactor)
+            projected = {k: self.public(result[k]) for k in ("truncated", "completionWarning")
+                         if isinstance(result.get(k), (str, bool))}
+            if self.completion["stopReason"] is not None:
+                projected["stopReason"] = self.completion["stopReason"]
+            return projected
         except Exception as exc:
             self.failed_phase = self.phase
             if isinstance(exc, OptionFailure):
                 self.failure = self.public(exc.details)
                 exc.details = self.failure
-            elif (self.mcp and self.mcp.name and not isinstance(exc, AcpCancelled)
+            elif (not isinstance(exc, AcpCancelled)
                   and self.public(str(exc)) != str(exc)):
                 raise RuntimeFailure(f"ACP {self.phase} failed (adapter details redacted)") from None
             raise
