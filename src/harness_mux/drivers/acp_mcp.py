@@ -182,6 +182,9 @@ def worker_profile(spec: dict, binary: str) -> dict:
         raise ConfigUsageError("MCP adapter unavailable or changed on target") from None
 
 
+_SENSITIVE_KEY = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|CRED|COOKIE|BEARER|PRIVATE|PWD|API", re.I)
+
+
 class AcpRedactor:
     """One credential set for the adapter and its servers, with independent text streams."""
 
@@ -191,14 +194,16 @@ class AcpRedactor:
         self._pattern = None
 
     def protect(self, args: list[str], env: dict[str, str]) -> None:
-        self._sensitive.update(value for value in env.values() if value)
-        for arg in args:
-            if arg:
-                self._sensitive.add(arg)
-                # Also protect a value echoed without its --key= prefix. Padding is data.
-                key, _, value = arg.partition("=")
-                if key and value.strip("="):
-                    self._sensitive.add(value)
+        self._sensitive.update(value for key, value in env.items()
+                               if value and (len(value) >= 8 or _SENSITIVE_KEY.search(key)))
+        for index, arg in enumerate(args):
+            key, sep, value = arg.partition("=")
+            if not _SENSITIVE_KEY.search(key):
+                continue
+            if not sep and key.startswith("-") and index + 1 < len(args):
+                value = args[index + 1]
+            if value:
+                self._sensitive.add(value)
         self._pattern = None
 
     def stderr(self, chunk: bytes) -> bytes:
@@ -236,21 +241,20 @@ class AcpRedactor:
             self._tails[kind] = data[max(cursor, cut):]
         return "".join(parts)
 
-    def flush(self) -> dict[str, str]:
-        return {kind: self.text_chunk(kind, "", final=True) for kind in list(self._tails)}
+    def flush(self, *, interrupted: bool = False) -> dict[str, str]:
+        # Each tail is already a proper prefix of at least one protected value.
+        result = {}
+        for kind in list(self._tails):
+            if interrupted and len(self._tails[kind]) >= 8:
+                self._tails.pop(kind)
+                result[kind] = "<redacted>"
+            else:
+                result[kind] = self.text_chunk(kind, "", final=True)
+        return result
 
-    def public(self, value: Any) -> Any:
-        """Scrub projected output. Only availableValues has adapter-defined keys."""
-        if isinstance(value, dict):
-            result = {k: self.public(v) for k, v in value.items()}
-            if isinstance(result.get("availableValues"), dict):
-                result["availableValues"] = {self.public(k): v for k, v in result["availableValues"].items()}
-            return result
-        if isinstance(value, list):
-            return [self.public(v) for v in value]
-        if isinstance(value, str) and any(secret in value for secret in self._sensitive):
-            return "<redacted>"
-        return value
+    def public(self, value: str) -> str:
+        """Scrub a complete display field before clipping it to a presentation limit."""
+        return "<redacted>" if any(secret in value for secret in self._sensitive) else value
 
 
 class McpServers(AcpRedactor):
@@ -280,7 +284,7 @@ class McpServers(AcpRedactor):
         for server in servers:
             env = server["env"]
             wire.append({**server, "env": [{"name": k, "value": v} for k, v in env.items()]})
-            self.protect([server["command"], *server["args"]], env)
+            self.protect(server["args"], env)
         return wire
 
     def stderr(self, chunk: bytes) -> bytes:

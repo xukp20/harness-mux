@@ -102,8 +102,10 @@ def initialize_params() -> dict:
             "clientInfo": {"name": "harness-mux", "version": __version__}}
 
 
-def _strings(data: dict, *keys: str) -> dict:
-    return {k: data[k][:256] for k in keys if isinstance(data.get(k), str)}
+def _strings(data: dict, *keys: str, redact: Callable[[str], str] = str) -> dict:
+    """Redact complete display strings, leaving protocol enums untouched."""
+    return {k: (data[k] if k in {"kind", "status", "priority"} else redact(data[k]))[:256]
+            for k in keys if isinstance(data.get(k), str)}
 
 
 def parse_initialize(result: dict, *, clock=time.time, redactor: AcpRedactor | None = None) -> dict:
@@ -120,21 +122,21 @@ def parse_initialize(result: dict, *, clock=time.time, redactor: AcpRedactor | N
     load = caps.get("loadSession") is True
     method = "session/resume" if resume else "session/load" if load else None
     info = result.get("agentInfo")
-    if isinstance(info, dict) and redactor:
-        info = {k: redactor.public(info[k]) for k in ("name", "title", "version") if isinstance(info.get(k), str)}
+    if isinstance(info, dict):
+        info = _strings(info, "name", "title", "version", redact=redactor.public if redactor else str)
     public_caps = {"loadSession": load}
     if resume:
         public_caps["sessionCapabilities"] = {"resume": {}}
     return {
         "acpCapabilities": public_caps,
-        "acpAgentInfo": _strings(info, "name", "title", "version") if isinstance(info, dict) else None,
+        "acpAgentInfo": info if isinstance(info, dict) else None,
         "singleTurnOnly": method is None,
         "acpRecovery": {"resume": resume, "loadSession": load, "method": method, "observedAt": clock()},
     }
 
 
-def _prompt_completion(raw: Any, redactor: AcpRedactor) -> tuple[str, dict[str, Any]]:
-    """Classify the original wire enum. Only unknown reasons are free text."""
+def _prompt_completion(raw: Any) -> tuple[str, dict[str, Any]]:
+    """Classify the wire enum while preserving the original stop reason."""
     reason = raw if isinstance(raw, str) else None
     key = reason.strip().lower() if reason else ""
     fields = {"stopReason": reason, "truncated": False}
@@ -144,7 +146,6 @@ def _prompt_completion(raw: Any, redactor: AcpRedactor) -> tuple[str, dict[str, 
     elif key not in {"end_turn", "cancelled", "refusal"}:
         problem = "Unknown" if key else "Missing or invalid"
         fields.update(truncated=None, completionWarning=f"{problem} stop reason. Normal completion is unconfirmed.")
-        fields["stopReason"] = redactor.public(reason)
         key = ""
     return key, fields
 
@@ -214,7 +215,7 @@ class AcpTurn:
         self.stop_reason = ""
         self.completion: dict[str, Any] = {}
         self.handshake = {"acpRecovery": None, "singleTurnOnly": None}
-        self.config = OptionState(legacy_set_model=legacy_set_model, clock=clock)
+        self.config = OptionState(legacy_set_model=legacy_set_model, clock=clock, redact=self.public)
         self.commands = None
         self.tools: dict[str, dict] = {}
         self.plan = None
@@ -222,32 +223,28 @@ class AcpTurn:
         self._pending: dict[tuple[str, str], dict] = {}
         self.failure = None
 
-    def public(self, value: Any) -> Any:
+    def public(self, value: str) -> str:
         return self.redactor.public(value)
 
     def snapshot(self) -> dict:
-        snapshot = self.public({
-            **self.config.snapshot(),
+        return {
+            **self.handshake, **self.config.snapshot(),
+            "acpPhase": self.phase, "acpFailedPhase": self.failed_phase, "nativeSessionId": self.native_id,
             "acpAvailableCommands": self.commands, "acpPlan": self.plan, "acpTools": list(self.tools.values()),
             "acpIgnoredUpdates": self.ignored,
             "promptSent": self.prompt_sent, "acpConfigFailure": self.failure,
-        })
-        snapshot.update(self.handshake, acpPhase=self.phase, acpFailedPhase=self.failed_phase)
-        # Existing IDs are trusted overlay data. Validate new IDs before accepting them.
-        snapshot["nativeSessionId"] = self.native_id
-        return snapshot
+        }
 
     def permission(self, params: dict, info: dict, *, cancelled: bool) -> tuple[dict, dict | None]:
         active = (self.phase == "prompt" and self.prompt_sent and self.native_id is not None
                   and params.get("sessionId") == self.native_id)
-        result, event = permission_decision(info, params, active=active, cancelled=cancelled)
-        return result, self.public(event)
+        return permission_decision(info, params, active=active, cancelled=cancelled)
 
     def _metadata(self, kind: str, update: dict) -> None:
         if kind == "available_commands_update":
             rows = update.get("availableCommands")
             if isinstance(rows, list):
-                self.commands = [_strings(row, "name", "description") for row in rows[:128]
+                self.commands = [_strings(row, "name", "description", redact=self.public) for row in rows[:128]
                                  if isinstance(row, dict) and isinstance(row.get("name"), str)]
         elif kind == "config_option_update":
             if "configOptions" not in update:
@@ -294,10 +291,10 @@ class AcpTurn:
                 if ident not in self.tools and len(self.tools) >= 128:
                     self.tools.pop(next(iter(self.tools)))
                 tool = self.tools.setdefault(ident, {"toolCallId": ident})
-                tool.update(_strings(update, "title", "kind", "status"))
-                return self.public({"sessionUpdate": kind, **tool})
+                tool.update(_strings(update, "title", "kind", "status", redact=self.public))
+                return {"sessionUpdate": kind, **tool}
         elif kind == "plan" and isinstance(update.get("entries"), list):
-            self.plan = [_strings(row, "content", "priority", "status") for row in update["entries"][:128]
+            self.plan = [_strings(row, "content", "priority", "status", redact=self.public) for row in update["entries"][:128]
                          if isinstance(row, dict)]
             return None
         self.ignored += 1
@@ -341,8 +338,6 @@ class AcpTurn:
             sid = result.get("sessionId", self.native_id)
             if not isinstance(sid, str) or not sid.strip() or (self.native_id is not None and sid != self.native_id):
                 raise RuntimeFailure(f"Invalid ACP {method} sessionId")
-            if self.native_id is None and self.public(sid) != sid:
-                raise RuntimeFailure("ACP returned sensitive data in sessionId")
             self.native_id = sid
             for (pending_id, kind), update in self._pending.items():
                 if pending_id == sid:
@@ -361,8 +356,9 @@ class AcpTurn:
             result = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": message}]})
             if not isinstance(result, dict) or "error" in result:
                 raise RuntimeFailure("Invalid ACP prompt result")
-            self.stop_reason, self.completion = _prompt_completion(result.get("stopReason"), self.redactor)
-            projected = {k: self.public(result[k]) for k in ("truncated", "completionWarning")
+            self.stop_reason, self.completion = _prompt_completion(result.get("stopReason"))
+            projected = {k: self.public(result[k]) if isinstance(result[k], str) else result[k]
+                         for k in ("truncated", "completionWarning")
                          if isinstance(result.get(k), (str, bool))}
             if self.completion["stopReason"] is not None:
                 projected["stopReason"] = self.completion["stopReason"]
@@ -370,8 +366,7 @@ class AcpTurn:
         except Exception as exc:
             self.failed_phase = self.phase
             if isinstance(exc, OptionFailure):
-                self.failure = self.public(exc.details)
-                exc.details = self.failure
+                self.failure = exc.details
             elif (not isinstance(exc, AcpCancelled)
                   and self.public(str(exc)) != str(exc)):
                 raise RuntimeFailure(f"ACP {self.phase} failed (adapter details redacted)") from None

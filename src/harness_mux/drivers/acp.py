@@ -705,7 +705,7 @@ def run_acp_worker(
                     publish=_publish, cancelled=_is_cancel_requested,
                 )
             finally:
-                for kind, text in turn.redactor.flush().items():
+                for kind, text in turn.redactor.flush(interrupted=turn.failed_phase is not None).items():
                     _emit_update({"sessionUpdate": kind, "content": {"text": text}})
             completion = turn.completion
             if turn.stop_reason == "cancelled":

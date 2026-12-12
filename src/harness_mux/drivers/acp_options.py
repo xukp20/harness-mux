@@ -29,11 +29,11 @@ def _token(value: Any) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable() and bool(value.strip())
 
 
-def _labels(item: dict) -> dict:
-    return {k: item[k][:256] for k in ("name", "description") if isinstance(item.get(k), str)}
+def _labels(item: dict, redact: Callable[[str], str]) -> dict:
+    return {k: redact(item[k])[:256] for k in ("name", "description") if isinstance(item.get(k), str)}
 
 
-def _choices(items: Any, *, grouped: bool = False) -> list[dict]:
+def _choices(items: Any, redact: Callable[[str], str], *, grouped: bool = False) -> list[dict]:
     if not isinstance(items, list):
         return []
     result = []
@@ -41,14 +41,14 @@ def _choices(items: Any, *, grouped: bool = False) -> list[dict]:
         if not isinstance(item, dict):
             continue
         if not grouped and _token(item.get("group")):
-            result.append({"group": item["group"], **_labels(item),
-                           "options": _choices(item.get("options"), grouped=True)})
+            result.append({"group": item["group"], **_labels(item, redact),
+                           "options": _choices(item.get("options"), redact, grouped=True)})
         elif _token(item.get("value")):
-            result.append({"value": item["value"], **_labels(item)})
+            result.append({"value": item["value"], **_labels(item, redact)})
     return result
 
 
-def parse_config_options(items: Any) -> list[dict]:
+def parse_config_options(items: Any, *, redact: Callable[[str], str] = str) -> list[dict]:
     """Project a complete list, preserving display order and group boundaries."""
     if not isinstance(items, list):
         raise RuntimeFailure("Invalid ACP configOptions list")
@@ -56,13 +56,13 @@ def parse_config_options(items: Any) -> list[dict]:
     for item in items:
         if not isinstance(item, dict) or not _token(item.get("id")):
             continue
-        option = {"id": item["id"], **_labels(item)}
+        option = {"id": item["id"], **_labels(item, redact)}
         for key in ("category", "type"):
             if _token(item.get(key)):
                 option[key] = item[key]
         current = item.get("currentValue")
         if option.get("type") == "select":
-            option["options"] = _choices(item.get("options"))
+            option["options"] = _choices(item.get("options"), redact)
             if _token(current):
                 option["currentValue"] = current
         elif option.get("type") == "boolean" and isinstance(current, bool):
@@ -87,7 +87,8 @@ class OptionFailure(RuntimeFailure):
 class OptionState:
     """Own the newest list in wire order, including notifications during a setter."""
 
-    def __init__(self, *, legacy_set_model: bool = False, clock=time.time):
+    def __init__(self, *, legacy_set_model: bool = False, clock=time.time, redact: Callable[[str], str] = str):
+        self.redact = redact
         self.legacy_set_model = legacy_set_model is True
         self.clock = clock
         self.options: list[dict] | None = None
@@ -99,7 +100,7 @@ class OptionState:
 
     def observe(self, result: dict, source: str) -> None:
         if "configOptions" in result:
-            self.options = parse_config_options(result["configOptions"])
+            self.options = parse_config_options(result["configOptions"], redact=self.redact)
             self.source = source
             self.observed_at = self.clock()
         for key, field in (("modes", "Mode"), ("models", "Model")):
@@ -110,7 +111,7 @@ class OptionState:
             rows = data.get(available)
             state = {}
             if isinstance(rows, list):
-                state[available] = [{ident: row[ident], **_labels(row)} for row in rows
+                state[available] = [{ident: row[ident], **_labels(row, self.redact)} for row in rows
                                     if isinstance(row, dict) and _token(row.get(ident))]
             if _token(data.get(current)):
                 state[current] = data[current]

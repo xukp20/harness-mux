@@ -17,6 +17,7 @@ import uuid
 
 from ..config import CANONICAL_HARNESSES, ConfigUsageError, normalize_harness_name
 from ..state import FileLock, atomic_json, key, private_dir, read_json
+from .acp_profiles import BUILTIN_ACP_PROFILES
 from .base import ACTIVE_SESSION_STATUSES, DriverDeliveryUnknownError
 
 SESSION_SCHEMA_VERSION = 1
@@ -319,6 +320,17 @@ class SessionOverlayStore:
             return cleaned
         return data
 
+    @staticmethod
+    def public_session(record: dict[str, Any]) -> dict[str, Any]:
+        """Keep legacy adapter arguments available only to internal session recovery."""
+        if "acpCommand" not in record:
+            return record
+        command = record["acpCommand"]
+        builtin = BUILTIN_ACP_PROFILES.get(str(record.get("acpAgent")))
+        if builtin and command == builtin["command"]:
+            return record
+        return {**record, "acpCommand": command[:1] if isinstance(command, list) else []}
+
     def read_session(self, harness: str, session_id: str) -> dict[str, Any] | None:
         canonical = normalize_harness_name(harness)
         sid = validate_session_id(session_id)
@@ -373,7 +385,7 @@ class SessionOverlayStore:
                     continue
                 if name and name.casefold() not in (rec.get("title") or "").casefold():
                     continue
-                rows.append(rec)
+                rows.append(self.public_session(rec))
         rows.sort(key=lambda r: float(r.get("updatedAt") or 0.0), reverse=True)
         return rows
 

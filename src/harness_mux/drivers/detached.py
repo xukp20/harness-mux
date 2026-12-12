@@ -626,14 +626,14 @@ class DetachedCliDriver:
         for row in rows:
             fresh = reconcile_session_liveness(self.store, self.name, row["sessionId"])
             if fresh is not None:
-                reconciled.append(fresh)
+                reconciled.append(self.store.public_session(fresh))
         return reconciled
 
     async def status(self, session_id: str) -> dict[str, Any]:
         rec = reconcile_session_liveness(self.store, self.name, session_id)
         if rec is None:
             raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{self.name}'")
-        return rec
+        return self.store.public_session(rec)
 
     async def read(
         self,
@@ -692,7 +692,7 @@ class DetachedCliDriver:
                         fh.seek(size - 4096)
                     stderr_tail = fh.read(4096).decode("utf-8", errors="replace")
         return {
-            "session": rec,
+            "session": self.store.public_session(rec),
             "lastSeq": high_seq,
             "logGeneration": gen,
             "nextCursor": next_cursor,

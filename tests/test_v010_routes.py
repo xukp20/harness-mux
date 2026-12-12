@@ -150,11 +150,12 @@ for line in sys.stdin:
         if params["mcpServers"]:
             server, = params["mcpServers"]
             secret = server["env"][0]["value"]
-            arg = server["args"][0]
+            arg = server["args"][0].split("=", 1)[1]
             print(secret, file=sys.stderr, flush=True)
             print(arg, flush=True)
-            update("available_commands_update", availableCommands=[{"name": "help", "description": secret}])
-            update("current_mode_update", currentModeId=arg)
+            update("available_commands_update", availableCommands=[
+                {"name": "help", "description": secret}, {"name": "docs", "description": arg}])
+            update("current_mode_update", currentModeId="plan")
         result = {"sessionId": "native", "configOptions": options}
     elif method == "session/set_config_option":
         item = next(o for o in options if o["id"] == params["configId"])
@@ -175,7 +176,7 @@ for line in sys.stdin:
     state = tmp_path / "state"
     profile = {"command": [sys.executable, str(script), str(trace)],
                "mcpProfiles": {"docs": [{"name": "index", "command": sys.executable,
-                                         "args": ["ARG_SENTINEL"], "env": {"TOKEN": "ENV_SENTINEL"}}]}}
+                                         "args": ["--token=ARG_SENTINEL"], "env": {"TOKEN": "ENV_SENTINEL"}}]}}
     path.write_text(json.dumps({"stateDir": str(state), "drivers": {"acp": {"profiles": {"demo": profile}}}}))
     monkeypatch.setenv("HMUX_CONFIG_FILE", str(path))
     monkeypatch.delenv("HMUX_STATE_DIR", raising=False)
@@ -235,7 +236,8 @@ async def test_bare_session_options_resume_mcp_and_receipts(adapter, monkeypatch
                                                        "args": {"sessionId": sid, "harness": "acp"}}))
     assert outputs[-3]["permission"]["source"] == "session"
     assert outputs[-3]["acpConfigOptions"][-1]["currentValue"] is False
-    assert outputs[-3]["acpAvailableCommands"][0]["name"] == "help"
+    assert outputs[-3]["acpAvailableCommands"] == [
+        {"name": "help", "description": "<redacted>"}, {"name": "docs", "description": "<redacted>"}]
     assert specs[0]["acpSpec"]["mcpProfile"] == "docs"
     assert specs[0]["cliArgs"] == [] and specs[0]["envOverrides"] == {}
     public = json.dumps([outputs, specs]).encode() + b"".join(p.read_bytes() for p in state.rglob("*") if p.is_file())

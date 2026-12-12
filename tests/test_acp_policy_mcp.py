@@ -125,7 +125,7 @@ def test_only_wire_contains_secrets(method, caplog, capsys):
             assert params["mcpServers"] == [{**SERVER, "env": [{"name": "API_TOKEN", "value": SECRET}]}]
             turn.update({"sessionId": "s", "update": {"sessionUpdate": "available_commands_update",
                                                      "availableCommands": [{"name": "list", "description": SECRET}]}})
-            return {"sessionId": "s", "configOptions": [{"id": ARG, "description": SECRET, "_meta": SECRET}]}
+            return {"sessionId": "s", "configOptions": [{"id": "choice", "name": ARG, "description": SECRET, "_meta": SECRET}]}
         assert op == "session/prompt" and "mcpServers" not in params
         public.append(turn.update({"sessionId": "s", "update": {
             "sessionUpdate": "tool_call", "toolCallId": "id", "title": ARG, "_meta": SECRET}}))
@@ -234,7 +234,7 @@ def test_stream_redaction_at_every_cut_and_interleaved_flush():
     token = "QUJDREVGR0hJSg=="
     for cut in range(1, len(token)):
         redactor = AcpRedactor()
-        redactor.protect(["--key=" + token, "shared", "shared-prefix"], {"TOKEN": token})
+        redactor.protect(["--key=" + token, "--secret", "shared", "--auth=shared-prefix"], {"TOKEN": token})
         assert redactor.text_chunk("message", "safe " + token[:cut]) == "safe "
         assert redactor.text_chunk("thought", "shared") == ""
         assert redactor.text_chunk("message", token[cut:] + " Q") == "<redacted> "
@@ -253,8 +253,9 @@ def echo_adapter(tmp_path):
 import json, os, sys
 def send(**frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+sid = "acp-session-123" if "acp" in sys.argv else "native"
 def text(value):
-    send(method="session/update", params={"sessionId": "native", "update": {
+    send(method="session/update", params={"sessionId": sid, "update": {
          "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}})
 for line in sys.stdin:
     request = json.loads(line)
@@ -265,19 +266,25 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentInfo": {"name": os.environ["AUTH"], "title": sys.argv[1].split("=", 1)[1]}}
     elif method == "session/new":
         servers = params["mcpServers"]
-        result = {"sessionId": "native"}
+        result = {"sessionId": sid}
     elif method == "session/prompt":
+        assert params["sessionId"] == sid
         case = params["prompt"][0]["text"]
         if case == "split":
             token = servers[0]["env"][0]["value"]
             text("before " + token[:-2])
             text(token[-2:] + " after A")
+        elif case == "eof":
+            text("safe " + servers[0]["env"][0]["value"][:-2])
+            sys.exit(1)
+        elif case == "ordinary":
+            text("acp " + os.environ["NO_COLOR"] + " us max")
         elif case == "adapter":
             text(os.environ["AUTH"])
             text(sys.argv[1].split("=", 1)[1])
         else:
             text("ok")
-        result = {"stopReason": "end_turn" if case in ("split", "adapter") else case}
+        result = {"stopReason": "end_turn" if case in ("split", "adapter", "ordinary") else case}
     send(id=request["id"], result=result)
 ''', encoding="utf-8")
     profile = {"command": [sys.executable, str(script), "--token=ARG_PRIVATE_427"],
@@ -331,5 +338,119 @@ async def test_short_mcp_values_do_not_change_protocol_outcome(echo_adapter, rea
     receipt = json.loads(driver.store.receipt_path("stop-case").read_text())["result"]
     for item in (result, receipt):
         assert item["status"] == status and item["truncated"] is truncated
-        assert item["stopReason"] == (reason if truncated is not None else "<redacted>")
+        assert item["stopReason"] == reason
         assert bool(item.get("completionWarning")) is (truncated is not False)
+
+
+async def test_ordinary_argv_and_no_color_allow_native_id_and_prompt(echo_adapter):
+    driver, _ = echo_adapter
+    profile = driver.driver_config["profiles"]["demo"]
+    profile["env"].update(NO_COLOR="1", REGION="us", LEVEL="max")
+    profile["command"].extend(["acp", "--acp", "--stdio", "exec", "--output-format", "acp"])
+    result = await driver.create(agent="demo", message="ordinary", wait=True)
+    assert result["status"] == "completed"
+    assert result["nativeSessionId"] == "acp-session-123"
+    assert result["lastAssistantPreview"] == "acp 1 us max"
+
+
+def test_only_sensitive_flags_and_long_or_sensitive_env_are_protected():
+    redactor = AcpRedactor()
+    redactor.protect(["acp", "--stdio", "--output-format", "long-format", "--color=blue",
+                      "--api-key=vk", "--password", "vp", "AUTH=va", "--secret", "vs"],
+                     {"NO_COLOR": "1", "REGION": "us", "LEVEL": "max", "OTHER": "12345678",
+                      "auth_cookie": "vc", "ordinary": "1234567"})
+    ordinary = "acp --stdio --output-format long-format --color=blue 1 us max 1234567 --api-key --password"
+    assert redactor.public(ordinary) == ordinary
+    for secret in ("vk", "vp", "va", "vs", "vc", "12345678"):
+        assert redactor.public(secret) == "<redacted>"
+
+
+def test_protocol_identifiers_preserved_and_labels_scrubbed_before_clipping():
+    token = "QUJDREVGR0hJSg=="
+    label = "z" * (256 - len(token) + 2) + token
+    turn = AcpTurn()
+    turn.redactor.protect([], {"TOKEN": token, "API_KEY": "id"})
+    sid = "id-session"
+
+    def update(kind, **fields):
+        return turn.update({"sessionId": sid, "update": {"sessionUpdate": kind, **fields}})
+
+    def request(method, params):
+        if method == "initialize":
+            return {"agentInfo": {"title": label}}
+        if method == "session/new":
+            return {"sessionId": sid, "configOptions": [
+                {"id": "id-config", "name": label, "category": "mode", "type": "select",
+                 "options": [{"group": "id-group", "description": label,
+                              "options": [{"value": "id-choice", "name": label}]}]}]}
+        assert params["sessionId"] == sid
+        if method == "session/set_config_option":
+            assert (params["configId"], params["value"]) == ("id-config", "id-choice")
+            return {"configOptions": [dict(turn.config.options[0], currentValue="id-choice")]}
+        assert method == "session/prompt"
+        update("available_commands_update", availableCommands=[{"name": "help", "description": label}])
+        update("plan", entries=[{"content": label}])
+        tool = update("tool_call", toolCallId="id-tool", title=label)
+        assert tool["title"] == "<redacted>" and tool["toolCallId"] == "id-tool"
+        return {"stopReason": "id-reason"}
+
+    turn.execute(request, cwd="/", args={"acpMode": "id-choice"}, message="go")
+    snap = turn.snapshot()
+    assert snap["nativeSessionId"] == sid and turn.completion["stopReason"] == "id-reason"
+    assert snap["acpTools"] == [{"toolCallId": "id-tool", "title": "<redacted>"}]
+    option = snap["acpConfigOptions"][0]
+    assert option["id"] == "id-config" and option["currentValue"] == "id-choice"
+    assert option["options"] == [{"group": "id-group", "description": "<redacted>",
+                                  "options": [{"value": "id-choice", "name": "<redacted>"}]}]
+    assert token[:-2] not in json.dumps(snap)
+
+
+def test_flush_only_hides_long_prefix_on_interruption():
+    redactor = AcpRedactor()
+    redactor.protect([], {"TOKEN": "123456789"})
+    for interrupted in (False, True):
+        assert redactor.text_chunk("message", "safe 12345678") == "safe "
+        assert redactor.text_chunk("thought", "1234567") == ""
+        assert redactor.flush(interrupted=interrupted) == {
+            "message": "<redacted>" if interrupted else "12345678", "thought": "1234567"}
+        assert redactor.flush() == {}
+
+
+async def test_abnormal_eof_masks_buffered_credential_prefix(echo_adapter):
+    driver, kwargs = echo_adapter
+    result = await driver.create(**kwargs, message="eof", wait=True)
+    record = await driver.read(result["sessionId"])
+    assert result["status"] == "failed"
+    assert "QUJDREVGR0hJSg" not in json.dumps([record, result])
+    assert record["session"]["lastAssistantPreview"] == "safe <redacted>"
+
+
+async def test_legacy_command_private_only_even_after_reconcile(tmp_path):
+    from harness_mux.drivers import DriverRegistry
+
+    driver = DriverRegistry(tmp_path / "state").get("acp")
+    script = tmp_path / "legacy.py"
+    script.write_text("""
+import json, sys
+assert sys.argv[1:] == ["--token=OLD_PRIVATE_591", "--auth", "OLD_PRIVATE_427"]
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame["method"]
+    if method == "initialize":
+        result = {"agentCapabilities": {"loadSession": True}}
+    else:
+        assert method in ("session/load", "session/prompt") and frame["params"]["sessionId"] == "original"
+        result = {"stopReason": "end_turn"} if method == "session/prompt" else {}
+    print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+""", encoding="utf-8")
+    command = [sys.executable, str(script), "--token=OLD_PRIVATE_591", "--auth", "OLD_PRIVATE_427"]
+    driver.store.create_session("acp", session_id="old", extra={
+        "acpAgent": "old-profile", "nativeSessionId": "original", "turnCount": 1, "acpCommand": command})
+    outputs = [await driver.status("old"), await driver.list_sessions(), await driver.read("old"),
+               await driver.read("old", read_only=True), driver.store.list_sessions()]
+    assert "OLD_PRIVATE" not in json.dumps(outputs)
+    assert outputs[0]["acpCommand"] == [sys.executable]
+    resumed = await driver.send("old", "hello", wait=True)
+    assert resumed["status"] == "completed" and resumed["nativeSessionId"] == "original"
+    assert "OLD_PRIVATE" not in json.dumps([resumed, await driver.read("old")])
+    assert driver.store.read_session("acp", "old")["acpCommand"] == command
