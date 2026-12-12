@@ -340,3 +340,44 @@ async def test_live_event_tracks_active_to_unloaded_idle(monkeypatch, args):
                               state_dir=args["stateDir"], bus_dir=args["busDir"])
     assert await asyncio.wait_for(ui.run(options, node_arg="local"), 2) == 0
     assert [event["kind"] for event in events] == ["completed"]
+
+
+@pytest.mark.parametrize("cause", ["budget", "read_failure"])
+async def test_terminal_baseline_survives_missing_turns(monkeypatch, args, cause):
+    from harness_mux.snapshot_events import EventStream
+
+    idle = [f"idle-{i}" for i in range(16 if cause == "budget" else 1)]
+    busy = [f"busy-{i}" for i in range(16)] if cause == "budget" else []
+
+    class Threads(NativeThread):
+        async def request(self, method, params):
+            if method == "thread/list":
+                return {"data": []}
+            if method == "thread/loaded/list":
+                return {"data": idle + busy if refresh == 2 else idle}
+            sid = params["threadId"]
+            if method == "thread/read":
+                state = "active" if sid in busy else "idle"
+                return {"thread": {"id": sid, "status": {"type": state}}}
+            assert method == "thread/turns/list" and params["limit"] == 1
+            if refresh == 2 and cause == "read_failure":
+                raise TimeoutError
+            tid = "new" if refresh == 4 and sid == idle[0] else "original"
+            return {"data": [{"id": tid, "status": "inProgress" if sid in busy else "completed"}]}
+
+    native_endpoints(monkeypatch, Threads())
+    stream = EventStream(clock=lambda: refresh * 10)
+    for refresh in range(1, 6):
+        data = await snapshot.handle_rpc("snapshot.get", dict(args, harness="codex", limit=32))
+        stream.feed(dict(data, routeNode="lab", refresh=refresh))
+        if refresh == 2:
+            assert "incompleteCoverage" in data["warnings"]
+            assert len(data["sessions"]) == len(idle) + len(busy)
+            assert all(r["turnId"] is None and r["turnStatus"] is None
+                       for r in data["sessions"] if r["sessionId"] in idle)
+            assert all((r["turnId"], r["turnStatus"]) == ("original", "completed")
+                       for r in stream.frames["lab"]["sessions"] if r["sessionId"] in idle)
+        if refresh == 4:
+            assert list(stream.pending) == [("lab", "codex", idle[0])]
+            assert (await stream.get())["kind"] == "completed"
+        assert not stream.pending and not stream.lost

@@ -76,6 +76,7 @@ class EventStream:
         self.frames = {}
         self.pending = OrderedDict()
         self.seen = OrderedDict()
+        self.terminals = set()
         self.ready = asyncio.Event()
         self.capacity, self.cooldown, self.clock = capacity, cooldown, clock
         self.lost = None
@@ -85,9 +86,10 @@ class EventStream:
         old = self.frames.get(node)
         if old and frame.get("refresh", 0) and old.get("refresh", 0) >= frame["refresh"]:
             return
-        self.frames[node] = frame
         now = self.clock()
         for target, turn, event in _transitions(old, frame):
+            if turn and (target, turn[0], event["kind"]) in self.terminals:
+                continue
             identity = target, turn, event["kind"]
             if now - self.seen.get(identity, -float("inf")) < self.cooldown:
                 continue
@@ -100,6 +102,24 @@ class EventStream:
                 self.lost = _event({**frame, "routeNode": dropped["node"]}, dropped["harness"], None, "gap")
             self.pending[target] = event
             self.ready.set()
+
+        # Keep missing evidence out of the public snapshot. Only the next
+        # comparison inherits the last complete turn from the same session.
+        previous = {(r["harness"], r["sessionId"]): r for r in (old or {}).get("sessions", [])}
+        baseline = []
+        for row in frame.get("sessions", []):
+            session = row["harness"], row["sessionId"]
+            if row.get("turnId") and row.get("turnStatus"):
+                kind = _kind(row)
+                if kind in ("completed", "failed"):
+                    # Include silent first observations. Terminal deduplication
+                    # must outlive the cooldown for transient attention events.
+                    self.terminals.add(((node, *session), row["turnId"], kind))
+            elif session in previous:
+                prior = previous[session]
+                row = {**row, "turnId": prior.get("turnId"), "turnStatus": prior.get("turnStatus")}
+            baseline.append(row)
+        self.frames[node] = {**frame, "sessions": baseline}
 
     async def get(self):
         await self.ready.wait()

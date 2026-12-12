@@ -229,3 +229,16 @@ async def test_cooldown_does_not_hide_a_different_turn():
     stream.feed(frame(3, "completed", turnId="different"))
     assert stream.pending
     assert (await stream.get())["eventId"] != first["eventId"]
+
+
+@pytest.mark.parametrize("kind", ["completed", "failed"])
+async def test_notified_terminal_stays_silent_after_cooldown(kind):
+    stream = EventStream(cooldown=0)
+    stream.feed(frame(1, "inProgress"))
+    stream.feed(frame(2, kind))
+    assert (await stream.get())["kind"] == kind
+    stream.feed(frame(3, "inProgress", turnId="another"))
+    stream.feed(frame(4, kind, requestId="different-request"))
+    assert not stream.pending
+    stream.feed(frame(5, kind, turnId="another"))
+    assert list(stream.pending) == [("lab", "pi", "long-session-SECRET")]
