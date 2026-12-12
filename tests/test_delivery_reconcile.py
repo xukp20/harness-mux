@@ -123,7 +123,7 @@ async def test_real_mutation_lock_and_receipt_survive_disconnect(tmp_path, lost)
         return await codex_queue.add(c, ROW, "private message", "R")
 
     async def send():
-        return await tasks.mutate("R", description, submit)
+        return await tasks.mutate("R", description, submit, receipt_meta=META)
 
     results = await asyncio.gather(send(), send(), return_exceptions=True)
     assert len(calls) == (0 if lost == "before" else 1)
@@ -131,14 +131,13 @@ async def test_real_mutation_lock_and_receipt_survive_disconnect(tmp_path, lost)
         # Ignore the first success as if the SSH response never arrived.
         assert sum(bool(x.get("reusedReceipt")) for x in results) == 1
     else:
-        assert all(isinstance(x, (TransportError, RuntimeFailure)) for x in results)
+        assert all(isinstance(x, TransportError) for x in results)
     with pytest.raises(RuntimeFailure, match="different"):
         await tasks.mutate("R", {**description, "body": "another"}, submit)
     assert len(calls) <= 1
     record = read_json(path)
     assert record["state"] == ("succeeded" if lost == "ssh" else "uncertain")
-    # v0.9.1 does not persist deliveryMeta yet. Supply the planned shape to the pure function.
-    record["deliveryMeta"] = META
+    assert record["deliveryMeta"] == META and "private message" not in str(record)
     result = delivery.reconcile(record, [page(ITEM) if calls else page()], [], OBS)
     assert result["state"] == ("queued" if calls else "unknown")
     if calls:

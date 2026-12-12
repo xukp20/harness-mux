@@ -1,7 +1,11 @@
-"""Read-only delivery evidence. No retries, receipt updates, clocks or network I/O."""
+"""Send receipt creation and pure, read-only reconciliation of delivery evidence."""
 from __future__ import annotations
 
-from .codex_queue import input_digest, nonempty
+import shlex
+import uuid
+
+from .codex_queue import input_digest, nonempty, validate_send_options
+from .config import ConfigUsageError
 from .transport import TransportError
 
 
@@ -11,6 +15,56 @@ def receipt_meta(row, send_id, message, *, mode="queue"):
 
     return {"v": 1, "threadId": row["id"], "provider": row["modelProvider"], "mode": mode,
             "clientUserMessageId": send_id, "inputDigest": input_digest(text_input(message))}
+
+
+def unknown_delivery(request_id, thread_id, node, *, management=False):
+    command = ["hmux", "--node", node, "queue", "list" if management else "check",
+               "--thread", thread_id or "<full-thread-id>"]
+    if not management:
+        command.extend(["--request-id", request_id])
+    return {"status": "delivery_unknown", "retryable": False, "requestId": request_id,
+            "threadId": thread_id, "node": node, "recoveryHint": shlex.join(command)}
+
+
+async def send_with_receipt(tasks, row, message, *, request_id, mode, model, effort, service_tier,
+                            service_tier_for_turn=None, consumer=None, local=False):
+    """Share the write boundary without changing historical local and RPC fingerprints."""
+    validate_send_options(mode=mode, message=message, service_tier_for_turn=service_tier_for_turn,
+                          service_tier=service_tier, model=model, effort=effort)
+    protected = mode == "queue" or service_tier_for_turn is not None
+    description = {"command": "send", "thread": row["id"], "body": message, "mode": mode,
+                   "model": model, "effort": effort}
+    if service_tier is not None:
+        description["service_tier" if local else "serviceTier"] = service_tier
+    kwargs = {}
+    if service_tier_for_turn is not None:
+        description["service_tier_for_turn" if local else "serviceTierForTurn"] = service_tier_for_turn
+        kwargs["service_tier_for_turn"] = service_tier_for_turn
+    if consumer is not None:
+        kwargs["consumer"] = consumer
+
+    async def deliver():
+        return await tasks.send(row, message, mode=mode, model=model, effort=effort,
+                                service_tier=service_tier, message_id=request_id, **kwargs)
+
+    if not protected:
+        return await tasks.mutate(request_id, description, deliver) if request_id else await deliver()
+    if request_id is None:
+        request_id = str(uuid.uuid4())
+    elif not nonempty(request_id):
+        raise ConfigUsageError("Protected sends require a nonempty request ID")
+    meta = receipt_meta(row, request_id, message, mode=mode)
+    try:
+        result = await tasks.mutate(request_id, description, deliver, receipt_meta=meta)
+    except (TransportError, OSError):
+        result = {"status": "delivery_unknown"}
+    if (mode == "queue" and result.get("reusedReceipt") and "queueReceipt" in result
+            and "transport" not in result):
+        # Pre-v0.10 receipts came from the CLI. Annotate the replay without rewriting it.
+        result.update(transport="legacy-cli", correlation="unavailable")
+    if result.get("status") == "delivery_unknown":
+        result.update(unknown_delivery(request_id, row["id"], tasks.runtime.node_id))
+    return result
 
 
 def reconcile(receipt, queue_pages, turns, observations):

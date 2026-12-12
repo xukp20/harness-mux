@@ -2,7 +2,7 @@
 
 [简体中文](zh-CN/codex-queue.md)
 
-These examples describe the v0.10 command contract. The standalone modules need the shared CLI, RPC, transport and receipt wiring before use.
+Use an explicit Codex target such as `--thread T`, `--session codex:T` or `--session lab-a:codex:T`. A bare `--session T` needs `--harness codex` for these operations.
 
 ## Send and check
 
@@ -49,12 +49,12 @@ hmux send --thread T --mode start --service-tier-for-turn fast --message "Review
 hmux send --thread T --mode start --service-tier-for-turn default --message "Use standard speed"
 ```
 
-Use explicit Codex start on an idle thread. Omit the option to inherit the persistent tier. A custom nonblank tier is passed through. Do not combine it with `--service-tier`, followup, steer or queue. The trusted connection must identify the verified 0.177.3 build. A request records `requestedServiceTierForTurn` without claiming an effective speed. A concurrent start can merge into an existing turn. Check delivery if the result is unconfirmed.
+Use explicit Codex start on an idle thread. Omit the option to inherit the persistent tier. A custom nonblank tier is passed through. Do not combine it with `--service-tier`, followup, steer or queue. The current server handshake must identify an unambiguous Codex release at least 0.177.0. A request records `requestedServiceTierForTurn` without claiming an effective speed. A concurrent start can merge into an existing turn. Check delivery if the result is unconfirmed.
 
-## Integration points
+## Remote compatibility
 
-- Register `queue_cli.add_parser`, dispatch `queue_cli.run` and route only `queue_cli.OPS` to `handle_rpc`. Pass the envelope request ID, sender and external flag separately. Inject existing-endpoint Tasks for reads.
-- Generate the send ID once before `Tasks.mutate`. Store `delivery.receipt_meta` as `deliveryMeta` with the first pending write. Preserve existing fingerprint bytes and protect uncertain receipts from collection. Invoke `codex_queue.add` inside the locked operation with the same ID, selected connection and optional legacy callback.
-- Register `add_turn_tier_argument` only on send. Run `validate_send_options` on both sides and use `protected_send_op` after ping. Include explicit tier values in fingerprints. Store only `server_build(initialize, trusted=...)` on the actual RPC connection as `server_build`. Inside the operation check `require_turn_support` before resume, merge `turn_start_fields` only into turn/start and `turn_result_fields` into its receipt. Leave persistent settings and initial records untouched.
+Queue sends and single-turn overrides use `v1.strict` after a capability check. Normal sends keep the existing protocol. A superseded or missing capability stops the request. A lost acknowledgement returns exit 7 with the request ID and a read-only recovery command. Pending and uncertain receipts survive routine cleanup.
+
+List and check use existing trusted endpoints only. Proxy-only connections, including Windows proxy mode, cannot provide this read path. An unavailable endpoint leaves delivery unconfirmed.
 
 Protocol references for Codex 0.177.3 include the [native queue types](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/thread.rs) and [turn/start parameters](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/turn.rs).

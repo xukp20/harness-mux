@@ -117,6 +117,7 @@ DRIVER_SESSION_COMMANDS = frozenset({
 })
 
 CODEX_ONLY_COMMANDS = frozenset({
+    "queue",
     "server",
     "resume",
     "find",

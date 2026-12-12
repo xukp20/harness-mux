@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 
+from . import codex_queue
 from .config import ConfigUsageError
 from .inbox import CursorStore, InboxDoorbell, InboxStore, InboxUsageError, match_markers, validate_name
 from .mail import MailStore
@@ -710,16 +711,26 @@ class Tasks:
                 consumer, thread_id, baseline_turn_id=baseline, acked_state=acked,
             )
 
-    async def send(self, row, message, *, mode="followup", model=None, effort=None, service_tier=None, message_id=None, consumer=None):
+    async def send(self, row, message, *, mode="followup", model=None, effort=None, service_tier=None,
+                   service_tier_for_turn=None, message_id=None, consumer=None):
         validate_send_mode(mode, model=model, effort=effort, service_tier=service_tier)
+        codex_queue.validate_send_options(mode=mode, message=message, model=model, effort=effort,
+                                          service_tier=service_tier, service_tier_for_turn=service_tier_for_turn)
         message_id = message_id or str(uuid.uuid4())
         async with self.connection(row, start=True) as (ep, c):
-            await self._resume(c, row)
+            if service_tier_for_turn is not None:
+                codex_queue.require_turn_support(c)
+            resumed = await self._resume(c, row)
+            if mode == "queue":
+                if consumer:
+                    current = await _thread_with_turns(c, row["id"])
+                    await self._anchor_consumer_before_send(c, row["id"], current, delivery="queue", consumer=consumer)
+                return await self._queue(c, ep, row, message, message_id)
             current = await _thread_with_turns(c, row["id"])
             active = active_turn(current)
-            if mode == "queue":
-                await self._anchor_consumer_before_send(c, row["id"], current, delivery="queue", consumer=consumer)
-                return await self._queue(ep, row, message, model, effort, service_tier)
+            if service_tier_for_turn is not None and _has_active_status(resumed["thread"]):
+                raise RuntimeFailure("A single-turn service tier requires an idle thread")
+            turn_fields = codex_queue.turn_start_fields(c, current, service_tier_for_turn)
             if (_has_active_status(current) or active) and not (active and active.get("id")):
                 raise RuntimeFailure("Thread is active but its turn ID is unavailable. Wait for idle or use queue.")
             delivery = mode
@@ -744,16 +755,27 @@ class Tasks:
                     params["effort"] = effort
                 if service_tier is not None:
                     params["serviceTier"] = service_tier
-                response = await c.request("turn/start", params)
+                response = await c.request("turn/start", {**params, **turn_fields})
+                if turn_fields and (not isinstance(response, dict) or not isinstance(response.get("turn"), dict)
+                                    or not codex_queue.nonempty(response["turn"].get("id"))):
+                    raise TransportError("Invalid turn/start acknowledgement")
                 turn_id = response["turn"]["id"]
             result = {"threadId": row["id"], "provider": ep.provider, "turnId": turn_id,
                 "delivery": delivery, "clientUserMessageId": message_id, "accepted": True}
+            if turn_fields:
+                result.update(codex_queue.turn_result_fields(current, turn_id, service_tier_for_turn))
+                effective = response["turn"].get("effectiveServiceTierForTurn")
+                if codex_queue.nonempty(effective) and result.get("status") != "delivery_unknown":
+                    result["effectiveServiceTierForTurn"] = effective
             if consumer:
                 result["consumerAnchored"] = consumer
             return result
 
-    async def _queue(self, ep, row, message, model, effort, service_tier=None):
-        validate_send_mode("queue", model=model, effort=effort, service_tier=service_tier)
+    async def _queue(self, c, ep, row, message, message_id):
+        return await codex_queue.add(c, row, message, message_id,
+                                     legacy=lambda: self._legacy_queue(ep, row, message))
+
+    async def _legacy_queue(self, ep, row, message):
         command = [ep.binary, "queue", "--remote", "unix://"+ep.socket, "--thread", row["id"], "--message", message]
         spawn_kwargs = {}
         if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
@@ -1438,7 +1460,7 @@ class Tasks:
         else:
             check_status(await _thread_with_turns(c, tid, metadata=metadata))
 
-    async def mutate(self, request_id, description, operation, *, bus_only=False):
+    async def mutate(self, request_id, description, operation, *, bus_only=False, receipt_meta=None):
         request_id = request_id or str(uuid.uuid4())
         root = self._bus_dir if bus_only else self.runtime.state
         path = root/"receipts"/(key(request_id)+".json")
@@ -1452,8 +1474,13 @@ class Tasks:
                     raise RuntimeFailure("Request ID already belongs to a different operation")
                 if previous["state"] == "succeeded":
                     return {**previous["result"], "requestId": request_id, "reusedReceipt": True}
+                if receipt_meta is not None and previous["state"] in ("pending", "uncertain"):
+                    raise TransportError("Delivery unconfirmed. Check the retained request ID.")
                 raise RuntimeFailure(f"Request {request_id} is {previous['state']}; inspect thread/history and receipt {path}, do not blindly resend")
             record = {"requestId": request_id, "fingerprint": fingerprint, "state": "pending", "started": time.time()}
+            if receipt_meta is not None:
+                record["deliveryMeta"] = {k: receipt_meta[k] for k in (
+                    "v", "threadId", "provider", "mode", "clientUserMessageId", "inputDigest")}
             if bus_only:
                 record["storage"] = "bus"
             atomic_json(path, record)
@@ -1465,9 +1492,16 @@ class Tasks:
                     # claim the ID of a retained event whose receipt was removed.
                     path.unlink()
                     raise
-                record.update(state="uncertain" if isinstance(error, (TransportError, asyncio.CancelledError)) else "failed", error=str(error))
+                uncertain = isinstance(error, (TransportError, asyncio.CancelledError))
+                if receipt_meta is not None and isinstance(error, OSError):
+                    uncertain = True
+                record.update(state="uncertain" if uncertain else "failed",
+                              error=type(error).__name__ if receipt_meta is not None else str(error))
                 atomic_json(path, record)
+                if receipt_meta is not None and isinstance(error, OSError):
+                    raise TransportError("Native send connection failed") from error
                 raise
+            # A completed operation may report partial success or blocked=True. Replay it verbatim.
             result = {**result, "requestId": request_id}
             atomic_json(path, {**record, "state": "succeeded", "result": result})
             return result

@@ -1,24 +1,29 @@
 """Strict envelopes and ACP integration using a local stdio fixture, never real SSH."""
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import io
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from harness_mux import cli, config, native_features, observe, rpc, runtime, ui
+from harness_mux import cli, config, gc, native_features, observe, queue_cli, rpc, runtime, ui
 from harness_mux.drivers import DriverRegistry, runner
 from harness_mux.drivers.acp_v1 import FEATURES
+from harness_mux.drivers.codex import CodexDriver
 from harness_mux.drivers.detached import DetachedCliDriver
 from harness_mux.drivers.store import SessionOverlayStore
 from harness_mux.inbox import CursorStore
 from harness_mux.mail import MailStore
 from harness_mux.nodes import NodeRegistry, NodeSpec
 from harness_mux.presence import PresenceStore
-from harness_mux.state import FileLock
+from harness_mux.state import FileLock, atomic_json, key, read_json
+from harness_mux.tasks import Tasks
+from harness_mux.transport import TransportError
 
 
 def strict(op, args, *keys):
@@ -219,7 +224,10 @@ async def test_bare_session_options_resume_mcp_and_receipts(adapter, monkeypatch
 
     monkeypatch.setattr(runner, "write_private_temp_file", capture)
     ping = await rpc.dispatch_rpc_request({"protoVersion": 1, "op": "ping"})
-    expected = set(FEATURES) | {"readOnlySnapshotV1", "readOnlyTailV1"}
+    expected = set(FEATURES) | {"readOnlySnapshotV1", "readOnlyTailV1",
+                                "codexQueueListV1", "codexQueueAddV1", "codexDeliveryCheckV1",
+                                "codexQueueUpdateV1", "codexQueueDeleteV1", "codexQueueReorderV1",
+                                "codexServiceTierForTurnV1"}
     assert {k for k in ping["capabilities"] if k.endswith("V1")} == expected
     assert all(ping["capabilities"][key] is True for key in expected)
     assert not trace.exists()
@@ -546,3 +554,349 @@ async def test_snapshot_index_uses_actual_initialize_response(observation, monke
     assert ("thread/list" in calls) is enabled
     assert bool(result["sessions"]) is enabled and "PRIVATE_OS" not in json.dumps(result)
     assert not list(observation.iterdir())
+
+
+@pytest.fixture
+def codex_route(tmp_path, monkeypatch):
+    """Real CLI, receiver, driver and receipts around an isolated native transcript."""
+    state = tmp_path / "state"
+    for name, value in (("HMUX_STATE_DIR", state), ("CODEX_HOME", tmp_path / "home"),
+                        ("HMUX_CONFIG_FILE", tmp_path / "config.json"), ("HMUX_BUS_DIR", tmp_path / "bus")):
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("HMUX_NODE", "local")
+    row = {"id": "T", "modelProvider": "p", "model": "m", "serviceTier": "priority", "turns": []}
+    env = SimpleNamespace(row=row, state=state, calls=[], wire=[], queue=[], drop=None,
+                          server_user_agent="codex/0.178.0", active=False)
+
+    def receipt(rid):
+        return state / "receipts" / (key(rid) + ".json")
+
+    async def request(method, params):
+        env.calls.append((method, params))
+        if method == "thread/loaded/list":
+            return {"data": ["T"], "nextCursor": None}
+        assert params["threadId"] == "T"
+        if method == "thread/read":
+            return {"thread": {**row, "status": {"type": "active" if env.active else "idle"}}}
+        if method == "thread/turns/list":
+            assert params["itemsView"] == "full"
+            return {"data": row["turns"], "nextCursor": None}
+        if method == "turn/start":
+            return {"turn": {"id": "U"}}
+        if method == "thread/queue/list":
+            return {"data": list(env.queue), "nextCursor": None}
+        if method == "thread/queue/add":
+            rid = params["clientUserMessageId"]
+            pending = read_json(receipt(rid))
+            assert pending["state"] == "pending" and pending["deliveryMeta"]["clientUserMessageId"] == rid
+            item = {"id": "Q" + rid, "input": params["input"], "clientUserMessageId": rid}
+            env.queue.append(item)
+            if env.drop == "native":
+                raise TransportError("lost after add")
+            return {"queuedSubmission": item}
+        if method == "thread/queue/reorder":
+            by_id = {item["id"]: item for item in env.queue}
+            env.queue[:] = [by_id[qid] for qid in params["queuedSubmissionIds"]]
+            return {}
+        item = next(item for item in env.queue if item["id"] == params["queuedSubmissionId"])
+        if method == "thread/queue/delete":
+            env.queue.remove(item)
+            return {"deleted": True}
+        assert method == "thread/queue/update"
+        item["input"] = params["input"]
+        return {"queuedSubmission": item}
+
+    @asynccontextmanager
+    async def connect():
+        yield env
+
+    endpoint = SimpleNamespace(provider="p", rpc=connect)
+
+    @asynccontextmanager
+    async def existing(*a, **kw):
+        yield [(endpoint, env)]
+
+    rt = SimpleNamespace(state=state, node_id="there", home=tmp_path / "home", bus_dir=tmp_path / "bus",
+                         bus_name=None, shared_bus=False, endpoint=AsyncMock(return_value=endpoint))
+    tasks = Tasks(rt)
+    tasks.resolve = AsyncMock(return_value=row)
+    for module in (cli, rpc, queue_cli):
+        monkeypatch.setattr(module, "Runtime", lambda *a, **kw: rt)
+        monkeypatch.setattr(module, "Tasks", lambda rt: tasks)
+    monkeypatch.setattr(CodexDriver, "_ensure_tasks", lambda self: tasks)
+    monkeypatch.setattr(observe, "open_existing", existing)
+    registry = NodeRegistry(local_node_id="here", local_bus=None, shared_bus=False,
+                            nodes={"lab": NodeSpec("lab", target="lab")})
+    monkeypatch.setattr(NodeRegistry, "load", lambda **kw: registry)
+
+    async def loopback(self, op, args, **kw):
+        fields = {k: v for k, v in kw.items() if k in {"request_id", "sender", "origin_node", "external"}}
+        envelope = self._build_envelope(op, args, **fields)
+        env.wire.append(envelope)
+        response = await rpc.dispatch_rpc_request(envelope)
+        if op == "v1.strict":
+            if env.drop == "ssh":
+                raise rpc.DeliveryUnknownError("lost after reply", node="lab")
+            if env.drop == "malformed":
+                return {"accepted": True}
+        return response
+
+    monkeypatch.setattr(rpc.SshTransport, "call", loopback)
+    env.request, env.receipt, env.tasks = request, receipt, tasks
+    return env
+
+
+async def t2_run(*argv):
+    return await cli.run(cli.parser().parse_args(argv))
+
+
+@pytest.mark.parametrize("remote_node", [False, True])
+@pytest.mark.parametrize("target", [("--thread", "T"), ("--session", "codex:T"),
+                                    ("--session", "T", "--harness", "codex")])
+async def test_queue_through_cli_and_rpc(codex_route, remote_node, target):
+    s = codex_route
+    node = ["--node", "lab"] if remote_node else []
+    for rid in ("R", "S"):
+        result = await t2_run(*node, "send", *target, "--mode", "queue", "--request-id", rid, "--message", "raw")
+        assert result["clientUserMessageId"] == rid and result["queuedSubmissionId"] == "Q" + rid
+        if remote_node:
+            ping, write = s.wire[-2:]
+            assert ping["op"] == "ping" and write["op"] == "v1.strict"
+            assert write["args"]["op"] == ("send" if target[0] == "--thread" else "driver.send")
+            assert write["args"]["requires"] == ["codexQueueAddV1"]
+    args = [*node, "queue"]
+    listed = await t2_run(*args, "list", *target)
+    assert [q["clientUserMessageId"] for q in listed["data"]] == ["R", "S"]
+    updated = await t2_run(*node, "--external", "--as", "alice", "queue", "update", *target, "--id", "QR",
+                           "--message", "changed", "--request-id", "edit", "--if-revision", listed["revision"])
+    assert updated["verified"] and s.queue[0]["input"][0]["text"].count("[From alice") == 1
+    assert ("alice@here" in s.queue[0]["input"][0]["text"]) == remote_node
+    check = await t2_run(*args, "check", *target, "--request-id", "R")
+    assert check["state"] == "queued" and check["inputChanged"]
+    reordered = await t2_run(*args, "reorder", *target, "--id", "QS", "--id", "QR",
+                             "--request-id", "sort", "--if-revision", updated["revision"])
+    assert reordered["verified"] and s.queue[0]["id"] == "QS"
+    deleted = await t2_run(*args, "delete", *target, "--id", "QR", "--request-id", "del",
+                           "--if-revision", reordered["revision"])
+    assert deleted["verified"] and deleted["deleted"]
+    assert (await t2_run(*args, "check", *target, "--request-id", "R"))["state"] == "unknown"
+    if remote_node:
+        assert [w["op"] for w in s.wire[4:]] == [
+            op for action in ("list", "update", "check", "reorder", "delete", "check")
+            for op in ("ping", "queue." + action)]
+
+
+@pytest.mark.parametrize("target", [("--thread", "T"), ("--session", "lab:codex:T")])
+async def test_tier_guard_replay_then_inherit(codex_route, target):
+    s = codex_route
+    argv = ["--node", "lab", "send", *target, "--mode", "start", "--message", "go",
+            "--request-id", "R", "--service-tier-for-turn", "default"]
+    result = await t2_run(*argv)
+    assert result["requestedServiceTierForTurn"] == "default" and "effectiveServiceTierForTurn" not in result
+    ping, write = s.wire
+    assert ping["op"] == "ping" and write["op"] == "v1.strict"
+    assert write["args"]["requires"] == ["codexServiceTierForTurnV1"]
+    assert write["args"]["op"] == ("send" if target[0] == "--thread" else "driver.send")
+    assert [method for method, params in s.calls if "serviceTierForTurn" in params] == ["turn/start"]
+    assert not any("serviceTier" in params for method, params in s.calls)
+    s.active = True
+    s.server_user_agent = "codex/0.176.0"
+    assert (await t2_run(*argv))["reusedReceipt"]
+    with pytest.raises(runtime.RuntimeFailure, match="different operation"):
+        await t2_run(*argv[:-1], "custom")
+    s.active = False
+    await t2_run(*argv[:-3], "normal")
+    assert s.wire[-1]["op"] == "send"
+    assert "serviceTierForTurn" not in s.calls[-1][1]
+    assert s.row["serviceTier"] == "priority" and not (s.state / "initial").exists()
+
+
+@pytest.mark.parametrize("loss", ["native", "ssh", "malformed"])
+def test_lost_send_exit_7_check_and_gc(codex_route, loss, capsys):
+    import time
+
+    s = codex_route
+    s.drop = loss
+    args = ["--node", "lab", "send", "--thread", "T", "--mode", "queue", "--request-id", "R",
+            "--message", "private body"]
+    assert cli.main(args) == 7
+    error = json.loads(capsys.readouterr().err)
+    assert error["status"] == "delivery_unknown" and not error["retryable"]
+    assert (error["requestId"], error["node"], error["threadId"]) == ("R", "lab", "T")
+    assert error["recoveryHint"] == "hmux --node lab queue check --thread T --request-id R"
+    path = s.receipt("R")
+    record = read_json(path)
+    assert record["state"] == ("uncertain" if loss == "native" else "succeeded")
+    assert "private body" not in str(record)
+    s.drop = None
+    assert cli.main(args) == (7 if loss == "native" else 0)
+    capsys.readouterr()
+    assert sum(method == "thread/queue/add" for method, _ in s.calls) == 1
+    check = ["--node", "lab", "queue", "check", "--thread", "T", "--request-id", "R"]
+    assert cli.main(check) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "queued"
+    s.queue.clear()
+    s.row["turns"] = [{"id": "U", "status": "completed", "items": [{"type": "userMessage", "clientId": "R"}]}]
+    assert cli.main(check) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "completed"
+    assert read_json(path) == record
+    gc.run_gc(s.state, s.state / "run", now=time.time() + 30 * 86400)
+    assert path.exists() == (loss == "native")
+
+
+@pytest.mark.parametrize("flags", [
+    ["queue", "list", "--session", "bare"], ["queue", "list", "--session", "pi:T"],
+    ["queue", "list", "--thread", "T", "--harness", "acp"],
+    ["send", "--thread", "T", "--mode", "queue", "--reply-to", "other", "--message", "raw"],
+    ["send", "--session", "bare", "--mode", "queue", "--message", "raw"],
+    ["send", "--thread", "T", "--mode", "queue", "--model", "m", "--message", "raw"],
+    ["send", "--session", "pi:T", "--mode", "start", "--service-tier-for-turn", "fast", "--message", "x"],
+    ["send", "--session", "bare", "--mode", "start", "--service-tier-for-turn", "fast", "--message", "x"],
+    ["send", "--thread", "T", "--mode", "start", "--service-tier-for-turn", "fast"],
+    ["send", "--thread", "T", "--mode", "start", "--service-tier-for-turn", " ", "--message", "x"],
+    ["send", "--thread", "T", "--service-tier-for-turn", "fast", "--message", "x"],
+    ["send", "--thread", "T", "--mode", "start", "--service-tier", "fast",
+     "--service-tier-for-turn", "default", "--message", "x"],
+])
+def test_t2_static_errors_before_ping_or_receipts(codex_route, flags):
+    for node in ([], ["--node", "lab"]):
+        assert cli.main([*node, *flags]) == 2
+    assert not codex_route.wire and not codex_route.calls
+    assert not (codex_route.state / "receipts").exists()
+
+
+@pytest.mark.parametrize("args", [
+    ["send", "--thread", "T", "--mode", "queue", "--message", "x"],
+    ["send", "--session", "codex:T", "--mode", "start", "--service-tier-for-turn", "fast", "--message", "x"],
+    ["queue", "delete", "--thread", "T", "--id", "Q", "--request-id", "R", "--if-revision", "rev"],
+])
+def test_t2_old_remote_only_gets_ping(remote, args):
+    remote.return_value = {"capabilities": {"codexQueueAddV1": 1, "codexServiceTier": True}}
+    assert cli.main(["--node", "other", *args]) == 2
+    assert remote.await_count == 1 and remote.await_args.args == ("ping", {})
+
+
+@pytest.mark.parametrize("op", ["send", "driver.send"])
+async def test_t2_receiver_requires_matching_strict_feature_before_writes(codex_route, op):
+    args = {"harness": "codex", "thread": "T", "mode": "queue", "message": "hi"}
+    for env in ({"protoVersion": 1, "op": op, "args": args},
+                strict(op, args, "codexQueueListV1"),
+                strict(op, dict(args, serviceTierForTurn="fast"), "codexQueueAddV1"),
+                strict(op, dict(args, harness="pi"), "codexQueueAddV1"),
+                strict(op, dict(args, replyTo="X"), "codexQueueAddV1"),
+                strict(op, dict(args, mode="start", serviceTierForTurn="fast"), "codexQueueAddV1"),
+                strict(op, dict(args, mode="start", serviceTierForTurn=" "), "codexServiceTierForTurnV1")):
+        with pytest.raises(config.ConfigUsageError):
+            await rpc.dispatch_rpc_request({**env, "requestId": "R"})
+    assert not codex_route.calls and not (codex_route.state / "receipts").exists()
+
+
+async def test_direct_driver_generates_one_id_and_rechecks_agent_and_idle(codex_route):
+    s = codex_route
+    driver = CodexDriver(tasks=s.tasks)
+    result = await driver.send("T", "hi", mode="queue")
+    rid = result["requestId"]
+    assert rid == s.queue[0]["clientUserMessageId"] == read_json(s.receipt(rid))["deliveryMeta"]["clientUserMessageId"]
+    s.server_user_agent = "codex/0.178.1 codex_cli_rs/0.176.9"
+    with pytest.raises(config.ConfigUsageError):
+        await driver.send("T", "hi", mode="start", service_tier_for_turn="fast")
+    s.server_user_agent = "codex/0.177.0"
+    s.active = True
+    with pytest.raises(runtime.RuntimeFailure, match="idle"):
+        await driver.send("T", "hi", mode="start", service_tier_for_turn="fast")
+    s.active = False
+    result = await driver.send("T", "hi", mode="start", service_tier_for_turn="custom")
+    assert result["requestedServiceTierForTurn"] == "custom"
+    assert sum(method == "turn/start" for method, _ in s.calls) == 1
+
+
+@pytest.mark.parametrize("route", ["local", "remote", "driver"])
+@pytest.mark.parametrize("mode,tier", [("followup", None), ("start", "priority"), ("queue", None)])
+async def test_t2_replay_pre_v010_fingerprint_bytes(codex_route, route, mode, tier):
+    s = codex_route
+    description = {"command": "send", "thread": "T", "body": "旧消息", "mode": mode,
+                   "model": None, "effort": None}
+    if tier:
+        description["service_tier" if route == "local" else "serviceTier"] = tier
+    fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    old = {"threadId": "T", "provider": "p", "delivery": "start" if mode == "followup" else mode,
+           "accepted": True, "turnId": None if mode == "queue" else "old"}
+    if mode == "queue":
+        old["queueReceipt"] = "legacy"
+    atomic_json(s.receipt("R"), {"requestId": "R", "state": "succeeded",
+                                 "fingerprint": fingerprint, "result": old})
+    before = s.receipt("R").read_bytes()
+    if route == "driver":
+        result = await CodexDriver(tasks=s.tasks).send("T", "旧消息", request_id="R", mode=mode, service_tier=tier)
+    else:
+        node = ["--node", "lab"] if route == "remote" else []
+        result = await t2_run(*node, "send", "--thread", "T", "--request-id", "R", "--mode", mode,
+                              "--message", "旧消息", *(["--service-tier", tier] if tier else []))
+    assert result["reusedReceipt"] and not s.calls and before == s.receipt("R").read_bytes()
+    if route == "remote" and mode != "queue":
+        assert s.wire[-1]["op"] == "send" and "serviceTierForTurn" not in s.wire[-1]["args"]
+
+
+async def test_mutate_replays_blocked_partial_result(codex_route):
+    tasks = codex_route.tasks
+    result = {"blocked": True, "partial": True, "childId": "child", "boundaryVerified": False}
+    action = AsyncMock(return_value=result)
+    first = await tasks.mutate("fork", {"command": "fork"}, action)
+    assert first == {**result, "requestId": "fork"}
+    assert await tasks.mutate("fork", {"command": "fork"}, action) == {**first, "reusedReceipt": True}
+    action.assert_awaited_once()
+
+
+def test_t2_stdio_unknown_is_one_error_frame(codex_route, monkeypatch, capsys):
+    codex_route.drop = "native"
+    env = strict("send", {"thread": "T", "mode": "queue", "message": "private body"}, "codexQueueAddV1")
+    raw = json.dumps({**env, "requestId": "R"}).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw + b"\n")))
+    assert cli.main(["rpc"]) == 7
+    line, = capsys.readouterr().out.splitlines()
+    frame = json.loads(line)
+    assert frame["ok"] is False and frame["exitCode"] == 7 and frame["status"] == "delivery_unknown"
+    assert frame["requestId"] == "R" and frame["threadId"] == "T" and frame["node"] == "there"
+    assert "queue check" in frame["recoveryHint"] and "private body" not in line
+
+
+@pytest.mark.parametrize("op", ["create", "driver.create"])
+async def test_blocked_result_never_sends_first_message_on_replay(codex_route, op):
+    s = codex_route
+    s.tasks.create = AsyncMock(return_value={"blocked": True, "partial": True, "childId": "C"})
+    env = {"protoVersion": 1, "op": op, "requestId": "blocked",
+           "args": {"harness": "codex", "message": "do not send"}}
+    assert (await rpc.dispatch_rpc_request(env))["blocked"]
+    assert (await rpc.dispatch_rpc_request(env))["reusedReceipt"]
+    s.tasks.create.assert_awaited_once()
+    assert not s.calls and not s.receipt("blocked:send").exists()
+
+
+async def test_local_turn_ack_and_malformed_response(codex_route):
+    s = codex_route
+    request = s.request
+    replies = iter([{"turn": {"id": "U", "effectiveServiceTierForTurn": "actual"}}, {"turn": {}}])
+
+    async def respond(method, params):
+        if method == "turn/start":
+            assert params["serviceTierForTurn"] == "custom" and "serviceTier" not in params
+            return next(replies)
+        return await request(method, params)
+
+    s.request = respond
+    args = ["send", "--thread", "T", "--message", "test", "--mode", "start",
+            "--service-tier-for-turn", "custom", "--request-id"]
+    result = await t2_run(*args, "first")
+    assert result["requestedServiceTierForTurn"] == "custom" and result["effectiveServiceTierForTurn"] == "actual"
+    unknown = await t2_run(*args, "second")
+    assert cli.status_code(unknown) == 7 and read_json(s.receipt("second"))["state"] == "uncertain"
+    assert (await t2_run(*args, "second"))["status"] == "delivery_unknown"
+    assert not s.wire
+
+
+@pytest.mark.parametrize("op", sorted(queue_cli.OPS))
+async def test_queue_receiver_rechecks_boolean_capability(monkeypatch, op):
+    monkeypatch.setattr(rpc, "ping_capabilities", lambda: {"codexQueueListV1": 1})
+    monkeypatch.setattr(queue_cli, "handle_rpc", lambda *a, **kw: pytest.fail("dispatched unsupported op"))
+    with pytest.raises(config.ConfigUsageError, match="does not advertise"):
+        await rpc.dispatch_rpc_request({"protoVersion": 1, "op": op, "args": {"thread": "T"}})

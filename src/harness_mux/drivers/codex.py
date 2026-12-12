@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from .. import codex_queue, delivery
 from ..config import ConfigUsageError
 from ..runtime import Runtime, discover_binary
 from ..tasks import Tasks, active_turn, validate_send_mode
@@ -22,20 +23,12 @@ def validate_service_tier(harness: str, service_tier: str | None) -> None:
         raise UnsupportedCapabilityError(harness, "service_tier", f"Harness '{harness}' does not support --service-tier")
 
 
-async def _send(tasks, row, message, *, mode, model, effort, service_tier, wait, timeout, request_id):
-    async def deliver():
-        return await tasks.send(row, message, mode=mode, model=model, effort=effort,
-                                service_tier=service_tier, message_id=request_id)
-
-    if request_id:
-        description = {"command": "send", "thread": row["id"], "body": message, "mode": mode,
-                       "model": model, "effort": effort}
-        if service_tier is not None:
-            description["serviceTier"] = service_tier
-        receipt = await tasks.mutate(request_id, description, deliver)
-    else:
-        receipt = await deliver()
-    if wait:
+async def _send(tasks, row, message, *, mode, model, effort, service_tier, wait, timeout, request_id,
+                service_tier_for_turn=None, consumer=None):
+    receipt = await delivery.send_with_receipt(
+        tasks, row, message, request_id=request_id, mode=mode, model=model, effort=effort,
+        service_tier=service_tier, service_tier_for_turn=service_tier_for_turn, consumer=consumer)
+    if wait and receipt.get("status") != "delivery_unknown":
         receipt.update(await tasks.wait(row, receipt["turnId"], timeout))
     return receipt
 
@@ -60,6 +53,8 @@ async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, 
     else:
         res = await create()
     res["harness"] = "codex"
+    if res.get("blocked") is True:
+        return res
     res["sessionId"] = res["threadId"]
     if source is None:
         res["nativeSessionId"] = res["threadId"]
@@ -206,6 +201,9 @@ class CodexDriver:
                 "ephemeral",
                 "Codex threads are persisted by app-server and do not support --ephemeral",
             )
+        if mode == "queue":
+            codex_queue.validate_send_options(mode=mode, message=message, wait=wait, model=model,
+                                              effort=effort, service_tier=service_tier)
         if message is not None:
             validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
         return await _create_thread(
@@ -224,6 +222,8 @@ class CodexDriver:
         model: str | None = None,
         effort: str | None = None,
         service_tier: str | None = None,
+        service_tier_for_turn: str | None = None,
+        consumer: str | None = None,
         permission_mode: str | None = None,
         wait: bool = False,
         timeout: float = 3600.0,
@@ -232,10 +232,13 @@ class CodexDriver:
     ) -> dict[str, Any]:
         validate_permission_mode(self.name, permission_mode)
         validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier)
+        codex_queue.validate_send_options(mode=mode, message=message, wait=wait, model=model, effort=effort,
+                                          service_tier=service_tier, service_tier_for_turn=service_tier_for_turn)
         tasks = self._ensure_tasks()
         row = await tasks.resolve(thread=session_id, provider=provider, ensure_catalog=True)
         res = await _send(tasks, row, message, mode=mode, model=model, effort=effort,
-                          service_tier=service_tier, wait=wait, timeout=timeout, request_id=request_id)
+                          service_tier=service_tier, wait=wait, timeout=timeout, request_id=request_id,
+                          service_tier_for_turn=service_tier_for_turn, consumer=consumer)
         res["harness"] = "codex"
         res["sessionId"] = row["id"]
         return res
@@ -328,6 +331,9 @@ class CodexDriver:
         actor: str | None = None,
     ) -> dict[str, Any]:
         validate_permission_mode(self.name, permission_mode)
+        if mode == "queue":
+            codex_queue.validate_send_options(mode=mode, message=message, wait=wait, model=model,
+                                              effort=effort, service_tier=service_tier)
         if message is not None:
             validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
         tasks = self._ensure_tasks()

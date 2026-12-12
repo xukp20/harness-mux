@@ -160,7 +160,7 @@ def run_gc(
                 data, ok = _safe_read_json(path)
                 if not ok or (
                     isinstance(data, dict)
-                    and data.get("state") in {"pending", "running", "delivery_unknown"}
+                    and data.get("state") in {"pending", "running", "delivery_unknown", "uncertain"}
                 ):
                     skipped_active += 1
                     continue

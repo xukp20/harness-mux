@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from . import __version__, ui
+from . import __version__, codex_queue, delivery, queue_cli, ui
 from .compat import REMOTE_COMMAND_FLAGS, env_get, external_message, main_cpr_compat
 from .config import (
     ConfigError,
@@ -76,6 +76,7 @@ from .rpc import (
     SshTransport,
     build_local_inventory,
     probe_node,
+    protected_codex_send,
     run_rpc_stdio,
     wait_across_nodes,
 )
@@ -135,6 +136,7 @@ def parser():
     p.add_argument("--sender", help="Backward-compatible alias for --as")
     commands = p.add_subparsers(dest="command", required=True)
     ui.add_parser(commands)
+    queue_cli.add_parser(commands)
 
     def target(q):
         group = q.add_mutually_exclusive_group(required=True)
@@ -218,6 +220,7 @@ def parser():
     message(q)
     mutation(q)
     q = commands.add_parser("send")
+    codex_queue.add_turn_tier_argument(q)
     acp_v1.add_parser(q)
     target(q)
     config(q, context=False)
@@ -1057,6 +1060,10 @@ async def _run_local_driver_command(
     if "mcp_profile" in acp_kwargs:
         acp_kwargs["mcp_config_path"] = resolved["configSource"]
     tier_kwargs = {"service_tier": service_tier} if service_tier is not None else {}
+    if getattr(args, "service_tier_for_turn", None) is not None:
+        codex_queue.validate_send_options(mode=args.mode, message=body, harness=canonical,
+                                          service_tier_for_turn=args.service_tier_for_turn, service_tier=service_tier)
+        tier_kwargs["service_tier_for_turn"] = args.service_tier_for_turn
 
     if command == "list":
         return await drv_registry.list_all_sessions(
@@ -1452,6 +1459,16 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         call_timeout = 60.0
         if rpc_args["wait"]:
             call_timeout = rpc_args["timeout"] + 30.0 if rpc_args["timeout"] else None
+        if command == "send" and (args.mode == "queue" or hasattr(args, "service_tier_for_turn")):
+            if hasattr(args, "service_tier_for_turn"):
+                rpc_args["serviceTierForTurn"] = args.service_tier_for_turn
+            op = "send"
+            if args.session:
+                op = "driver.send"
+                rpc_args.update(harness="codex", sessionId=rpc_args.pop("thread"))
+            return await protected_codex_send(
+                spec, op, rpc_args, request_id=request_id, sender=qualified_sender,
+                origin_node=registry.local_node_id, external=args.external, timeout=call_timeout)
         result = await transport.call(
             command, rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
@@ -1923,7 +1940,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
 
     # Fast check whether multi-node or qualified-target resolution is needed at all.
     single_session_has_colon = (
-        (command in {"status", "send", "read", "interrupt", "fork", "resume"} or command in THREAD_OPERATIONS)
+        (command in {"status", "send", "read", "interrupt", "fork", "resume", "queue"} or command in THREAD_OPERATIONS)
         and isinstance(getattr(args, "session", None), str)
         and ":" in str(args.session)
     )
@@ -1970,12 +1987,22 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             patched_vars["harness"] = q_harness
         args = argparse.Namespace(**patched_vars)
 
+    if command == "queue":
+        return await queue_cli.run(args, registry=registry, node_arg=node_arg or "local")
     if command in THREAD_OPERATIONS or command in {"create", "fork", "send", "read", "models"}:
         _validate_target_options(args, _infer_effective_harness(args), explicit_actor if args.external else actor)
 
     body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
     if command == "send" and body is None:
         raise UsageFailure("send requires --message or --message-file")
+    if command == "send":
+        if ((args.mode == "queue" or hasattr(args, "service_tier_for_turn"))
+                and args.request_id is not None and not codex_queue.nonempty(args.request_id)):
+            raise UsageFailure("--request-id must not be empty")
+        codex_queue.validate_send_options(
+            mode=args.mode, message=body, harness=_infer_effective_harness(args) or "codex",
+            service_tier_for_turn=getattr(args, "service_tier_for_turn", None), service_tier=args.service_tier,
+            model=args.model, effort=args.effort, wait=args.wait, reply_to=args.reply_to)
     if command in {"create", "send"}:
         acp_v1.run(args, harness=_infer_effective_harness(args), message=body)
     raw_body = body
@@ -1998,8 +2025,6 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         raise UsageFailure("--format quiet requires --wait on create/send")
     if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
         raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
-    if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
-        raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
 
     if command == "resume" and args.harness:
         resolve_driver_route(command, args.harness)
@@ -2516,6 +2541,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 context=context,
             ),
         )
+        if result.get("blocked") is True:
+            return result
         row = {"id": result["threadId"], "modelProvider": result["provider"]}
     elif command == "resume":
         result = await tasks.mutate(
@@ -2541,29 +2568,13 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     if body is not None:
         send_id = request_id if command == "send" else request_id + ":send"
         consumer = getattr(args, "consumer", None)
-        receipt = await tasks.mutate(
-            send_id,
-            {
-                "command": "send",
-                "thread": row["id"],
-                "body": body,
-                "mode": getattr(args, "mode", "followup"),
-                "model": args.model,
-                "effort": args.effort,
-                **({"service_tier": args.service_tier} if args.service_tier is not None else {}),
-            },
-            lambda: tasks.send(
-                row,
-                body,
-                mode=getattr(args, "mode", "followup"),
-                model=args.model,
-                effort=args.effort,
-                service_tier=args.service_tier,
-                message_id=send_id,
-                consumer=consumer,
-            ),
-        )
+        receipt = await delivery.send_with_receipt(
+            tasks, row, body, request_id=send_id, mode=getattr(args, "mode", "followup"),
+            model=args.model, effort=args.effort, service_tier=args.service_tier,
+            service_tier_for_turn=getattr(args, "service_tier_for_turn", None), consumer=consumer, local=True)
         result = {**result, **receipt}
+        if receipt.get("status") == "delivery_unknown":
+            return result
         if destination:
             result.update(tasks.launch_watcher(row, receipt["turnId"], destination, send_id, timeout=0))
         if args.wait:
@@ -2581,6 +2592,9 @@ def main(argv=None):
             return result
         if args.command == "watch":
             return status_code(result)
+        if status_code(result) == 7 and result.get("recoveryHint"):
+            print(json.dumps(result, ensure_ascii=True), file=sys.stderr)
+            return 7
         output = _render_output(args, result)
         for check in delivery_checks:
             check()

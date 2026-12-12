@@ -4,16 +4,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import time
 
+from . import native_features
 from .config import ConfigUsageError
 from .runtime import RuntimeFailure
 from .transport import RpcError, TransportError
 
 
 QUEUE = "thread/queue/"
-TURN_BUILD = "0.177.3"
 CAPABILITIES = {
     "queue.list": "codexQueueListV1",
     "queue.check": "codexDeliveryCheckV1",
@@ -32,13 +31,8 @@ def require_capability(ping, feature):
         raise ConfigUsageError(f"Target node does not advertise {key}")
 
 
-def server_build(initialize, *, trusted):
-    """Keep only the server build from a trusted native initialize response."""
-    agent = initialize.get("userAgent") if isinstance(initialize, dict) else None
-    if trusted is not True or not isinstance(agent, str) or not agent.isprintable():
-        return None
-    match = re.fullmatch(r"(?:harness_mux|codex_cli_rs|codex)/([0-9]+\.[0-9]+\.[0-9]+)", agent.partition(" ")[0])
-    return match[1] if match else None
+class QueueUsageError(ConfigUsageError, RuntimeFailure):
+    """Retain the historical RuntimeFailure contract while reporting CLI usage errors."""
 
 
 def nonempty(value):
@@ -57,8 +51,10 @@ def validate_send_options(*, mode, message, service_tier_for_turn=None, service_
     if mode == "queue":
         if harness != "codex" or not nonempty(message):
             raise ConfigUsageError("Native queue requires a Codex message")
-        if wait or any(x is not None for x in (reply_to, model, effort, service_tier, service_tier_for_turn)):
-            raise ConfigUsageError("Queue cannot use wait, reply-to, model, effort or service tiers")
+        if wait or reply_to is not None:
+            raise QueueUsageError("Native queue has no turn ID yet; wait/read the resulting turn separately")
+        if any(x is not None for x in (model, effort, service_tier, service_tier_for_turn)):
+            raise QueueUsageError("Native queue cannot change model, effort or service tier")
     if service_tier_for_turn is None:
         return
     if command not in ("send", "driver.send") or harness != "codex" or mode != "start":
@@ -69,7 +65,7 @@ def validate_send_options(*, mode, message, service_tier_for_turn=None, service_
         raise ConfigUsageError("Single-turn tier and message must be non-empty strings")
 
 
-def protected_send_op(op, args, ping):
+def send_feature(op, args):
     """Validate the logical RPC before selecting a guarded wire operation."""
     if op not in ("send", "driver.send"):
         raise ConfigUsageError("Expected send or driver.send")
@@ -79,14 +75,15 @@ def protected_send_op(op, args, ping):
                           message=args.get("message"), service_tier_for_turn=tier,
                           service_tier=args.get("serviceTier"), wait=args.get("wait"),
                           reply_to=args.get("replyTo"), model=args.get("model"), effort=args.get("effort"))
-    if mode != "queue" and tier is None:
-        return op
-    require_capability(ping, "queue.add" if mode == "queue" else "serviceTierForTurn")
-    return "v1." + op
+    if mode == "queue":
+        return "queue.add"
+    if tier is not None:
+        return "serviceTierForTurn"
+    return None
 
 
 def require_turn_support(c):
-    if getattr(c, "server_build", None) != TURN_BUILD:
+    if not native_features.supports_turn_service_tier(getattr(c, "server_user_agent", None)):
         raise ConfigUsageError("Unverified Codex build for serviceTierForTurn")
 
 
@@ -219,11 +216,10 @@ async def list_queue(c, thread_id, *, cursor=None, limit=None):
 
 
 def _missing_legacy_add(c, error):
-    build = getattr(c, "server_build", None)
-    if not isinstance(build, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", build):
-        return False
+    agent = getattr(c, "server_user_agent", None)
     code = error.error.get("code")
-    return (tuple(map(int, build.split("."))) < (0, 177, 3)
+    return (native_features.parse_codex_server_version(agent) is not None
+            and not native_features.supports_turn_service_tier(agent)
             and error.method == QUEUE + "add" and type(code) is int and code == -32601
             and error.error.get("message") in ("Method not found", "Method not found: thread/queue/add")
             and error.error.get("data") is None)

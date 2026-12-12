@@ -1,14 +1,16 @@
 """Codex-only queue commands. Enqueue through the existing send --mode queue path."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import time
 import uuid
 
 from . import codex_queue as native
 from .compat import external_message
-from .config import ConfigUsageError
-from .delivery import reconcile
+from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir
+from .delivery import reconcile, unknown_delivery
+from .drivers.base import resolve_driver_route
 from .nodes import NodeRegistry
 from .runtime import Runtime, RuntimeFailure
 from .state import key, read_json
@@ -25,7 +27,10 @@ def add_parser(commands):
     actions = queue.add_subparsers(dest="queue_command", required=True)
     for action in ("list", "check", "update", "delete", "reorder"):
         parser = actions.add_parser(action)
-        parser.add_argument("--thread", required=True, help="Full Codex thread ID")
+        target = parser.add_mutually_exclusive_group(required=True)
+        target.add_argument("--thread", help="Full Codex thread ID")
+        target.add_argument("--session", help="Explicit Codex session, e.g. lab:codex:ID")
+        parser.add_argument("--harness")
         parser.add_argument("--provider")
         if action == "list":
             parser.add_argument("--limit", type=int)
@@ -87,7 +92,40 @@ async def _resolve(tasks, args):
     return row
 
 
-async def _check(tasks, args):
+@asynccontextmanager
+async def _read_connection(tasks, args, resolved):
+    if tasks is not None:
+        row = await _resolve(tasks, args)
+        async with tasks.connection(row, start=False) as (_, c):
+            yield row["modelProvider"], c
+        return
+
+    from . import observe, snapshot
+
+    tid = args["thread"]
+    async with observe.open_existing(resolved, app_socket=args.get("appSocket")) as pairs:
+        try:
+            owners, ambiguous = await snapshot.loaded_owners(pairs)
+        except observe.Unsupported as error:
+            raise RuntimeFailure("Cannot verify queue ownership") from error
+        if tid in ambiguous:
+            raise RuntimeFailure("Thread loaded on multiple endpoints")
+        candidates = [owners[tid]] if tid in owners else pairs
+        for ep, c in candidates:
+            if args.get("provider") and args["provider"] != ep.provider:
+                continue
+            try:
+                response = await c.request("thread/read", {"threadId": tid, "includeTurns": False})
+            except RpcError:
+                continue
+            row = response.get("thread") if isinstance(response, dict) else None
+            if isinstance(row, dict) and row.get("id") == tid and row.get("modelProvider") == ep.provider:
+                yield ep.provider, c
+                return
+        raise RuntimeFailure("No existing endpoint for the exact thread and provider")
+
+
+async def _check(tasks, args, resolved, state):
     target = args["targetRequestId"]
     observations = {"threadId": args["thread"], "targetRequestId": target}
     if args.get("provider"):
@@ -96,16 +134,15 @@ async def _check(tasks, args):
     snapshot = None
     turns = []
     try:
-        receipt = read_json(tasks.runtime.state / "receipts" / (key(target) + ".json"))
+        receipt = read_json(state / "receipts" / (key(target) + ".json"))
         # Refuse unrelated, uncorrelated or malformed receipts before opening a connection.
         check = reconcile(receipt, None, [], observations)
         if check.get("reason") in (None, "noMatchingTurn"):
-            row = await _resolve(tasks, args)
-            observations["provider"] = row["modelProvider"]
-            if receipt["deliveryMeta"]["provider"] == row["modelProvider"]:
-                async with tasks.connection(row, start=False) as (_, c):
-                    snapshot = await native.pages(c, row["id"])
-                    history = await native.pages(c, row["id"], history=True)
+            async with _read_connection(tasks, args, resolved) as (provider, c):
+                observations["provider"] = provider
+                if receipt["deliveryMeta"]["provider"] == provider:
+                    snapshot = await native.pages(c, args["thread"])
+                    history = await native.pages(c, args["thread"], history=True)
                     turns = [turn for page in history for turn in page["data"]]
     except (RpcError, TransportError, RuntimeFailure, OSError, ValueError) as error:
         observations["reason"] = "evidenceUnavailable:" + type(error).__name__
@@ -114,11 +151,6 @@ async def _check(tasks, args):
     if observations.get("provider"):
         result["provider"] = observations["provider"]
     return result
-
-
-def _unknown(thread, request_id, node):
-    return {"status": "delivery_unknown", "requestId": request_id, "threadId": thread,
-            "node": node, "retryable": False, "warning": "Inspect queue list and the write receipt before acting."}
 
 
 def _validate_reply(op, payload, request_id, result):
@@ -140,21 +172,25 @@ def _validate_reply(op, payload, request_id, result):
 
 
 async def handle_rpc(op, args, *, request_id=None, sender=None, external=False, tasks=None):
-    """Validate again at the receiver. Inject Tasks with an existing endpoint for reads."""
+    """Validate again at the receiver. Reads use existing endpoints without initializing Runtime."""
     _validate(op, args, request_id, sender, external)
-    if tasks is None:
-        tasks = Tasks(Runtime(args.get("home"), args.get("binary"), args.get("appSocket"),
-                              state_dir=args.get("stateDir"), bus_dir=args.get("busDir"),
-                              config_path=args.get("configFile")))
-    base = {"threadId": args["thread"], "node": tasks.runtime.node_id}
-    if op == "queue.check":
-        return {**base, **await _check(tasks, args)}
-    row = await _resolve(tasks, args)
-    base["provider"] = row["modelProvider"]
-    if op == "queue.list":
-        async with tasks.connection(row, start=False) as (_, c):
-            return {**base, **await native.list_queue(c, row["id"], limit=args.get("limit"), cursor=args.get("cursor"))}
+    options = dict(home=args.get("home"), state_dir=args.get("stateDir"),
+                   bus_dir=args.get("busDir"), config_path=args.get("configFile"))
+    if op not in WRITES:
+        resolved = resolve_state_dir(**options) if tasks is None else None
+        state = tasks.runtime.state if tasks else resolved["effectiveStateDir"]
+        node = tasks.runtime.node_id if tasks else resolved["effectiveNodeId"]
+        base = {"threadId": args["thread"], "node": node}
+        if op == "queue.check":
+            return {**base, **await _check(tasks, args, resolved, state)}
+        async with _read_connection(tasks, args, resolved) as (provider, c):
+            listed = await native.list_queue(c, args["thread"], limit=args.get("limit"), cursor=args.get("cursor"))
+            return {**base, "provider": provider, **listed}
 
+    if tasks is None:
+        tasks = Tasks(Runtime(binary=args.get("binary"), app_socket=args.get("appSocket"), **options))
+    row = await _resolve(tasks, args)
+    base = {"threadId": row["id"], "node": tasks.runtime.node_id, "provider": row["modelProvider"]}
     ids = args["queuedSubmissionIds"] if op == "queue.reorder" else [args["queuedSubmissionId"]]
     body = args.get("message")
     if body is not None and external:
@@ -168,11 +204,11 @@ async def handle_rpc(op, args, *, request_id=None, sender=None, external=False, 
 
     try:
         return {**base, **await tasks.mutate(request_id, description, edit)}
-    except TransportError:
-        return _unknown(row["id"], request_id, base["node"])
+    except (TransportError, OSError):
+        return unknown_delivery(request_id, row["id"], base["node"], management=True)
 
 
-async def run(args, *, registry=None, tasks=None):
+async def run(args, *, registry=None, tasks=None, node_arg=None):
     from .cli import _read_text_input, _resolve_actor, _resolve_node_arg
     from .rpc import DeliveryUnknownError, RemoteRpcError, SshTransport
 
@@ -180,12 +216,16 @@ async def run(args, *, registry=None, tasks=None):
     actor, explicit = _resolve_actor(args)
     external = getattr(args, "external", False)
     sender = explicit if external else actor
-    node = _resolve_node_arg(args)
+    node = node_arg if node_arg is not None else _resolve_node_arg(args)
+    harness = normalize_harness_name(args.harness)
+    if args.session and not harness:
+        raise ConfigUsageError("Use --session codex:ID or --harness codex --session ID")
+    resolve_driver_route("queue", harness)
     if node == "all":
         raise ConfigUsageError("Queue requires a single node")
     if op in WRITES and external and not explicit:
         raise ConfigUsageError("External writes require --as or --sender attribution")
-    payload = {"thread": args.thread, "provider": args.provider}
+    payload = {"thread": args.thread or args.session, "provider": args.provider}
     request_id = None
     if op == "queue.list":
         payload.update(limit=args.limit, cursor=args.cursor)
@@ -202,7 +242,7 @@ async def run(args, *, registry=None, tasks=None):
     options = {key: getattr(args, name, None) for key, name in (
         ("home", "home"), ("binary", "binary"), ("appSocket", "app_socket"), ("configFile", "config_file"),
         ("stateDir", "state_dir"), ("busDir", "bus_dir"))}
-    if registry is None and node:
+    if registry is None and node and node != "local":
         registry = NodeRegistry.load(home=options["home"], state_dir=options["stateDir"],
                                      bus_dir=options["busDir"], config_path=options["configFile"])
     spec = registry.resolve_layer1(node) if registry else None
@@ -222,7 +262,11 @@ async def run(args, *, registry=None, tasks=None):
                                       external=external)
         _validate_reply(op, payload, request_id, result)
     except (TransportError, DeliveryUnknownError, OSError, RemoteRpcError) as error:
-        if not write or (isinstance(error, RemoteRpcError) and error.error_type != "RemoteRpcError"):
+        if not write or (isinstance(error, RemoteRpcError) and error.exit_code != 7 and (
+            error.exit_code == 2 or error.error_type not in ("RemoteRpcError", "TransportError")
+        )):
             raise
-        result = _unknown(args.thread, request_id, ping.get("node"))
-    return {**result, "routeNode": spec.name, "reportedNode": result.get("node", ping.get("node"))}
+        result = {"status": "delivery_unknown"}
+    if write and result.get("status") == "delivery_unknown":
+        result = unknown_delivery(request_id, payload["thread"], spec.name, management=True)
+    return {**result, "routeNode": spec.name, "reportedNode": ping.get("node") or result.get("node")}

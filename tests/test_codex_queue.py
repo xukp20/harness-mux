@@ -24,7 +24,7 @@ def submission(qid="Q", client="R", message="hello"):
 
 
 class Native:
-    server_build = "0.177.3"
+    server_user_agent = "codex/0.177.3"
 
     def __init__(self):
         self.rows = [submission(), submission("B", "S", "second")]
@@ -206,7 +206,7 @@ async def test_native_add_echo_and_legacy_fallback():
     legacy.assert_not_awaited()
     c.request.assert_awaited_once_with("thread/queue/add", {
         "threadId": "T", "clientUserMessageId": "R", "input": text_input("hello")})
-    c.server_build = "0.165.0"
+    c.server_user_agent = "codex/0.165.0"
     c.request.side_effect = RpcError("thread/queue/add", {"code": -32601, "message": "Method not found"})
     result = await queue.add(c, ROW, "hello", "R", legacy=legacy)
     assert result["transport"] == "legacy-cli" and result["correlation"] == "unavailable"
@@ -223,7 +223,7 @@ async def test_native_add_echo_and_legacy_fallback():
     TransportError("lost"), TimeoutError(), asyncio.CancelledError(),
 ])
 async def test_no_fallback_for_ambiguous_or_rejected_add(error):
-    c = SimpleNamespace(server_build="0.165.0", request=AsyncMock(side_effect=error))
+    c = SimpleNamespace(server_user_agent="codex/0.165.0", request=AsyncMock(side_effect=error))
     legacy = AsyncMock()
     with pytest.raises(type(error)):
         await queue.add(c, ROW, "hello", "R", legacy=legacy)
@@ -234,7 +234,7 @@ async def test_no_fallback_for_ambiguous_or_rejected_add(error):
 @pytest.mark.parametrize("response", [None, {}, {"queuedSubmission": submission(client="other")},
                                       {"queuedSubmission": submission(message="other")}])
 async def test_no_fallback_for_bad_ack(response):
-    c = SimpleNamespace(server_build="0.165.0", request=AsyncMock(return_value=response))
+    c = SimpleNamespace(server_user_agent="codex/0.165.0", request=AsyncMock(return_value=response))
     legacy = AsyncMock()
     with pytest.raises(TransportError):
         await queue.add(c, ROW, "hello", "R", legacy=legacy)
@@ -292,10 +292,10 @@ async def test_remote_write_lost_or_invalid_reply(monkeypatch, reply):
     assert call.await_args.args[1]["message"] == "new"
 
 
-@pytest.mark.parametrize("build", [None, "unknown", "0.177.3", "0.180.0"])
+@pytest.mark.parametrize("build", [None, "unknown", "codex/0.177.3", "codex/0.180.0"])
 async def test_method_missing_without_older_native_build_does_not_fall_back(build):
     error = RpcError("thread/queue/add", {"code": -32601, "message": "Method not found"})
-    c = SimpleNamespace(server_build=build, request=AsyncMock(side_effect=error))
+    c = SimpleNamespace(server_user_agent=build, request=AsyncMock(side_effect=error))
     legacy = AsyncMock()
     with pytest.raises(RpcError):
         await queue.add(c, ROW, "hello", "R", legacy=legacy)

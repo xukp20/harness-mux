@@ -2,7 +2,7 @@
 
 [English](../codex-queue.md)
 
-以下示例说明 v0.10 的命令约定。独立模块还需接入共享 CLI、RPC、传输和回执流程才能使用。
+使用明确的 Codex 目标，例如 `--thread T`、`--session codex:T` 或 `--session lab-a:codex:T`。使用裸 `--session T` 时还需指定 `--harness codex`。
 
 ## 发送与核对
 
@@ -49,12 +49,12 @@ hmux send --thread T --mode start --service-tier-for-turn fast --message "检查
 hmux send --thread T --mode start --service-tier-for-turn default --message "使用标准速度"
 ```
 
-仅支持空闲 Codex 线程显式 start。省略时继承持久档位，非空白自定义档位原样传递。不能与 `--service-tier`、followup、steer 或 queue 搭配。须由当前可信连接确认已验证的 0.177.3 构建。结果记录 `requestedServiceTierForTurn`，不保证实际速度。并发启动可能并入已有回合，结果未确认时请核对投递。
+仅支持空闲 Codex 线程显式 start。省略时继承持久档位，非空白自定义档位原样传递。不能与 `--service-tier`、followup、steer 或 queue 搭配。当前连接的握手须能无歧义地识别 Codex 正式版，最低版本为 0.177.0。结果记录 `requestedServiceTierForTurn`，不保证实际速度。并发启动可能并入已有回合，结果未确认时请核对投递。
 
-## 集成位置
+## 远端兼容性
 
-- 注册 `queue_cli.add_parser`，分派给 `queue_cli.run`，仅把 `queue_cli.OPS` 中的操作交给 `handle_rpc`。信封请求 ID、发送者和 external 标志单独传入。查询注入使用已有端点的 Tasks。
-- 在 `Tasks.mutate` 前一次性确定发送 ID。首次写 pending 时将 `delivery.receipt_meta` 保存为 `deliveryMeta`。保持旧指纹字节规则，清理时保护 uncertain 回执。持锁操作内调用 `codex_queue.add`，传入同一 ID、选定连接和可选的旧 CLI 回调。
-- 只为 send 注册 `add_turn_tier_argument`。两端调用 `validate_send_options`，ping 后用 `protected_send_op` 选择受保护的请求。显式档位进入指纹。实际 RPC 连接只把 `server_build(initialize, trusted=...)` 的结果保存在 `server_build`。持锁操作内在恢复前调用 `require_turn_support`，仅向 turn/start 合入 `turn_start_fields`，向回执合入 `turn_result_fields`。保持持久设置与初始记录不变。
+队列发送和单轮覆盖先检查远端能力，再使用 `v1.strict`。普通发送沿用原协议。能力缺失或降级会阻止写入。确认回包丢失时返回退出码 7、请求 ID 和只读核对命令。常规清理会保留 pending 和 uncertain 回执。
+
+列表与核对只使用已有可信端点。仅能通过代理连接时（含 Windows 代理模式）无法使用该读取路径。端点不可用时投递状态保持待核实。
 
 Codex 0.177.3 协议参考包括[原生队列类型](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)和 [turn/start 参数](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)。
