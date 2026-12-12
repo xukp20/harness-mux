@@ -146,12 +146,14 @@ class RemoteRpcError(RuntimeFailure):
         error_type: str = "RemoteRpcError",
         error_code: str | None = None,
         node: str | None = None,
+        thread_id: str | None = None,
     ):
         super().__init__(message)
         self.exit_code = exit_code
         self.error_type = error_type
         self.error_code = error_code
         self.node = node
+        self.thread_id = thread_id
 
 
 def _format_remote_command(spec: NodeSpec) -> str:
@@ -283,12 +285,18 @@ class SshTransport:
                     if payload.get("ok"):
                         return payload.get("result") or {}
                     err_msg = payload.get("error") or f"Remote error on node '{self.spec.name}'"
+                    thread_id = None
+                    if (mutating and payload.get("ok") is False and request_id == payload.get("requestId")
+                            and request_id and payload.get("status") == "delivery_unknown" and payload.get("exitCode") == 7
+                            and codex_queue.nonempty(payload.get("threadId"))):
+                        thread_id = payload["threadId"]
                     raise RemoteRpcError(
                         err_msg,
                         exit_code=int(payload.get("exitCode") or 1),
                         error_type=str(payload.get("errorType") or "RemoteRpcError"),
                         error_code=payload.get("errorCode"),
                         node=self.spec.name,
+                        thread_id=thread_id,
                     )
         if returncode == 255:
             detail = stderr_text[-500:] if stderr_text else "SSH transport disconnected (exit 255)"
@@ -540,6 +548,12 @@ async def protected_codex_send(spec, op, args, *, request_id, sender, origin_nod
     codex_queue.require_capability(ping, feature)
     payload = {"op": op, "args": args, "requires": [codex_queue.CAPABILITIES[feature]]}
     thread = args.get("thread") or args.get("sessionId")
+
+    def matches_target(reported):
+        return (codex_queue.nonempty(reported) and reported != "last" and not reported.startswith("-")
+                and reported.isprintable() and not any(ch.isspace() for ch in reported)
+                and (not thread or thread == "last" or reported.startswith(thread)))
+
     try:
         result = await transport.call("v1.strict", payload, request_id=request_id, sender=sender,
                                       origin_node=origin_node, external=external, mutating=True, timeout=timeout)
@@ -547,10 +561,9 @@ async def protected_codex_send(spec, op, args, *, request_id, sender, origin_nod
             raise TransportError("Unverified send response")
         if result.get("status") == "delivery_unknown":
             reported = result.get("threadId")
-            return delivery.unknown_delivery(request_id, reported if codex_queue.nonempty(reported) else thread, spec.name)
-        if (result.get("accepted") is not True or not codex_queue.nonempty(result.get("threadId"))
+            return delivery.unknown_delivery(request_id, reported if matches_target(reported) else thread, spec.name)
+        if (result.get("accepted") is not True or not matches_target(result.get("threadId"))
                 or result.get("delivery") != args["mode"]
-                or (thread and thread != "last" and not result["threadId"].startswith(thread))
                 or (args.get("provider") and args["provider"] != result.get("provider"))):
             raise TransportError("Unverified delivery")
         if feature == "queue.add":
@@ -569,7 +582,8 @@ async def protected_codex_send(spec, op, args, *, request_id, sender, origin_nod
             error.exit_code == 2 or error.error_type not in ("RemoteRpcError", "TransportError")
         ):
             raise
-        return delivery.unknown_delivery(request_id, thread, spec.name)
+        reported = error.thread_id if isinstance(error, RemoteRpcError) else None
+        return delivery.unknown_delivery(request_id, reported if matches_target(reported) else thread, spec.name)
 
 
 async def _dispatch_driver_rpc(
@@ -777,13 +791,6 @@ async def _dispatch_driver_rpc(
             acp_kwargs["mcp_config_path"] = resolved["configSource"]
         if body is None:
             raise ConfigUsageError("driver.send requires 'message'")
-        send_mode = args.get("mode")
-        if harness != "codex" and send_mode not in (None, "", "followup"):
-            raise UnsupportedCapabilityError(
-                harness,
-                f"send_mode:{send_mode}",
-                f"Harness '{harness}' does not support --mode {send_mode}; use default followup delivery",
-            )
         pre_rec = registry.store.read_session(harness, str(sid)) if harness != "codex" else None
         pre_seq = int((pre_rec or {}).get("lastSeq") or 0)
         pre_gen = int((pre_rec or {}).get("logGeneration") or 1)
@@ -893,6 +900,15 @@ async def dispatch_rpc_request(
     acp_fields = acp_v1.ACP_FIELDS.intersection(args)
     if acp_fields and op not in {"driver.create", "driver.send"}:
         raise ConfigUsageError("ACP options require driver.create or driver.send")
+    if op in {"driver.create", "driver.fork", "driver.send"} and args.get("mode") not in (None, "", "followup"):
+        if not isinstance(args.get("harness"), str):
+            raise ConfigUsageError("Explicit Codex harness required for this delivery mode")
+        harness = normalize_harness_name(args["harness"])
+        if harness != "codex":
+            raise UnsupportedCapabilityError(
+                harness, f"send_mode:{args['mode']}",
+                f"Only an explicit Codex target supports --mode {args['mode']}",
+            )
     if op.startswith("queue."):
         if op not in queue_cli.OPS:
             raise ConfigUsageError(f"Unsupported RPC op: {op}")

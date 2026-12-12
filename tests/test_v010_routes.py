@@ -23,7 +23,7 @@ from harness_mux.nodes import NodeRegistry, NodeSpec
 from harness_mux.presence import PresenceStore
 from harness_mux.state import FileLock, atomic_json, key, read_json
 from harness_mux.tasks import Tasks
-from harness_mux.transport import TransportError
+from harness_mux.transport import Rpc, RpcError, TransportError
 
 
 def strict(op, args, *keys):
@@ -900,3 +900,139 @@ async def test_queue_receiver_rechecks_boolean_capability(monkeypatch, op):
     monkeypatch.setattr(queue_cli, "handle_rpc", lambda *a, **kw: pytest.fail("dispatched unsupported op"))
     with pytest.raises(config.ConfigUsageError, match="does not advertise"):
         await rpc.dispatch_rpc_request({"protoVersion": 1, "op": op, "args": {"thread": "T"}})
+
+
+@pytest.mark.parametrize("frame", [
+    {"result": {"queuedSubmission": {"id": "Q", "clientUserMessageId": "R",
+                                     "input": [{"type": "text", "text": "hi"}]}},
+     "error": {"code": -32601, "message": "Method not found"}},
+    {"error": None}, {"error": []}, {"error": {}}, {"error": {"code": True, "message": "invalid"}},
+    {"error": {"code": "-32601", "message": "Method not found"}},
+    {"error": {"code": -32601.0, "message": "Method not found"}},
+])
+async def test_malformed_native_frame_never_retries_on_legacy(codex_route, frame):
+    s = codex_route
+    wire = Rpc("unused", "unused")
+    s.server_user_agent = "codex/0.165.0"
+    s.tasks._legacy_queue = AsyncMock(return_value={"accepted": True})
+    original = s.request
+
+    async def reply(message):
+        wire._waiting[message["id"]].set_result({"id": message["id"], **frame})
+
+    async def request(method, params):
+        if method == "thread/queue/add":
+            return await wire.request(method, params)
+        return await original(method, params)
+
+    wire._send = AsyncMock(side_effect=reply)
+    s.request = request
+    for _ in range(2):
+        result = await t2_run("send", "--thread", "T", "--mode", "queue", "--message", "hi", "--request-id", "R")
+        assert cli.status_code(result) == 7 and result["requestId"] == "R"
+        assert read_json(s.receipt("R"))["state"] == "uncertain"
+    wire._send.assert_awaited_once()
+    s.tasks._legacy_queue.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["reset", "timeout", "exception"])
+async def test_legacy_exit_keeps_uncertain_receipt(codex_route, monkeypatch, failure):
+    s = codex_route
+    s.server_user_agent = "codex/0.165.0"
+    endpoint = s.tasks.runtime.endpoint.return_value
+    endpoint.binary, endpoint.socket = "fixture", "fixture.sock"
+    original = s.request
+
+    async def request(method, params):
+        if method == "thread/queue/add":
+            raise RpcError(method, {"code": -32601, "message": "Method not found"})
+        return await original(method, params)
+
+    s.request = request
+    proc = SimpleNamespace(returncode=1 if failure == "reset" else None, kill=lambda: None, wait=AsyncMock(),
+                           communicate=AsyncMock(return_value=(b"", b"connection reset")))
+    proc.communicate.side_effect = {"timeout": TimeoutError(), "exception": RuntimeError("unknown")}.get(failure)
+    spawn = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    for _ in range(2):
+        result = await t2_run("send", "--thread", "T", "--mode", "queue", "--message", "hi", "--request-id", "R")
+        assert cli.status_code(result) == 7 and "queue check --thread T --request-id R" in result["recoveryHint"]
+        assert read_json(s.receipt("R"))["state"] == "uncertain"
+    spawn.assert_awaited_once()
+    if failure != "reset":
+        proc.wait.assert_awaited_once()
+
+
+@pytest.mark.parametrize("op", ["driver.create", "driver.fork", "driver.send"])
+@pytest.mark.parametrize("mode", ["queue", "start", "steer", "bogus"])
+def test_unsupported_driver_mode_rejected_before_dispatch(monkeypatch, capsys, op, mode):
+    dispatch = AsyncMock(return_value={})
+    monkeypatch.setattr(rpc, "_dispatch_driver_rpc", dispatch)
+    env = {"protoVersion": 1, "op": op, "requestId": "R",
+           "args": {"harness": "pi", "sessionId": "s", "message": "hi", "mode": mode}}
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(env).encode() + b"\n")))
+    assert cli.main(["rpc"]) == 2
+    assert json.loads(capsys.readouterr().out)["exitCode"] == 2
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("target", [("--name", "release"), ("--thread", "last"), ("--thread", "T12")])
+async def test_resolved_thread_survives_stdio_error_frame(codex_route, monkeypatch, capsys, target):
+    s = codex_route
+    s.row["id"] = "T1234"
+    s.tasks.send = AsyncMock(side_effect=TransportError("lost acknowledgement"))
+
+    async def call(self, op, args, **kw):
+        if op == "ping":
+            return {"capabilities": rpc.ping_capabilities()}
+        env = self._build_envelope(op, args, request_id=kw["request_id"])
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(env).encode() + b"\n")))
+        code = await rpc.run_rpc_stdio()
+        frame = capsys.readouterr().out.encode()
+        assert code == 7 and json.loads(frame)["threadId"] == "T1234"
+        return self._parse_response(frame, b"", code, mutating=True, request_id=kw["request_id"])
+
+    monkeypatch.setattr(rpc.SshTransport, "call", call)
+    result = await t2_run("--node", "lab", "send", *target, "--mode", "queue", "--message", "hi", "--request-id", "R")
+    assert cli.status_code(result) == 7 and result["threadId"] == "T1234"
+    assert result["recoveryHint"] == "hmux --node lab queue check --thread T1234 --request-id R"
+    s.tasks.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action,extra", [("update", ["--message", "new"]), ("delete", []), ("reorder", [])])
+@pytest.mark.parametrize("loss", [TransportError, ConnectionResetError])
+async def test_queue_edit_replay_keeps_recovery_hint(codex_route, action, extra, loss):
+    s = codex_route
+    s.queue.append({"id": "Q", "clientUserMessageId": "R", "input": [{"type": "text", "text": "old"}]})
+    revision = (await t2_run("queue", "list", "--thread", "T"))["revision"]
+    original = s.request
+
+    async def request(method, params):
+        if method == "thread/queue/" + action:
+            raise loss("response lost")
+        return await original(method, params)
+
+    s.request = AsyncMock(side_effect=request)
+    argv = ["queue", action, "--thread", "T", "--id", "Q", "--if-revision", revision, "--request-id", "E", *extra]
+    first = await t2_run(*argv)
+    before = s.receipt("E").read_bytes()
+    replay = await t2_run(*argv)
+    assert replay == first and cli.status_code(replay) == 7 and replay["requestId"] == "E"
+    assert replay["recoveryHint"] == "hmux --node there queue list --thread T"
+    assert read_json(s.receipt("E"))["state"] == "uncertain" and s.receipt("E").read_bytes() == before
+    assert sum(c.args[0] == "thread/queue/" + action for c in s.request.await_args_list) == 1
+
+
+@pytest.mark.parametrize("rid,reported", [("other", "T1234"), ("R", "X1234"), ("R", "T12\nother"), ("R", None)])
+async def test_resolved_thread_rejects_unrelated_or_malformed_error_frame(monkeypatch, rid, reported):
+    async def call(self, op, args, **kw):
+        if op == "ping":
+            return {"capabilities": rpc.ping_capabilities()}
+        frame = {"ok": False, "status": "delivery_unknown", "errorType": "CodexDeliveryUnknown",
+                 "requestId": rid, "threadId": reported, "exitCode": 7}
+        return self._parse_response(json.dumps(frame).encode(), b"", 7, mutating=True, request_id=kw["request_id"])
+
+    monkeypatch.setattr(rpc.SshTransport, "call", call)
+    result = await rpc.protected_codex_send(NodeSpec("lab"), "send", {"thread": "T12", "mode": "queue", "message": "hi"},
+                                            request_id="R", sender=None, origin_node="local", external=False, timeout=1)
+    assert result["threadId"] == "T12" and result["requestId"] == "R" and cli.status_code(result) == 7

@@ -318,8 +318,7 @@ async def test_budget_and_readback_loss(tmp_path):
     args = {"thread": "T", "ifRevision": queue.revision(c.rows), "queuedSubmissionId": "Q"}
     result = await queue_cli.handle_rpc("queue.delete", args, tasks=tasks, request_id="D")
     assert result["status"] == "delivery_unknown" and result["requestId"] == "D"
-    with pytest.raises(RuntimeFailure, match="uncertain"):
-        await queue_cli.handle_rpc("queue.delete", args, tasks=tasks, request_id="D")
+    assert await queue_cli.handle_rpc("queue.delete", args, tasks=tasks, request_id="D") == result
     assert sum(method.endswith("/delete") for method, _ in c.calls) == 1
 
 

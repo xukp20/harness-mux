@@ -18,7 +18,7 @@ from .tasks import Tasks
 from .transport import RpcError, TransportError
 
 
-WRITES = {"queue.update", "queue.delete", "queue.reorder"}
+WRITES = native.MANAGEMENT_OPS
 OPS = WRITES | {"queue.list", "queue.check"}
 
 

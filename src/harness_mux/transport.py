@@ -245,8 +245,15 @@ class Rpc:
                 return await future
 
             response = await asyncio.wait_for(exchange(), self.timeout if timeout is None else timeout)
+            if (not isinstance(response, dict) or type(response.get("id")) is not int
+                    or response["id"] != request_id or ("result" in response) == ("error" in response)):
+                raise TransportError(f"Malformed native RPC {method} response")
             if "error" in response:
-                raise RpcError(method, response["error"])
+                error = response["error"]
+                if (not isinstance(error, dict) or type(error.get("code")) is not int
+                        or not isinstance(error.get("message"), str)):
+                    raise TransportError(f"Malformed native RPC {method} error")
+                raise RpcError(method, error)
             result = response.get("result")
             if not isinstance(result, dict):
                 raise TransportError(f"Native RPC {method} returned a non-object result")

@@ -13,6 +13,7 @@ from .transport import RpcError, TransportError
 
 
 QUEUE = "thread/queue/"
+MANAGEMENT_OPS = frozenset({"queue.update", "queue.delete", "queue.reorder"})
 CAPABILITIES = {
     "queue.list": "codexQueueListV1",
     "queue.check": "codexDeliveryCheckV1",

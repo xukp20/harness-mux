@@ -783,13 +783,17 @@ class Tasks:
         process = await asyncio.create_subprocess_exec(*command, env={**os.environ, "CODEX_HOME": str(self.runtime.home)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **spawn_kwargs)
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            raise TransportError("Queue delivery timed out; inspect the native queue before retrying")
-        if process.returncode:
-            raise RuntimeFailure("Native queue rejected delivery: "+stderr.decode(errors="replace")[-1200:])
+            stdout, _ = await asyncio.wait_for(process.communicate(), 30)
+        except (Exception, asyncio.CancelledError) as error:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise TransportError("Legacy queue delivery unconfirmed") from error
+        if process.returncode != 0:
+            raise TransportError("Legacy queue exited without confirming delivery")
         return {"threadId": row["id"], "provider": ep.provider, "delivery": "queue", "accepted": True,
             "queueReceipt": stdout.decode(errors="replace").strip(), "turnId": None}
 
@@ -1462,6 +1466,7 @@ class Tasks:
 
     async def mutate(self, request_id, description, operation, *, bus_only=False, receipt_meta=None):
         request_id = request_id or str(uuid.uuid4())
+        protected = receipt_meta is not None or description.get("op") in codex_queue.MANAGEMENT_OPS
         root = self._bus_dir if bus_only else self.runtime.state
         path = root/"receipts"/(key(request_id)+".json")
         # Preserve the v0.4.2 fingerprint bytes for shared-directory retries.
@@ -1474,7 +1479,7 @@ class Tasks:
                     raise RuntimeFailure("Request ID already belongs to a different operation")
                 if previous["state"] == "succeeded":
                     return {**previous["result"], "requestId": request_id, "reusedReceipt": True}
-                if receipt_meta is not None and previous["state"] in ("pending", "uncertain"):
+                if protected and previous["state"] in ("pending", "uncertain", "delivery_unknown"):
                     raise TransportError("Delivery unconfirmed. Check the retained request ID.")
                 raise RuntimeFailure(f"Request {request_id} is {previous['state']}; inspect thread/history and receipt {path}, do not blindly resend")
             record = {"requestId": request_id, "fingerprint": fingerprint, "state": "pending", "started": time.time()}
@@ -1492,14 +1497,13 @@ class Tasks:
                     # claim the ID of a retained event whose receipt was removed.
                     path.unlink()
                     raise
-                uncertain = isinstance(error, (TransportError, asyncio.CancelledError))
-                if receipt_meta is not None and isinstance(error, OSError):
-                    uncertain = True
+                connection_error = protected and isinstance(error, OSError)
+                uncertain = connection_error or isinstance(error, (TransportError, asyncio.CancelledError))
                 record.update(state="uncertain" if uncertain else "failed",
                               error=type(error).__name__ if receipt_meta is not None else str(error))
                 atomic_json(path, record)
-                if receipt_meta is not None and isinstance(error, OSError):
-                    raise TransportError("Native send connection failed") from error
+                if connection_error:
+                    raise TransportError("Native write connection failed") from error
                 raise
             # A completed operation may report partial success or blocked=True. Replay it verbatim.
             result = {**result, "requestId": request_id}
