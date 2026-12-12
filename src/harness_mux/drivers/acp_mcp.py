@@ -183,6 +183,10 @@ def worker_profile(spec: dict, binary: str) -> dict:
 
 
 _SENSITIVE_KEY = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|CRED|COOKIE|BEARER|PRIVATE|PWD|API", re.I)
+_INLINE_CREDENTIAL = re.compile(
+    r"""(?:authorization|bearer|token|api[-_]?key|secret|password)(?:\s*[:=]\s*|\s+)"""
+    r"""(?:(?:bearer|basic)\s+)?["']?([^\s"',;&]+)""", re.I,
+)
 
 
 class AcpRedactor:
@@ -193,17 +197,27 @@ class AcpRedactor:
         self._tails: dict[str, str] = {}
         self._pattern = None
 
-    def protect(self, args: list[str], env: dict[str, str]) -> None:
+    def protect(self, args: list[str], env: dict[str, str], *, mcp: bool = False) -> None:
         self._sensitive.update(value for key, value in env.items()
                                if value and (len(value) >= 8 or _SENSITIVE_KEY.search(key)))
         for index, arg in enumerate(args):
             key, sep, value = arg.partition("=")
-            if not _SENSITIVE_KEY.search(key):
-                continue
-            if not sep and key.startswith("-") and index + 1 < len(args):
-                value = args[index + 1]
-            if value:
-                self._sensitive.add(value)
+            if _SENSITIVE_KEY.search(key) or key in {"--header", "-H"}:
+                if not sep and key.startswith("-") and index + 1 < len(args):
+                    value = args[index + 1]
+                # A standalone header can end in Base64 padding, not a key=value assignment.
+                if value.strip("="):
+                    self._sensitive.add(value)
+                    if key in {"--header", "-H"}:
+                        header_value = value.partition(":")[2].strip()
+                        if header_value:
+                            self._sensitive.add(header_value)
+            # Adapters can echo just the token, without the header or auth scheme.
+            self._sensitive.update(_INLINE_CREDENTIAL.findall(arg))
+            if mcp:
+                for part in (arg, arg.partition("=")[2], arg.partition(":")[2]):
+                    if len(part.strip()) >= 8:
+                        self._sensitive.add(part.strip())
         self._pattern = None
 
     def stderr(self, chunk: bytes) -> bytes:
@@ -256,6 +270,18 @@ class AcpRedactor:
         """Scrub a complete display field before clipping it to a presentation limit."""
         return "<redacted>" if any(secret in value for secret in self._sensitive) else value
 
+    def public_options(self, value: Any) -> Any:
+        """Copy option data for display without modifying the live setter IDs or values."""
+        if isinstance(value, list):
+            return [self.public_options(item) for item in value]
+        if isinstance(value, dict):
+            result = {key: self.public_options(item) for key, item in value.items()}
+            # Failure details use adapter-defined option IDs as keys.
+            if isinstance(result.get("availableValues"), dict):
+                result["availableValues"] = {self.public(k): v for k, v in result["availableValues"].items()}
+            return result
+        return self.public(value) if isinstance(value, str) else value
+
 
 class McpServers(AcpRedactor):
     """Worker-only wire data. Never persist this object or adapter stderr."""
@@ -284,7 +310,7 @@ class McpServers(AcpRedactor):
         for server in servers:
             env = server["env"]
             wire.append({**server, "env": [{"name": k, "value": v} for k, v in env.items()]})
-            self.protect(server["args"], env)
+            self.protect(server["args"], env, mcp=True)
         return wire
 
     def stderr(self, chunk: bytes) -> bytes:

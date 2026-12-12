@@ -135,8 +135,8 @@ def parse_initialize(result: dict, *, clock=time.time, redactor: AcpRedactor | N
     }
 
 
-def _prompt_completion(raw: Any) -> tuple[str, dict[str, Any]]:
-    """Classify the wire enum while preserving the original stop reason."""
+def _prompt_completion(raw: Any, redactor: AcpRedactor) -> tuple[str, dict[str, Any]]:
+    """Classify the wire enum before scrubbing unknown adapter-defined text."""
     reason = raw if isinstance(raw, str) else None
     key = reason.strip().lower() if reason else ""
     fields = {"stopReason": reason, "truncated": False}
@@ -146,6 +146,8 @@ def _prompt_completion(raw: Any) -> tuple[str, dict[str, Any]]:
     elif key not in {"end_turn", "cancelled", "refusal"}:
         problem = "Unknown" if key else "Missing or invalid"
         fields.update(truncated=None, completionWarning=f"{problem} stop reason. Normal completion is unconfirmed.")
+        if reason:
+            fields["stopReason"] = redactor.public(reason)
         key = ""
     return key, fields
 
@@ -227,8 +229,10 @@ class AcpTurn:
         return self.redactor.public(value)
 
     def snapshot(self) -> dict:
+        config = self.config.snapshot()
+        config["acpConfigOptions"] = self.redactor.public_options(config["acpConfigOptions"])
         return {
-            **self.handshake, **self.config.snapshot(),
+            **self.handshake, **config,
             "acpPhase": self.phase, "acpFailedPhase": self.failed_phase, "nativeSessionId": self.native_id,
             "acpAvailableCommands": self.commands, "acpPlan": self.plan, "acpTools": list(self.tools.values()),
             "acpIgnoredUpdates": self.ignored,
@@ -338,6 +342,8 @@ class AcpTurn:
             sid = result.get("sessionId", self.native_id)
             if not isinstance(sid, str) or not sid.strip() or (self.native_id is not None and sid != self.native_id):
                 raise RuntimeFailure(f"Invalid ACP {method} sessionId")
+            if self.native_id is None and self.public(sid) != sid:
+                raise RuntimeFailure("ACP returned sensitive data in sessionId")
             self.native_id = sid
             for (pending_id, kind), update in self._pending.items():
                 if pending_id == sid:
@@ -356,7 +362,7 @@ class AcpTurn:
             result = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": message}]})
             if not isinstance(result, dict) or "error" in result:
                 raise RuntimeFailure("Invalid ACP prompt result")
-            self.stop_reason, self.completion = _prompt_completion(result.get("stopReason"))
+            self.stop_reason, self.completion = _prompt_completion(result.get("stopReason"), self.redactor)
             projected = {k: self.public(result[k]) if isinstance(result[k], str) else result[k]
                          for k in ("truncated", "completionWarning")
                          if isinstance(result.get(k), (str, bool))}
@@ -366,7 +372,8 @@ class AcpTurn:
         except Exception as exc:
             self.failed_phase = self.phase
             if isinstance(exc, OptionFailure):
-                self.failure = exc.details
+                self.failure = self.redactor.public_options(exc.details)
+                exc.details = self.failure
             elif (not isinstance(exc, AcpCancelled)
                   and self.public(str(exc)) != str(exc)):
                 raise RuntimeFailure(f"ACP {self.phase} failed (adapter details redacted)") from None

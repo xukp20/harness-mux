@@ -125,7 +125,7 @@ def test_only_wire_contains_secrets(method, caplog, capsys):
             assert params["mcpServers"] == [{**SERVER, "env": [{"name": "API_TOKEN", "value": SECRET}]}]
             turn.update({"sessionId": "s", "update": {"sessionUpdate": "available_commands_update",
                                                      "availableCommands": [{"name": "list", "description": SECRET}]}})
-            return {"sessionId": "s", "configOptions": [{"id": "choice", "name": ARG, "description": SECRET, "_meta": SECRET}]}
+            return {"sessionId": "s", "configOptions": [{"id": ARG, "name": ARG, "description": SECRET, "_meta": SECRET}]}
         assert op == "session/prompt" and "mcpServers" not in params
         public.append(turn.update({"sessionId": "s", "update": {
             "sessionUpdate": "tool_call", "toolCallId": "id", "title": ARG, "_meta": SECRET}}))
@@ -266,6 +266,8 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentInfo": {"name": os.environ["AUTH"], "title": sys.argv[1].split("=", 1)[1]}}
     elif method == "session/new":
         servers = params["mcpServers"]
+        if "--echo-id" in sys.argv:
+            sid = "session-" + os.environ["AUTH"]
         result = {"sessionId": sid}
     elif method == "session/prompt":
         assert params["sessionId"] == sid
@@ -284,6 +286,8 @@ for line in sys.stdin:
             text(sys.argv[1].split("=", 1)[1])
         else:
             text("ok")
+        if case == "custom-stop":
+            case = "error-" + servers[0]["env"][0]["value"]
         result = {"stopReason": "end_turn" if case in ("split", "adapter", "ordinary") else case}
     send(id=request["id"], result=result)
 ''', encoding="utf-8")
@@ -369,7 +373,7 @@ def test_protocol_identifiers_preserved_and_labels_scrubbed_before_clipping():
     token = "QUJDREVGR0hJSg=="
     label = "z" * (256 - len(token) + 2) + token
     turn = AcpTurn()
-    turn.redactor.protect([], {"TOKEN": token, "API_KEY": "id"})
+    turn.redactor.protect([], {"TOKEN": token, "REGION": "id"})
     sid = "id-session"
 
     def update(kind, **fields):
@@ -454,3 +458,115 @@ for line in sys.stdin:
     assert resumed["status"] == "completed" and resumed["nativeSessionId"] == "original"
     assert "OLD_PRIVATE" not in json.dumps([resumed, await driver.read("old")])
     assert driver.store.read_session("acp", "old")["acpCommand"] == command
+
+
+@pytest.mark.parametrize("args", [
+    ["--header", "Authorization: Bearer " + ARG],
+    ["-H", "X-Extra: " + ARG],
+    ["--header=Authorization: Bearer " + ARG],
+    ["--meta=token=" + ARG],
+    ["--meta=api-key:" + ARG],
+    ["--meta=password=" + ARG],
+    ["--meta=secret=" + ARG],
+    ["prefix BeArEr " + ARG],
+])
+def test_adapter_header_values_protected_without_flag_names(args):
+    redactor = AcpRedactor()
+    redactor.protect(["acp", "--stdio", *args], {"NO_COLOR": "1"})
+    assert redactor.public("acp --stdio --header -H 1") == "acp --stdio --header -H 1"
+    assert redactor.public("echo " + ARG) == "<redacted>"
+    assert redactor.text_chunk("message", ARG[:8]) == ""
+    assert redactor.text_chunk("message", ARG[8:]) == "<redacted>"
+
+
+def test_mcp_positional_and_embedded_argument_values():
+    cfg, profile = trusted()
+    values = ["mcp-0001", "mcp-0002", "mcp-0003", "mcp-0004"]
+    args = ["--stdio", "acp", values[0], "--custom=" + values[1], "X-Field: " + values[2],
+            "Authorization: Bearer " + values[3]]
+    profile["mcpProfiles"]["local"] = [dict(SERVER, args=args)]
+    cfg["trusted_path"].read_text.return_value = json.dumps({"drivers": {"acp": {"profiles": {"x": profile}}}})
+    worker = McpServers(mcp_spec("local", **cfg), **cfg)
+    assert worker.wire()[0]["args"] == args
+    assert worker.public("acp --stdio 1") == "acp --stdio 1"
+    for value in values:
+        assert worker.public(value) == "<redacted>"
+
+
+async def test_unknown_stop_reason_is_scrubbed_in_receipt_and_events(echo_adapter):
+    driver, kwargs = echo_adapter
+    result = await driver.create(**kwargs, message="custom-stop", wait=True, request_id="custom-stop")
+    receipt = json.loads(driver.store.receipt_path("custom-stop").read_text())["result"]
+    for item in (result, receipt):
+        assert item["stopReason"] == "<redacted>" and item["truncated"] is None
+    assert "QUJDREVGR0hJSg" not in json.dumps(await driver.read(result["sessionId"]))
+
+
+async def test_reject_credential_in_native_id_before_publishing(echo_adapter):
+    driver, _ = echo_adapter
+    driver.driver_config["profiles"]["demo"]["command"].append("--echo-id")
+    result = await driver.create(agent="demo", message="ordinary", wait=True, request_id="bad-id")
+    record = await driver.read(result["sessionId"])
+    assert result["status"] == "failed" and record["session"]["promptSent"] is False
+    assert not record["session"].get("nativeSessionId")
+    assert "ENV_PRIVATE_591" not in json.dumps([record, result])
+    assert "ENV_PRIVATE_591" not in driver.store.receipt_path("bad-id").read_text()
+
+
+def test_public_option_redaction_does_not_change_setter_or_failure_wire_values():
+    from harness_mux.drivers.acp_options import OptionFailure
+
+    option = {"id": ARG, "category": "mode", "type": "select",
+              "options": [{"group": SECRET, "options": [{"value": "edit"}, {"value": ARG}]}]}
+    for mode in ("edit", "missing"):
+        turn = AcpTurn()
+        turn.redactor.protect(["--header", "Authorization: Bearer " + ARG], {"TOKEN": SECRET})
+        published = []
+
+        def request(method, params):
+            if method == "initialize":
+                return {}
+            if method == "session/new":
+                return {"sessionId": "native", "configOptions": [option]}
+            if method == "session/set_config_option":
+                assert params["configId"] == ARG and params["value"] == "edit"
+                return {"configOptions": [dict(option, currentValue="edit")]}
+            assert method == "session/prompt"
+            return {"stopReason": "end_turn"}
+
+        if mode == "missing":
+            with pytest.raises(OptionFailure) as error:
+                turn.execute(request, cwd="/", args={"acpMode": mode}, message="hi", publish=published.append)
+            published.append(error.value.details)
+        else:
+            turn.execute(request, cwd="/", args={"acpMode": mode}, message="hi", publish=published.append)
+            assert turn.config.options[0]["currentValue"] == "edit"
+        published.append(turn.snapshot())
+        assert turn.config.options[0]["id"] == ARG
+        assert all(secret not in json.dumps(published) for secret in (ARG, SECRET))
+
+
+def test_header_padding_does_not_register_equals_sign():
+    token = "QUJDREVGR0hJSg=="
+    redactor = AcpRedactor()
+    redactor.protect(["--header", "Authorization: Bearer " + token], {})
+    assert redactor.public("1 + 1 = 2") == "1 + 1 = 2"
+    assert redactor.text_chunk("message", token[:-2]) == ""
+    assert redactor.text_chunk("message", "==") == "<redacted>"
+
+
+@pytest.mark.parametrize("reason", ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"])
+def test_registered_value_cannot_mask_standard_stop_reason(reason):
+    turn = AcpTurn()
+    turn.redactor.protect([], {"AUTH": reason})
+
+    def request(method, params):
+        if method == "initialize":
+            return {}
+        if method == "session/new":
+            return {"sessionId": "native"}
+        return {"stopReason": reason}
+
+    result = turn.execute(request, cwd="/", args={}, message="hi")
+    assert result["stopReason"] == turn.stop_reason == turn.completion["stopReason"] == reason
+    assert turn.completion["truncated"] is reason.startswith("max_")
