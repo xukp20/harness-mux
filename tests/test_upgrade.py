@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -727,6 +728,33 @@ def _source(tmp_path, version="1.0.0"):
 
 
 class TestBreakingUpgrade:
+    @pytest.mark.parametrize("node", ["local", "mac"])
+    def test_cli_preserves_upgrade_context(self, upgrade_env, tmp_path, monkeypatch, capsys, node):
+        config = tmp_path / "selected config.json"
+        config.write_text(json.dumps({"nodes": {"mac": {"target": "other", "remoteCpr": "hmux"}}}))
+        state = tmp_path / "selected state"
+        (state / "receipts").mkdir(parents=True)
+        (state / "receipts/task.json").write_text('{"state":"pending","external":true}')
+        monkeypatch.setenv("HMUX_STATE_DIR", str(tmp_path / "wrong-state"))
+        monkeypatch.setenv("HMUX_CONFIG_FILE", str(tmp_path / "wrong.json"))
+        monkeypatch.setenv("HMUX_NODE", "mac")
+        flags = ["--config-file", str(config), "--state-dir", str(state), "--node", node]
+        with patch.object(upg, "fetch_release_metadata", return_value={
+            "version": "1.0.0", "repo": upg.DEFAULT_REPO, "assets": {},
+        }), patch("harness_mux.rpc.SshTransport.call", return_value={"version": "0.10.3"}) as ping:
+            assert cli_main([*flags, "upgrade", "--check"]) == 0
+            report = json.loads(capsys.readouterr().out)["breaking"]
+            if node == "local":
+                assert "nodes.mac.remoteCpr" in report["findings"]
+                assert report["inFlightExternalReceipts"] == 1
+                ping.assert_not_awaited()
+            else:
+                ping.assert_awaited_once()
+            assert cli_main([*flags, "upgrade"]) == 2
+            error = json.loads(capsys.readouterr().err)["error"]
+            retry = ["hmux", *flags, "upgrade", "--version", "1.0.0", "--accept-breaking"]
+            assert error.endswith(subprocess.list2cmdline(retry) if os.name == "nt" else shlex.join(retry))
+
     @pytest.mark.parametrize("force", [False, True])
     @pytest.mark.parametrize("accept", [False, True])
     def test_force_and_accept_are_independent(self, upgrade_env, tmp_path, monkeypatch, force, accept):
@@ -887,6 +915,30 @@ class TestBreakingUpgrade:
 
 
 class TestRemoteBreakingUpgrade:
+    async def test_explicit_remote_python_beats_path_wheel(self, tmp_path):
+        src = _make_fake_bundle_source(tmp_path, version="1.0.0")
+        package = src / "src/harness_mux"
+        with (package / "upgrade.py").open("a") as module:
+            module.write("""
+_detect_shim_wheel_python = lambda **kw: ("/B/bin/hmux", "/B/bin/python")
+_probe_wheel_python = lambda py: (True, "0.10.2" if str(py) == sys.executable else "1.0.0")
+_run_wheel_upgrade = lambda path, **kw: {"python": kw["wheel_python"]}
+""")
+        bundle = tmp_path / "bundle.zip"
+        _pack_zip(src, bundle)
+        spec = NodeSpec(name="mac", target="mac", ssh_multiplex=False,
+                        remote_command=["/A/bin/python", "-m", "harness_mux.cli"])
+        run = subprocess.run
+
+        def bootstrap(argv, **kwargs):
+            assert argv[-1].startswith("/A/bin/python -I -B -c ")
+            return run([sys.executable, "-I", "-B", "-c", upg._REMOTE_BOOTSTRAP_PY], **kwargs)
+
+        with patch("harness_mux.rpc.SshTransport.call", return_value={"version": "0.10.2"}), \
+                patch.object(upg.subprocess, "run", side_effect=bootstrap):
+            result = await upg.run_remote_push_upgrade(spec, from_file=bundle, mode="wheel", accept_breaking=True)
+        assert result["remote"]["wheel"]["python"] == sys.executable
+
     @pytest.mark.parametrize("remote_version", ["v0.10.3", None, "invalid"])
     async def test_ping_only_before_confirmation(self, remote_version):
         spec = NodeSpec(name="mac", target="mac")

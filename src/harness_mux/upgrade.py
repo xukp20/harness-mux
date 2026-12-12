@@ -658,6 +658,7 @@ def detect_local_installation(
     *,
     home_overrides: dict[str, Path | None] | None = None,
     extra_shim_paths: list[str] | None = None,
+    prefer_launcher_python: bool = False,
 ) -> dict[str, Any]:
     """Detect how harness-mux is currently installed on this machine."""
     overrides = home_overrides or {}
@@ -688,10 +689,16 @@ def detect_local_installation(
     elif (module_path.parents[2] / ".git").exists():
         running_kind = "editable"
 
-    shim_path, shim_wheel_py = _detect_shim_wheel_python(extra_shim_paths=extra_shim_paths)
-    if wheel_python is None and shim_wheel_py is not None:
-        wheel_python = shim_wheel_py
-        _, wheel_version = _probe_wheel_python(Path(shim_wheel_py))
+    if prefer_launcher_python:
+        # The remote bootstrap runs under the configured Python, even when PATH points elsewhere.
+        shim_path = None
+        installed, wheel_version = _probe_wheel_python(Path(sys.executable))
+        wheel_python = sys.executable if installed else None
+    else:
+        shim_path, shim_wheel_py = _detect_shim_wheel_python(extra_shim_paths=extra_shim_paths)
+        if wheel_python is None and shim_wheel_py is not None:
+            wheel_python = shim_wheel_py
+            _, wheel_version = _probe_wheel_python(Path(shim_wheel_py))
 
     has_ts = bool(tool_sources_targets)
     has_wheel = wheel_python is not None
@@ -1074,15 +1081,17 @@ def _run_wheel_upgrade(
     }
 
 
-def _local_findings(home: Path | None) -> tuple[list[str], int]:
+def _local_findings(
+    home: Path | None, config_file: str | Path | None = None, state_dir: str | Path | None = None,
+) -> tuple[list[str], int]:
     from .config import _config_base, _default_state_dir, default_config_path
 
     findings = sorted(key for key in os.environ if key.startswith("CPR_"))
     legacy = legacy_config_path(_config_base()).expanduser()
     config = {}
     try:
-        active = default_config_path()
-        if not active.exists() and env_get("HMUX_CONFIG_FILE") is None:
+        active = default_config_path(config_file)
+        if config_file is None and not active.exists() and env_get("HMUX_CONFIG_FILE") is None:
             active = legacy
     except (OSError, ValueError, RuntimeError):
         findings.append("Could not locate active config.json")
@@ -1115,7 +1124,7 @@ def _local_findings(home: Path | None) -> tuple[list[str], int]:
 
     external = unknown = 0
     try:
-        raw = env_get("HMUX_STATE_DIR")
+        raw = state_dir if state_dir is not None else env_get("HMUX_STATE_DIR")
         if raw is None:
             raw = home / HOME_STATE_NAME if home else config.get("stateDir")
         state = Path(str(raw).strip()).expanduser() if raw else _default_state_dir(ADAPTERS["codex"].home())
@@ -1145,6 +1154,8 @@ def _breaking_report(
     from_file: str | Path | None, expected_sha256: str | None, repo: str, mode: str, target: str,
     python_exe: str | None, skip_deps: bool, force: bool, timeout: float,
     home: Path | None = None, node: str | None = None,
+    config_file: str | Path | None = None, state_dir: str | Path | None = None,
+    explicit_local_node: bool = False,
 ) -> dict[str, Any]:
     major = parse_semver(target_ver)[0]
     affected = {
@@ -1154,7 +1165,7 @@ def _breaking_report(
     findings, count = [], None
     notes = []
     if node is None and (preview or affected):
-        findings, count = _local_findings(home)
+        findings, count = _local_findings(home, config_file, state_dir)
     if affected:
         summary = ", ".join(f"{name} ({ver or 'unknown'})" for name, ver in affected.items())
         notes.append(f"Major upgrade to {target_ver} from {summary}. "
@@ -1167,8 +1178,12 @@ def _breaking_report(
                          f"In-flight --external receipts: {count}. Drain in-flight tasks before upgrading.")
         if not accepted:
             argv = ["hmux"]
-            if node is not None:
-                argv.extend(["--node", node])
+            if config_file is not None:
+                argv.extend(["--config-file", str(config_file)])
+            if state_dir is not None:
+                argv.extend(["--state-dir", str(state_dir)])
+            if node is not None or explicit_local_node:
+                argv.extend(["--node", node or "local"])
             if home:
                 argv.extend(["--home", str(home)])
             argv.append("upgrade")
@@ -1195,6 +1210,9 @@ def _breaking_report(
 
 def run_local_upgrade(
     *,
+    config_file: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    explicit_local_node: bool = False,
     check_only: bool = False,
     version: str | None = None,
     from_file: str | Path | None = None,
@@ -1211,6 +1229,7 @@ def run_local_upgrade(
     timeout: float = DEFAULT_TIMEOUT,
     home_overrides: dict[str, Path | None] | None = None,
     extra_shim_paths: list[str] | None = None,
+    prefer_launcher_python: bool = False,
 ) -> dict[str, Any]:
     if check_only and dry_run:
         dry_run = False
@@ -1221,7 +1240,9 @@ def run_local_upgrade(
     if timeout <= 0:
         raise UpgradeUsageError("--timeout must be positive")
 
-    detected = detect_local_installation(home_overrides=home_overrides, extra_shim_paths=extra_shim_paths)
+    detected = detect_local_installation(
+        home_overrides=home_overrides, extra_shim_paths=extra_shim_paths, prefer_launcher_python=prefer_launcher_python,
+    )
     current_ver = detected["currentVersion"]
     install_python = str(python_exe or detected["python"])
 
@@ -1275,6 +1296,7 @@ def run_local_upgrade(
     report = _breaking_report(
         {"launcher": current_ver, **installed} if writes else {}, target_ver,
         accepted=accept_breaking, preview=check_only or dry_run, home=(home_overrides or {}).get("codex"),
+        config_file=config_file, state_dir=state_dir, explicit_local_node=explicit_local_node,
         from_file=from_file, expected_sha256=expected_sha256, repo=repo, mode=mode, target=target,
         python_exe=python_exe, skip_deps=skip_deps, force=force, timeout=timeout,
     )
@@ -1533,6 +1555,17 @@ with tempfile.TemporaryDirectory(prefix="hmux-remote-upgrade-") as tmp:
     try:
         raw_overrides = payload.get("homeOverrides") or {}
         overrides = {k: pathlib.Path(v) for k, v in raw_overrides.items() if v}
+        launcher = {}
+        if payload.get("explicitPython") and payload.get("mode") != "tool-sources":
+            import inspect
+            if "prefer_launcher_python" in inspect.signature(mod.run_local_upgrade).parameters:
+                launcher["prefer_launcher_python"] = True
+            else:
+                # Older bundles only accept shim hints. Verify the sibling shim before trusting it.
+                shim = pathlib.Path(sys.executable).with_name("hmux.exe" if os.name == "nt" else "hmux")
+                if not shim.is_file() or mod._inspect_shim_file(shim)[1] != sys.executable:
+                    raise ValueError("Cannot verify the configured Python's hmux launcher. Upgrade locally on the target node.")
+                payload["extraShimPaths"] = [str(shim)]
         res = mod.run_local_upgrade(
             from_file=bundle_path,
             wheel_file=wheel_path,
@@ -1545,6 +1578,7 @@ with tempfile.TemporaryDirectory(prefix="hmux-remote-upgrade-") as tmp:
             dry_run=bool(payload.get("dryRun", False)),
             home_overrides=overrides or None,
             extra_shim_paths=payload.get("extraShimPaths") or None,
+            **launcher,
             **({"accept_breaking": True} if payload.get("acceptBreaking") else {}),
         )
         print(json.dumps({"ok": True, "result": res}, ensure_ascii=True))
@@ -1580,7 +1614,7 @@ def _infer_remote_python_command(spec: Any, remote_os: str) -> tuple[str, list[s
     tokens = _parse_remote_command_tokens(spec, remote_os)
     if tokens:
         first = tokens[0]
-        if "python" in Path(first).name.lower():
+        if "python" in PureWindowsPath(first).name.lower():
             explicit_py = first
         else:
             launcher_path = first
@@ -1647,6 +1681,8 @@ def _infer_remote_python_command(spec: Any, remote_os: str) -> tuple[str, list[s
 async def run_remote_push_upgrade(
     spec: Any,
     *,
+    config_file: str | Path | None = None,
+    state_dir: str | Path | None = None,
     check_only: bool = False,
     version: str | None = None,
     from_file: str | Path | None = None,
@@ -1715,6 +1751,7 @@ async def run_remote_push_upgrade(
     cmp = compare_versions(remote_ver, target_ver) if remote_ver else -1
     report = _breaking_report(
         {"remote": remote_ver}, target_ver, accepted=accept_breaking, preview=check_only or dry_run,
+        config_file=config_file, state_dir=state_dir,
         node=spec.name, from_file=from_file, expected_sha256=expected_sha256, repo=repo, mode=mode, target=target,
         python_exe=python_exe, skip_deps=skip_deps, force=force, timeout=timeout,
     )
@@ -1825,6 +1862,8 @@ async def run_remote_push_upgrade(
             "dryRun": False,
             "homeOverrides": home_overrides,
             "extraShimPaths": extra_shims,
+            # An explicit Python command starts the bootstrap directly, without a launcher shim.
+            "explicitPython": bool(spec.remote_command and not extra_shims),
         }
         if major >= 1 and accept_breaking:
             wire_payload["acceptBreaking"] = True

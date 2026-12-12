@@ -1915,6 +1915,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             if remote_spec is not None:
                 return await run_remote_push_upgrade(
                     remote_spec,
+                    config_file=args.config_file,
+                    state_dir=args.state_dir,
                     check_only=args.check,
                     version=args.version,
                     from_file=args.from_file,
@@ -1930,6 +1932,9 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     timeout=args.timeout,
                 )
         return run_local_upgrade(
+            config_file=args.config_file,
+            state_dir=args.state_dir,
+            explicit_local_node=args.node is not None and node_arg == "local",
             check_only=args.check,
             version=args.version,
             from_file=args.from_file,
