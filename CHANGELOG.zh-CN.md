@@ -4,6 +4,16 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.10.0] - 2026-12-12
+
+- ACP v1 优先用 `session/resume` 恢复会话，隔离 `session/load` 的历史回放，并标明仅支持单轮的适配器。发送提示前校验模型、模式、推理强度与速度，展示生效的权限策略，支持逐轮选择目标端预设的 stdio MCP 配置。
+- 新增跨节点只读 `snapshot`、终端 `ui` 和 `snapshot --events --format jsonl`，报告数据缺口与覆盖范围，不启动服务或推进等待游标。仅索引读取、单轮档位和指定回合分叉均按实际连接的 Codex 服务端握手判断支持情况。
+- Codex `send --mode queue` 在支持时使用原生队列。新增 `queue list/check/update/delete/reorder`，编辑时校验队列修订值。空闲线程可用 `send --mode start --service-tier-for-turn` 指定单轮档位。退出码 `7` 表示 `delivery_unknown`，请先按原请求 ID 核验。
+- Codex 写入统一由 `Tasks.mutate` 记录回执，保留旧请求指纹。需要新 ACP 选项、队列投递、单轮档位或指定回合分叉的远端写入先核对能力，再通过 `v1.strict` 发送，缺少支持时不会静默丢弃字段。
+- `search` 支持标题、正文、单线程 `--occurrences` 定位与逐节点续页。标题搜索耗尽 32 页预算后，续页仍可补查实时线程。Codex `fork --last-turn` 保留指定的已完成回合，核验子线程后才允许发送。改名回执丢失时保留子线程 ID，重放仍阻止首条消息。分叉结果未知时返回 `retryable=false`。
+- 本机 `handoff prepare` 和 `handoff verify` 配合 `mail` 或 `inbox` 传递文件引用与 SHA-256 摘要。文件需另行提供，本版没有 `handoff fetch`。RPC 请求和响应各占一行 JSON。
+- 安装包收录五组中英文专题文档，四个 Skill 增加相关命令与文档入口。
+
 ## [0.9.2] - 2026-12-12
 
 - Codex 在连接和写回执前拒绝 `--permission-mode`（退出 `2`）。既有任务的权限默认值和请求摘要保持不变。

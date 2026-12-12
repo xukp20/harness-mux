@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.9.2-blue?style=flat-square" alt="Version 0.9.2" />
+  <img src="https://img.shields.io/badge/version-0.10.0-blue?style=flat-square" alt="Version 0.10.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
@@ -31,6 +31,13 @@
 </p>
 
 ---
+
+## New in v0.10.0
+
+- Inspect sessions across nodes with [`snapshot`, `ui` and JSONL events](docs/snapshot-ui.md). [Search history](docs/history-search.md) and fork a Codex thread through an exact completed turn.
+- [Manage the Codex queue](docs/codex-queue.md), check delivery by request ID and override the service tier for one turn. Exit `7` means delivery is unknown. Check the receipt before acting.
+- [ACP v1](docs/acp-v1.md) negotiates session recovery and settings, reports the effective permission policy and accepts named MCP profiles.
+- [Prepare and verify handoffs locally](docs/handoff.md). Send the document via `mail` or `inbox` and provide referenced files separately.
 
 ## What It Does
 
@@ -127,7 +134,7 @@ Codex rejects `--permission-mode` with exit `2`. Tasks use full access with no a
 
 ### Option 1: Portable Release Bundle (Recommended, Includes Skills & Dependencies)
 
-Download `harness-mux-v0.9.2-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.10.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -136,7 +143,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-0.9.2-py3-none-any.whl
+python -m pip install harness_mux-0.10.0-py3-none-any.whl
 hmux doctor
 ```
 

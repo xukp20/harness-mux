@@ -117,9 +117,24 @@ hmux wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
 | `unarchive` | `codexUnarchive` |
 | `compact` | `codexCompact` |
 
+### v0.10.0
+
+新增的 `ping.capabilities` 键表示 hmux 协议支持。实际可用性还取决于目标适配器或 Codex 服务端。需要新 ACP 选项、Codex 入队、单轮档位或指定回合分叉的远端请求先检查能力，再以 `v1.strict` 发送原操作、参数及 `requires`。接收端分派前再次校验。
+
+| 功能 | 能力键 |
+| --- | --- |
+| ACP 恢复、选项、权限与 MCP | `acpResumeV1`, `acpConfigOptionsV1`, `acpPolicyInfoV1`, `acpMcpProfileV1` |
+| 只读快照与增量读取 | `readOnlySnapshotV1`, `readOnlyTailV1` |
+| Codex 队列与投递核验 | `codexQueueAddV1`, `codexQueueListV1`, `codexQueueUpdateV1`, `codexQueueDeleteV1`, `codexQueueReorderV1`, `codexDeliveryCheckV1` |
+| Codex 单轮档位与指定回合分叉 | `codexServiceTierForTurnV1`, `codexForkLastTurnV1` |
+| 历史搜索、Codex 正文与匹配位置 | `historySearchV1`, `codexTextSearchV1`, `codexSearchOccurrencesV1` |
+| 交接引用文档 | `handoffRefsV1` |
+
+`handoff prepare` 和 `handoff verify` 仅在本机执行。通过 `mail` 或 `inbox` 发送交接单，文件另行提供。本版不支持 `handoff fetch`。`run_rpc_stdio` 的请求与响应各为一行 JSON，不传输二进制流。
+
 ## 5. 协议、投递语义与安全边界
 
 - **两阶段远端 `wait`（`peek` + `commit`）**：远端先以 `peek` 返回事件与 `commitToken`，本地刷完 stdout 后再回调 `commit` 推进远端游标，确保至少一次投递且按事件 ID 去重。
 - **断线即清理与 Epoch 租约**：远端 `wait` 监听 `stdin` EOF，SSH 断开立即释放门铃与租约；新 epoch 可抢占旧租约并隔离迟到重放请求。
-- **不确定传输（`delivery_unknown`）**：变更命令在发送前本地生成 `requestId`，若 SSH 中途断链（退出 `255`），返回退出码 `7` 及 `{"status": "delivery_unknown", "retryable": true}`，请先核查线程和回执，只能用原 `requestId` 重试相同请求。
+- 投递结果未知时，CLI 返回 `delivery_unknown` 并退出 `7`。保留原 `requestId`，先核对目标状态与回执。若 `retryable=false`，不要自动重试。指定回合分叉丢失回执时始终不可自动重试。
 - **安全选项白名单**：`sshOptions` 拒绝 `ProxyCommand`、`LocalCommand`、`PermitLocalCommand`、`StrictHostKeyChecking=no`、`UserKnownHostsFile=/dev/null`；用户载荷绝不拼接进远端命令行；跨跳 `--external` 写入自动附带 `@<originNode>` 署名。

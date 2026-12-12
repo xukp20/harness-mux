@@ -138,7 +138,7 @@ def remote_result(result, request_id, last_turn_id, *, expected_source_id, first
             and _matches_source(result.get("sourceThreadId"), expected_source_id)):
         if (result.get("requestId") == request_id and result.get("blocked") is True
                 and result.get("status") in ("incomplete", "delivery_unknown")):
-            return result
+            return dict(result, retryable=False)
         if not first_turn_requested and result.get("requestId") == request_id and may_continue(result):
             return result
         # A compound command may carry the turn's status after --wait.
@@ -187,7 +187,7 @@ async def fork(source, target, thread_id, last_turn_id, *, supports=None, params
         if not _exact_id(child_id):
             raise ValueError
     except (Exception, asyncio.CancelledError):
-        return dict(receipt, status="delivery_unknown", reason="forkReplyUnconfirmed")
+        return dict(receipt, status="delivery_unknown", reason="forkReplyUnconfirmed", retryable=False)
     receipt.update(childId=child_id, threadId=child_id, status="incomplete", partial=True)
     if child_id == thread_id:
         return dict(receipt, reason="sourceReturned")

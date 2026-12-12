@@ -136,6 +136,21 @@ Upgrade both peers to v0.9.2+. The caller sends `ping` first and requires boolea
 | `unarchive` | `codexUnarchive` |
 | `compact` | `codexCompact` |
 
+### v0.10.0
+
+The new `ping.capabilities` keys describe hmux protocol support. Availability also depends on the target adapter or Codex server. For new ACP options, Codex queue submission, per-turn tiers and exact forks, the caller checks support and sends the operation, arguments and `requires` in `v1.strict`. The receiver validates them before dispatch.
+
+| Feature | Capability keys |
+| --- | --- |
+| ACP recovery, settings, policy and MCP | `acpResumeV1`, `acpConfigOptionsV1`, `acpPolicyInfoV1`, `acpMcpProfileV1` |
+| Read-only snapshot and tail | `readOnlySnapshotV1`, `readOnlyTailV1` |
+| Codex queue and delivery checks | `codexQueueAddV1`, `codexQueueListV1`, `codexQueueUpdateV1`, `codexQueueDeleteV1`, `codexQueueReorderV1`, `codexDeliveryCheckV1` |
+| Codex per-turn tier and exact fork | `codexServiceTierForTurnV1`, `codexForkLastTurnV1` |
+| History search, Codex text and occurrences | `historySearchV1`, `codexTextSearchV1`, `codexSearchOccurrencesV1` |
+| Handoff reference documents | `handoffRefsV1` |
+
+`handoff prepare` and `handoff verify` run locally. Send the document via `mail` or `inbox` and supply files separately. There is no `handoff fetch`. `run_rpc_stdio` reads one JSON line and writes one JSON line, with no binary stream.
+
 ---
 
 ## 5. Wire Protocol & Delivery Semantics
@@ -154,7 +169,7 @@ Upgrade both peers to v0.9.2+. The caller sends `ping` first and requires boolea
   - Repeated epochs are also rejected after release. Wait clients send millisecond timestamps with a per-process monotonic increment. Receivers compare those timestamps with persisted microsecond epochs from earlier builds on the same time scale.
 - **Uncertain transport (`delivery_unknown`)**:
   - Mutating commands always generate `requestId` locally before transport.
-  - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can check state and receipts before retrying the identical request with the **same** `requestId`.
+  - The CLI reports `delivery_unknown` with exit `7` when delivery cannot be confirmed. Keep the original `requestId` and inspect the target and receipt. Never retry automatically when `retryable=false`. Lost exact-fork replies always set this flag to false.
 - **Asymmetric networks (e.g., Windows/Mac laptop -> Linux server)**:
   - Remote nodes never SSH back to the caller. Replies are written to a bus reachable by the responder, and the initiating laptop pulls or runs cross-node `wait` over its outbound SSH connection.
 

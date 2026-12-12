@@ -4,6 +4,16 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.10.0] - 2026-12-12
+
+- ACP v1 prefers `session/resume`, isolates replay during `session/load` and reports single-turn adapters. It validates model, mode, effort and speed before prompting, reports the effective permission policy and accepts target-defined stdio MCP profiles per turn.
+- Added read-only `snapshot`, terminal `ui` and `snapshot --events --format jsonl` across nodes. They report gaps and partial coverage without starting services or advancing wait cursors. Index-only reads, per-turn tiers and exact forks check the connected Codex server's handshake.
+- Codex `send --mode queue` uses the native queue when supported. Added `queue list/check/update/delete/reorder`, revision checks for edits and `--service-tier-for-turn` for idle `send --mode start`. Exit `7` means `delivery_unknown`. Check the original request ID before acting.
+- Unified Codex write receipts in `Tasks.mutate` and preserved legacy request fingerprints. Remote writes that require new ACP options, queue submission, per-turn tiers or exact forks use capability checks and `v1.strict` without silently dropping fields.
+- Added title and text `search`, single-thread `--occurrences` and per-node cursors. Title search can still include live threads after a 32-page continuation. Codex `fork --last-turn` includes the selected completed turn and verifies the child before sending. A lost rename reply preserves the child ID and blocks the first message on replay. Unconfirmed forks report `retryable=false`.
+- Local `handoff prepare` and `handoff verify` share file references and SHA-256 digests via `mail` or `inbox`. Files travel separately. There is no `handoff fetch`. RPC keeps one JSON line in each direction.
+- Packaged five bilingual guides and updated all four skills with links to the relevant commands.
+
 ## [0.9.2] - 2026-12-12
 
 - Codex rejects `--permission-mode` with exit `2` before connecting or writing receipts. Existing permission defaults and request fingerprints stay unchanged.

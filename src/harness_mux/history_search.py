@@ -253,6 +253,7 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
     hits, seen = {}, set(state.get("seen", []))
     start = cursor = state.get("native")
     exhausted = False
+    supplemented = False
     page_limited = False
     try:
         while len(hits) < opts["limit"] and budget.pages < MAX_PAGES:
@@ -281,6 +282,7 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
             warnings.add("nativeTruncated")
         elif title and not opts["archived"] and not state.get("loaded"):
             await _supplement([conn, *extra_connections], initial_ids, sessions_root, opts, budget, hits, seen, warnings)
+            supplemented = True
     except (_Limit, TimeoutError):
         warnings.add("nativeTruncated")
     rows = [row for row in hits.values() if _hash(row["sessionId"]) not in seen]
@@ -291,7 +293,7 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
     if overflow:
         # Replay the same native position for displaced rows. Keep only ID hashes.
         cursor = start
-    else:
+    elif supplemented:
         state["loaded"] = True
     if title:
         seen.update(_hash(row["sessionId"]) for row in rows if overflow or row["coverage"] != "indexedTitle")

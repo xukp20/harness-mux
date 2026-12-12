@@ -132,7 +132,7 @@ async def test_uncertain_receipt_survives_replay(pair, fault, tmp_path):
         assert result["boundaryVerified"] is False and result["sourceThreadId"] == "parent"
         assert bool(result.get("reusedReceipt")) == bool(index)
         if fault in ("lost", "noId"):
-            assert result["status"] == "delivery_unknown"
+            assert result["status"] == "delivery_unknown" and result["retryable"] is False
         else:
             assert result["childId"] == child.reply["thread"]["id"]
     assert [m for m, _ in child.calls].count("thread/fork") == 1
@@ -181,3 +181,11 @@ def test_remote_result_binds_resolved_source(target, confirmed):
     assert result["boundaryVerified"] is confirmed
     if not confirmed:
         assert result["status"] == "delivery_unknown" and result["retryable"] is False
+
+
+@pytest.mark.parametrize("status", ["incomplete", "delivery_unknown"])
+def test_remote_blocked_fork_never_authorizes_retry(status):
+    reply = dict(requestId="F", sourceThreadId="T", lastTurnId="U", status=status,
+                 blocked=True, retryable=True, reason="lost")
+    result = fork.remote_result(reply, "F", "U", expected_source_id="T", first_turn_requested=True)
+    assert result == dict(reply, retryable=False)

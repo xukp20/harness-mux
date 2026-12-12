@@ -1211,6 +1211,8 @@ def fork_route(codex_route):
             return {"thread": {"id": "C", "turns": []}, "model": "m", "reasoningEffort": "high"}
         if method == "thread/name/set":
             assert tid == "C"
+            if env.drop == "renameLost":
+                raise TransportError("unknown rename reply")
             if env.drop == "rename":
                 raise RpcError(method, {"code": -32603, "message": "name unavailable"})
             return {}
@@ -1240,7 +1242,7 @@ async def _t4_fork(env, route, turn="U2"):
 
 
 @pytest.mark.parametrize("route", ["local", "fork", "driver.fork", "driver"])
-@pytest.mark.parametrize("failure", [None, "child", "later", "fork", "origin", "rename"])
+@pytest.mark.parametrize("failure", [None, "child", "later", "fork", "origin", "rename", "renameLost"])
 async def test_t4_exact_fork_and_replay(fork_route, route, failure):
     env = fork_route
     env.drop = failure
@@ -1263,16 +1265,20 @@ async def test_t4_exact_fork_and_replay(fork_route, route, failure):
     assert not {"path", "beforeTurnId"}.intersection(params)
     assert params["modelProvider"] == "dst" and params["config"]["model_reasoning_effort"] == "high"
     if failure:
+        rename_attempted = failure in ("rename", "renameLost")
+        reasons = {"rename": "renameFailed", "renameLost": "renameUnknown", "origin": "missingSource"}
         for row in (result, replay, record["result"]):
-            assert row["blocked"] is True and row["boundaryVerified"] is (failure == "rename")
-            if failure in ("rename", "origin"):
+            assert row["blocked"] is True and row["boundaryVerified"] is rename_attempted
+            if failure == "fork":
+                assert row["retryable"] is False
+            if failure in reasons:
                 assert row["partial"] is True and row["created"] is True
-                assert row["reason"] == ("renameFailed" if failure == "rename" else "missingSource")
+                assert row["reason"] == reasons[failure]
             assert row["sourceThreadId"] == "T" and row["childId"] == (None if failure == "fork" else "C")
             assert row["status"] == ("delivery_unknown" if failure == "fork" else "incomplete")
         assert not env.receipt("F:send").exists()
         env.tasks.send.assert_not_called()
-        assert sum(m == "thread/name/set" for m, _ in env.calls) == int(failure == "rename")
+        assert sum(m == "thread/name/set" for m, _ in env.calls) == int(rename_attempted)
     else:
         assert result["boundaryVerified"] is True and result["childId"] == "C"
         assert env.calls[-1][0] == "thread/name/set" and env.calls[-2][0] == "thread/turns/list"

@@ -110,10 +110,10 @@ hmux read --thread THREAD_ID --last --format quiet
 
 ### ACP 驱动强制落地的 5 条生命周期护栏
 
-1. **纯本地二进制 + 独立握手超时（`initTimeout`）**：默认绝不运行时 `npx` 下载；握手（`initialize`/`session/new`/`session/load`）与任务执行超时独立控制（默认 `15s`）。
-2. **`session/load` 历史回放严格抑制**：多轮续接期间，`session/load` 返回前适配器重放的历史 `session/update` 会被彻底丢弃，绝不污染 `events.jsonl` 或误唤醒 `wait`/`watch`。
-3. **非阻塞权限应答（`session/request_permission`）**：按 `--permission-mode` 或 Profile 默认 `permissionPolicy`（默认保守拒绝 `deny`）立即应答并写入 `events.jsonl`，绝不阻塞。
-4. **首次创建即缓存 `singleTurnOnly`**：在 `create` 握手阶段记录 `agentCapabilities.loadSession`；不支持多轮的适配器当场标明 `singleTurnOnly: true` 并附带告警，后续 `send` 直接退出 `2`（`UnsupportedCapabilityError`）。
+1. **本地二进制**。不在运行时用 `npx` 下载。握手使用独立的 `initTimeout`，默认 15 秒。
+2. **回放隔离**。恢复阶段只接收匹配的会话元数据，历史输出不会重复写入或唤醒 `wait`、`watch`。
+3. **权限应答**。按命令行、已保存会话、配置档、驱动的顺序选择策略，默认拒绝。恢复阶段拒绝授权。
+4. **[ACP v1 续接](acp-v1.md)**。优先用 `session/resume`，仅支持加载时用 `session/load`。两者均不支持时标记 `singleTurnOnly`，后续发送前重新探测。
 5. **最小客户端面与优雅中断**：不向适配器暴露客户端 `fs`/`terminal` 能力（意外回调回 `-32601`）；`hmux interrupt` 先发 `session/cancel` 给宽限期，再按需连根清理整个进程树。
 
 ### ACP 停止原因

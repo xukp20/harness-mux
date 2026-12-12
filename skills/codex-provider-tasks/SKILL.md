@@ -15,7 +15,7 @@ Invoke `hmux` from the owning wheel environment or `PATH`; for tool-sources inst
 ## Fast-Path Commands
 
 ```bash
-# create/fork/resume or idle send support --service-tier fast|default and --effort persistent
+# --service-tier fast|default and --effort persistent
 hmux doctor --format text
 hmux models --format text
 hmux find --name "Task title"  # never guess ambiguous titles
@@ -29,7 +29,10 @@ hmux fork --thread SOURCE_ID --provider TARGET_PROVIDER --title "Branch" --reque
 
 | Condition | Reference |
 | --- | --- |
-| `--mode` (`followup`/`start`/`steer`/`queue`), `resume`, `interrupt`, `archive`, `unarchive`, `compact`, `--reply-to`/`reply`, or `defaultProviderMode` | [codex-threads.md](../../docs/codex-threads.md) |
-| Multi-target `wait`, `--consumer` cursors, `--wake-on-marker`, or full exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
-| Remote SSH `--node NAME` Codex routing or `NODE:THREAD_ID` waiting | [multi-node.md](../../docs/multi-node.md) |
-| Persistent config, `gc`, `hmux upgrade`, or Windows notes | [ops-and-config.md](../../docs/ops-and-config.md) |
+| `queue` edits, `queue check` (7=unknown), `--service-tier-for-turn` | [codex-queue.md](../../docs/codex-queue.md) |
+| `search`, `fork --last-turn` | [history-search.md](../../docs/history-search.md) |
+| `snapshot`, `ui`, `--events` | [snapshot-ui.md](../../docs/snapshot-ui.md) |
+| Modes, lifecycle, settings, replies | [codex-threads.md](../../docs/codex-threads.md) |
+| Waits, markers, exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
+| SSH `--node`, `NODE:THREAD_ID` | [multi-node.md](../../docs/multi-node.md) |
+| Config, `gc`, upgrades, Windows | [ops-and-config.md](../../docs/ops-and-config.md) |

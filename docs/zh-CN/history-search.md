@@ -44,8 +44,8 @@ hmux --node lab-a fork --thread T --last-turn U --request-id F --title "从 U �
 
 传入**精确**的原生回合 ID。子线程保留 U，排除之后的回合。两个线程必须位于同一节点。可选的 `--provider` 选择目标 provider。源线程必须持久化且静止。目标端必须确认支持边界字段和延迟目标续跑。省略 `--last-turn` 时沿用已有分叉行为。
 
-分叉响应或子线程元数据中至少一处须通过 `forkedFromId` 确认来源，两处都有值时必须一致。核验失败后，请根据 `childId` 检查父子线程。若核验成功但改名失败，回执会保留 `childId`，并标明 `boundaryVerified=true` 和 `reason=renameFailed`。两种失败都会设置 `blocked=true`，首次执行和重放均不会发送首条消息。
+分叉响应或子线程元数据中至少一处须通过 `forkedFromId` 确认来源，两处都有值时必须一致。核验失败后，请根据 `childId` 检查父子线程。核验通过后，改名被拒时回执标明 `renameFailed`，改名响应丢失时标明 `renameUnknown`。两者均保留 `childId` 和 `boundaryVerified=true`。核验或改名未完成时，`blocked=true` 阻止首次执行和重放发送首条消息。
 
-远端回执缺失或不匹配时返回 `delivery_unknown`。指定 `--message` 时，回执还须确认对应的 `:send` 请求。请保留原请求 ID，继续操作前先核查回执。
+远端回执缺失或不匹配时返回 `delivery_unknown`（退出码 `7`，`retryable=false`）。指定 `--message` 时，回执还须确认对应的 `:send` 请求。请保留原请求 ID，继续操作前先核查回执。
 
 父线程可以继续使用。文件、设置及当前目标不会随历史回退。后续显式回合可能恢复继承的目标。检查期间其他客户端仍可写入，边界重要时请协调各写入者。

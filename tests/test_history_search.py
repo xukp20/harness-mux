@@ -340,6 +340,17 @@ async def test_archived_full_page_has_no_overlay_continuation(tmp_path):
     assert "overlayArchiveUnsupported" in second["warnings"] and second["nextCursor"] is None
 
 
+async def test_title_page_budget_defers_live_supplement():
+    pages = {str(i) if i else None: {"data": [], "nextCursor": str(i + 1)} for i in range(32)}
+    pages["32"] = {"data": []}
+    conn = Native(pages, {"live": thread("live")})
+    first = await query(conn)
+    assert first["nextCursor"] and not first["items"] and len(conn.calls) == 32
+    second = await query(conn, cursor=first["nextCursor"])
+    assert [(r["sessionId"], r["coverage"]) for r in second["items"]] == [("live", "loadedTitle")]
+    assert second["nextCursor"] is None
+
+
 async def test_text_page_budget_returns_usable_cursor():
     registry = NodeRegistry(local_node_id="here", local_bus=None, shared_bus=False, nodes={})
     pages = {str(i) if i else None: {"data": [{"thread": thread(str(i), "other"), "snippet": "x"}],

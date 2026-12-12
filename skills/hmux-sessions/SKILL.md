@@ -5,7 +5,7 @@ description: Launch, follow up, wait on, or read-only `watch` non-Codex CLI and 
 
 Invoke `hmux` from the owning wheel environment or `PATH`; for tool-sources installs, resolve this skill dir (following symlinks/junctions) and run `python <skill_dir>/../../scripts/run.py`.
 
-> **Tie-break**: If the target turns out to be an existing Codex App Server thread, switch to the installed `codex-provider-*` skill.
+> For Codex App Server threads use the installed `codex-provider-*` skill.
 
 ## Guardrails
 
@@ -22,7 +22,7 @@ hmux create --harness claude --ephemeral --wait --format quiet --message "Summar
 hmux create --harness acp --agent cursor --cwd /abs/repo --message "Audit diff" --wait
 git diff | hmux send --session last --message-file - --message "Check edge cases" --wait
 hmux list --harness all --limit 10 --format text
-hmux wait --session <ID> --timeout 1800  # wait for events (exit 0 -> check worst/events; 5=timeout, 130=interrupted)
+hmux wait --session <ID> --timeout 1800  # inspect worst/events even on exit 0
 hmux watch --session last --format text
 hmux --node mac-local create --harness pi --message "Run macOS tests" --wait
 ```
@@ -31,8 +31,11 @@ hmux --node mac-local create --harness pi --message "Run macOS tests" --wait
 
 | Condition | Reference |
 | --- | --- |
-| Driver capability matrix, `--permission-mode`, `fork`, ACP profiles & 5 invariants, or `watch` cursors | [drivers.md](../../docs/drivers.md) |
-| Multi-target `wait` across sessions/inboxes, `--consumer` leases, `--wake-on-marker`, or full exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
-| Registering remote SSH nodes, `HMUX_NODE`, or 3-segment `<node>:<harness>:<id>` targets | [multi-node.md](../../docs/multi-node.md) |
-| Setting up on-demand reverse SSH tunnels for NAT/firewalled hosts | [tunnel.md](../../docs/tunnel.md) |
-| Driver config overrides (`config set --driver-*`), `gc`, or `hmux upgrade` | [ops-and-config.md](../../docs/ops-and-config.md) |
+| ACP recovery, `--acp-mode`, `--acp-speed`, `--mcp-profile` | [acp-v1.md](../../docs/acp-v1.md) |
+| Read-only `snapshot`, `ui`, `--events` | [snapshot-ui.md](../../docs/snapshot-ui.md) |
+| `search` retained history | [history-search.md](../../docs/history-search.md) |
+| Drivers, permissions, `fork`, `watch` cursors | [drivers.md](../../docs/drivers.md) |
+| Multi-target waits, leases, markers, exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
+| SSH nodes, `HMUX_NODE`, `<node>:<harness>:<id>` targets | [multi-node.md](../../docs/multi-node.md) |
+| Reverse SSH tunnels | [tunnel.md](../../docs/tunnel.md) |
+| Driver config, `gc`, upgrades | [ops-and-config.md](../../docs/ops-and-config.md) |

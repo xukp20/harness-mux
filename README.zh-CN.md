@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.9.2-blue?style=flat-square" alt="Version 0.9.2" />
+  <img src="https://img.shields.io/badge/version-0.10.0-blue?style=flat-square" alt="Version 0.10.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
@@ -31,6 +31,13 @@
 </p>
 
 ---
+
+## v0.10.0 新功能
+
+- 用 [`snapshot`、`ui` 和 JSONL 事件流](docs/zh-CN/snapshot-ui.md)只读查看多节点会话。[搜索历史](docs/zh-CN/history-search.md)后，可以在指定的已完成回合分叉 Codex 线程。
+- [管理 Codex 队列](docs/zh-CN/codex-queue.md)，按请求 ID 核验投递，或只为一轮指定服务档位。退出码 `7` 表示投递结果未知，请先核对回执。
+- [ACP v1](docs/zh-CN/acp-v1.md) 按适配器能力恢复会话、调整选项，展示生效的权限策略，并支持按名称选择 MCP 配置。
+- [在本地准备和核验交接单](docs/zh-CN/handoff.md)。通过 `mail` 或 `inbox` 发送交接单，另行提供引用文件。
 
 ## 核心能力
 
@@ -127,7 +134,7 @@ hmux read --thread <WORK_THREAD> --last --format quiet
 
 ### 方式一：GitHub Release 便携包（推荐，内置全部 Skill 与依赖）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.9.2-bundle.tar.gz`（或 `.zip`），解压后执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v0.10.0-bundle.tar.gz`（或 `.zip`），解压后执行：
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -136,7 +143,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### 方式二：仅安装 CLI Wheel
 
 ```bash
-python -m pip install harness_mux-0.9.2-py3-none-any.whl
+python -m pip install harness_mux-0.10.0-py3-none-any.whl
 hmux doctor
 ```
 

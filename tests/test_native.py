@@ -580,7 +580,7 @@ def test_native_n8_stdio_interop(traced):
     writes = [r for r in n.calls('rpc') if r['op'] == 'archive']
     assert len(writes) == 2
     for r in writes:
-        assert r['version'] == '0.9.2' and r['protoVersion'] == 1 and r['originNode'] == 'A'
+        assert r['version'] == '0.10.0' and r['protoVersion'] == 1 and r['originNode'] == 'A'
         assert r['sender'] == 'pytest@A' and r['external'] is True and r['requestId'] == 'interop'
     assert len(n.calls('thread/archive')) == 1
 

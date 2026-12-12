@@ -693,10 +693,11 @@ class Tasks:
             if title:
                 try:
                     await c.request("thread/name/set", {"threadId": row["id"], "name": title})
-                except RpcError:
+                except (RpcError, TransportError) as error:
                     if last_turn_id is None:
                         raise
-                    return dict(boundary, status="incomplete", partial=True, blocked=True, reason="renameFailed")
+                    reason = "renameUnknown" if isinstance(error, TransportError) else "renameFailed"
+                    return dict(boundary, status="incomplete", partial=True, blocked=True, reason=reason)
         self.save_context(row["id"], {k:v for k,v in config.items() if k in {"model_context_window", "model_auto_compact_token_limit"}})
         initial = {"threadId": row["id"], "model": result.get("model"),
             "effort": result.get("reasoningEffort"), "serviceTier": result.get("serviceTier")}

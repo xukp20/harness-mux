@@ -14,7 +14,7 @@ Invoke `hmux --external` from the owning wheel environment or `PATH`; for tool-s
 ## Fast-Path Commands
 
 ```bash
-# create/fork/resume or idle send support --service-tier fast|default and --effort persistent
+# --service-tier fast|default and --effort persistent
 hmux --external doctor --format text
 hmux --external find --name "Task title"
 hmux --external read --thread THREAD_ID --last --format text
@@ -27,8 +27,11 @@ hmux --external wait --thread THREAD_ID --timeout 1800  # 0=done/events, 3=faile
 
 | Condition | Reference |
 | --- | --- |
-| `--mode` (`followup`/`start`/`steer`/`queue`), `fork`, `resume`, `interrupt`, `models`, `archive`, `unarchive`, `compact`, `--reply-to`, or `defaultProviderMode` | [codex-threads.md](../../docs/codex-threads.md) |
-| Multi-target `wait` across threads + inboxes, `--consumer`, `--wake-on-marker`, or full exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
-| Remote SSH `--node NAME` Codex threads or `NODE:THREAD_ID` waiting | [multi-node.md](../../docs/multi-node.md) |
+| `queue` edits, `queue check` (7=unknown), `--service-tier-for-turn` | [codex-queue.md](../../docs/codex-queue.md) |
+| `search`, `fork --last-turn` | [history-search.md](../../docs/history-search.md) |
+| `snapshot`, `ui`, `--events` | [snapshot-ui.md](../../docs/snapshot-ui.md) |
+| Modes, lifecycle, settings, replies | [codex-threads.md](../../docs/codex-threads.md) |
+| Waits, markers, exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
+| SSH `--node`, `NODE:THREAD_ID` | [multi-node.md](../../docs/multi-node.md) |
 | Reverse SSH tunnels or Windows Codex Desktop coexistence | [tunnel.md](../../docs/tunnel.md) / [windows.md](../../docs/windows.md) |
 | Persistent config, `gc`, or `hmux upgrade` | [ops-and-config.md](../../docs/ops-and-config.md) |

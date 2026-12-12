@@ -10,6 +10,18 @@ hmux [-V|--version] [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus
 
 可设置 `HMUX_NODE=<节点名>` 作为默认远端节点（`--node local` 强制回到本机；`config` / `tunnel` / `node` / `harness` / `gc` 等本机命令忽略 `HMUX_NODE`）。默认输出 JSON（常用命令支持 `--format text|quiet`）；写入请带 `--request-id` 并先读后试。
 
+## v0.10.0 命令速查
+
+| `hmux` 子命令 | 专题 |
+| --- | --- |
+| `snapshot`、`ui`、`snapshot --events --format jsonl` | [只读观察](snapshot-ui.md) |
+| `search TERM`、`search TERM --occurrences T`、`fork --thread T --last-turn U` | [搜索与保留指定回合的分叉](history-search.md) |
+| `send --mode queue`、`queue list/check/update/delete/reorder`、`send --mode start --service-tier-for-turn fast` | [Codex 队列与投递核验](codex-queue.md) |
+| `create --harness acp --agent PROFILE`、`send --session acp:ID` | [ACP v1 会话恢复、选项与 MCP](acp-v1.md) |
+| `handoff prepare`、`handoff verify`（仅本机） | [通过 mail 或 inbox 交接文件引用](handoff.md) |
+
+退出码 `7` 表示 `delivery_unknown`。保留请求 ID，先核对回执。Codex 发送可用 `hmux queue check --thread T --request-id R` 核验。另见[远端能力表](multi-node.md#v0100)。
+
 ## 按场景直达参考卡片
 
 | 需要做什么 | 阅读文档 |

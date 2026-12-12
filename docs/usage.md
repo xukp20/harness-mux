@@ -10,6 +10,18 @@ hmux [-V|--version] [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus
 
 Set `HMUX_NODE=<name>` to target a default remote SSH node (`--node local` overrides back to local; local-only commands `config`, `tunnel`, `node`, `harness`, and `gc` ignore `HMUX_NODE`). Command results are JSON by default (pass `--format text|quiet` where supported); pass `--request-id` for idempotent writes and inspect state before retrying.
 
+## v0.10.0 quick reference
+
+| After `hmux` | Guide |
+| --- | --- |
+| `snapshot`, `ui`, `snapshot --events --format jsonl` | [Read-only observation](snapshot-ui.md) |
+| `search TERM`, `search TERM --occurrences T`, `fork --thread T --last-turn U` | [Search and inclusive forks](history-search.md) |
+| `send --mode queue`, `queue list/check/update/delete/reorder`, `send --mode start --service-tier-for-turn fast` | [Codex queue and delivery](codex-queue.md) |
+| `create --harness acp --agent PROFILE`, `send --session acp:ID` | [ACP v1 recovery, settings and MCP](acp-v1.md) |
+| `handoff prepare`, `handoff verify` (local only) | [Send references via mail or inbox](handoff.md) |
+
+Exit `7` means `delivery_unknown`. Keep the request ID and inspect the receipt. For Codex sends use `hmux queue check --thread T --request-id R`. See [remote capabilities](multi-node.md#v0100).
+
 ## Focused Task References
 
 | If you need... | Read |

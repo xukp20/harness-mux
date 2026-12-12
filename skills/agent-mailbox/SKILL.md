@@ -32,8 +32,9 @@ hmux wait --inbox CH --consumer ME --timeout 3600  # arm background wakeup (0=ev
 
 | Condition | Reference |
 | --- | --- |
-| Multi-recipient, `--broadcast`, `--in-reply-to`, `--notify-inbox` bridge, or `--through` bulk ack | [mail.md](../../docs/mail.md) |
-| Multi-target `wait`, `--consumer` leases, `--peek`/`commit`, `--wake-on-marker`, `--doorbell`, or full exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
+| Local `handoff prepare` / `verify` via mail or inbox | [handoff.md](../../docs/handoff.md) |
+| Broadcasts, replies, `--notify-inbox`, bulk ack | [mail.md](../../docs/mail.md) |
+| Multi-target waits, leases, markers, doorbells, exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
 | Cross-machine `--node NAME` bus routing or `<node>:<channel>` waiting | [multi-node.md](../../docs/multi-node.md) |
 | Pi (`pi-async`), DSH (`--add-dir` / sandbox), or host setup failures | [harnesses/README.md](../../docs/harnesses/README.md) |
 | `busDir` / `config set` / `gc --bus-only` / upgrade maintenance | [ops-and-config.md](../../docs/ops-and-config.md) |

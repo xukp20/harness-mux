@@ -110,10 +110,10 @@ Add or override profiles in `~/.config/hmux/config.json`:
 
 ### 5 Enforced ACP Lifecycle Invariants
 
-1. **Local binaries only + separate `initTimeout`**: No runtime `npx` downloads; handshake (`initialize`, `session/new`, `session/load`) uses `initTimeout` (default `15s`) independently of turn duration.
-2. **Strict `session/load` history replay suppression**: Replayed `session/update` notifications received while `session/load` is in flight are discarded so they never duplicate `events.jsonl` or false-wake `wait`/`watch`.
-3. **Non-blocking `session/request_permission` handling**: Evaluated immediately against `--permission-mode` or profile `permissionPolicy` (default conservative `deny`) and logged into `events.jsonl`; never blocks on stdin.
-4. **Upfront `singleTurnOnly` detection**: Caches `agentCapabilities.loadSession` on `create`. Adapters without `loadSession` are marked `singleTurnOnly: true` with a warning, and follow-up `send` exits `2` (`UnsupportedCapabilityError`).
+1. **Local binaries**. No runtime `npx` downloads. Handshakes use a separate `initTimeout` (default 15 seconds).
+2. **Replay isolation**. Only matching session metadata passes during recovery. Replayed output cannot duplicate events or wake `wait` or `watch`.
+3. **Permission decisions**. The CLI, saved session, profile and driver supply policy in that order, defaulting to deny. Recovery blocks approval.
+4. **[ACP v1 recovery](acp-v1.md)**. Prefer `session/resume` and use `session/load` for load-only adapters. If neither is available, mark the session `singleTurnOnly` and probe again before follow-up.
 5. **Minimal client surface & graceful interrupt**: Advertises zero client `fs`/`terminal` capabilities (unexpected callbacks get JSON-RPC `-32601`). `hmux interrupt` sends `session/cancel` first with a short grace window before tearing down the process tree.
 
 ### ACP stop reasons

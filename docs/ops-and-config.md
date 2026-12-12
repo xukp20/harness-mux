@@ -63,14 +63,14 @@ hmux upgrade --dry-run --format text
 
 # Download, verify SHA256SUMS.txt, and upgrade auto-detected tool-sources and/or wheel
 hmux upgrade --format text
-hmux upgrade --version v0.9.2 --format text
+hmux upgrade --version v0.10.0 --format text
 
 # Offline / air-gapped upgrade from a locally transferred bundle or wheel
-hmux upgrade --from-file ./harness-mux-v0.9.2-bundle.tar.gz --format text
+hmux upgrade --from-file ./harness-mux-v0.10.0-bundle.tar.gz --format text
 
 # Check or push-upgrade a registered remote SSH node from this machine
 hmux --node mac-local upgrade --check --format text
-hmux --node win-y9000p upgrade --version v0.9.2 --format text
+hmux --node win-y9000p upgrade --version v0.10.0 --format text
 ```
 
 - Upgrades preserve `.before-*` rollback copies created by `scripts/install.py` and never restart running `app-server` or reverse tunnel processes.
