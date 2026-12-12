@@ -5,8 +5,9 @@ from contextlib import suppress
 from pathlib import Path
 import shutil
 from typing import Any
+import uuid
 
-from .. import codex_queue, delivery
+from .. import codex_queue, delivery, fork_boundary
 from ..config import ConfigUsageError
 from ..runtime import Runtime, discover_binary
 from ..tasks import Tasks, active_turn, validate_send_mode
@@ -34,10 +35,12 @@ async def _send(tasks, row, message, *, mode, model, effort, service_tier, wait,
 
 
 async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, service_tier,
-                         message, mode, wait, timeout, request_id, actor):
+                         message, mode, wait, timeout, request_id, actor, last_turn_id=None,
+                         context=None, consumer=None):
     async def create():
         return await tasks.create(provider=provider, source=source, title=title, cwd=cwd, model=model,
-                                  effort=effort, service_tier=service_tier, context={})
+                                  effort=effort, service_tier=service_tier, context=context or {},
+                                  **({"last_turn_id": last_turn_id} if last_turn_id is not None else {}))
 
     if request_id:
         description = {
@@ -49,9 +52,15 @@ async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, 
             description["mode"] = mode
         if service_tier is not None:
             description["serviceTier"] = service_tier
+        if last_turn_id is not None:
+            description["lastTurnId"] = last_turn_id
+            if context:
+                description["context"] = context
         res = await tasks.mutate(request_id, description, create)
     else:
         res = await create()
+    if last_turn_id is not None:
+        res = fork_boundary.guard(res, source["id"], last_turn_id)
     res["harness"] = "codex"
     if res.get("blocked") is True:
         return res
@@ -62,7 +71,7 @@ async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, 
         row = {"id": res["threadId"], "modelProvider": res["provider"]}
         res.update(await _send(tasks, row, message, mode=mode, model=model, effort=effort,
                                service_tier=service_tier, wait=wait, timeout=timeout,
-                               request_id=request_id + ":send" if request_id else None))
+                               request_id=request_id + ":send" if request_id else None, consumer=consumer))
     return decorate_fork_result(res, "codex", message) if source is not None else res
 
 
@@ -316,6 +325,9 @@ class CodexDriver:
         self,
         source_session_id: str,
         *,
+        last_turn_id: str | None = None,
+        context: dict | None = None,
+        consumer: str | None = None,
         title: str | None = None,
         cwd: str | None = None,
         provider: str | None = None,
@@ -336,10 +348,16 @@ class CodexDriver:
                                               effort=effort, service_tier=service_tier)
         if message is not None:
             validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
+        if last_turn_id is not None:
+            fork_boundary.check_request(last_turn_id)
+            if request_id is None:
+                request_id = str(uuid.uuid4())
+            elif not codex_queue.nonempty(request_id):
+                raise ConfigUsageError("Expected a non-empty request ID")
         tasks = self._ensure_tasks()
         source = await tasks.resolve(thread=source_session_id, ensure_catalog=True)
         return await _create_thread(
             tasks, source=source, provider=provider, title=title, cwd=cwd, model=model,
             effort=effort, service_tier=service_tier, message=message, mode=mode, wait=wait, timeout=timeout,
-            request_id=request_id, actor=actor,
+            request_id=request_id, actor=actor, last_turn_id=last_turn_id, context=context, consumer=consumer,
         )

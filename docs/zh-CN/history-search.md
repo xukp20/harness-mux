@@ -7,7 +7,7 @@
 ```bash
 hmux --node all search "断线" --harness all --scope title --limit 20
 hmux --node lab-a search "断线" --scope text --provider review
-hmux --node lab-a search "断线" --scope text --thread T
+hmux --node lab-a search "断线" --occurrences T
 ```
 
 ## 查看覆盖范围
@@ -19,7 +19,7 @@ hmux --node lab-a search "断线" --scope text --thread T
 | `indexedTitle` | 在已确认支持仅查索引的连接上检索 Codex 标题。 |
 | `loadedTitle`、`initialTitle` | 已加载和新建线程的元数据，含空线程。归档查询跳过这两类补集。 |
 | `nativeText` | 实验性 Codex 全文检索。逐页按 provider 过滤。只有片段时无法确定回合 ID。 |
-| `occurrences` | 在单节点选定线程中定位命中。使用 `--thread` 和正文模式，省略 provider 和归档过滤。 |
+| `occurrences` | 在单节点选定线程中定位命中。使用 `--occurrences T`（或 `--scope text --thread T`），省略 provider 和归档过滤。 |
 | `retainedTitles`、`retainedEvents` | hmux 在本地保留的会话标题或可见的用户、助手事件。每个会话返回首个保留命中。 |
 
 定位命中时，`turnCursor` 锚定对应回合。`snippetMatchRange` 采用 [Codex 的 UTF-16 偏移](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)，针对显示片段，包含起点、不含终点。例如 `😀OK` 中 `OK` 的范围是 2–4。`textUnsupported` 或 `locationUnknown` 表示原生方法缺失。端点故障另列告警。

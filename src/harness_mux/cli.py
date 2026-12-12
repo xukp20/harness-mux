@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 import shlex
@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from . import __version__, codex_queue, delivery, queue_cli, ui
+from . import __version__, codex_queue, delivery, fork_boundary, handoff, history_search, queue_cli, ui
 from .compat import REMOTE_COMMAND_FLAGS, env_get, external_message, main_cpr_compat
 from .config import (
     ConfigError,
@@ -137,6 +137,8 @@ def parser():
     commands = p.add_subparsers(dest="command", required=True)
     ui.add_parser(commands)
     queue_cli.add_parser(commands)
+    handoff.add_parser(commands)
+    history_search.add_parser(commands)
 
     def target(q):
         group = q.add_mutually_exclusive_group(required=True)
@@ -201,6 +203,7 @@ def parser():
         q = commands.add_parser(name, description=guidance, help=guidance)
         if name == "fork":
             target(q)
+            fork_boundary.add_parser(q)
         else:
             q.add_argument("--provider")
             q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh, acp)")
@@ -622,7 +625,7 @@ def _resolve_node_arg(args) -> str | None:
         if not cleaned:
             raise UsageFailure("--node must not be empty or whitespace")
         return cleaned
-    if getattr(args, "command", None) == "gc":
+    if getattr(args, "command", None) in {"gc", "handoff"}:
         return None
     env_node = env_get("HMUX_NODE")
     if env_node is not None and env_node.strip():
@@ -1228,6 +1231,12 @@ async def _run_local_driver_command(
 
 def _validate_target_options(args, harness, actor):
     command = args.command
+    if command == "fork" and hasattr(args, "last_turn"):
+        fork_boundary.check_request(args.last_turn, harness=harness or "codex")
+        if not codex_queue.nonempty(args.thread or args.session or args.name):
+            raise UsageFailure("Expected a Codex fork source")
+        if args.request_id is not None and not codex_queue.nonempty(args.request_id):
+            raise UsageFailure("--request-id must not be empty")
     if command in {"create", "fork", "send"}:
         validate_permission_mode(harness or "codex", args.permission_mode)
     if command == "read":
@@ -1251,6 +1260,9 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     eff_harness = _infer_effective_harness(args)
     _validate_target_options(args, eff_harness, explicit_actor if args.external else actor)
     acp_fields = acp_v1.run(args, harness=eff_harness, message=body)
+    exact_fork = command == "fork" and hasattr(args, "last_turn")
+    if exact_fork and not spec.remote_command:
+        spec = replace(spec, remote_command="hmux")
     transport = SshTransport(spec)
     qualified_sender = registry.qualify_sender(explicit_actor if args.external else actor)
     mutating = (
@@ -1300,9 +1312,13 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             command, params, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=60.0,
         )
-    if service_tier is not None:
+    if service_tier is not None or exact_fork:
         ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=30.0)
-        if not (ping.get("capabilities") or {}).get("codexServiceTier"):
+        caps = ping.get("capabilities")
+        if exact_fork and (not isinstance(caps, dict) or caps.get(fork_boundary.CAPABILITY) is not True):
+            raise RemoteRpcError(f"Remote node '{spec.name}' lacks {fork_boundary.CAPABILITY}",
+                                 exit_code=2, error_type="UnsupportedRemoteCapability", node=spec.name)
+        if service_tier is not None and not (caps or {}).get("codexServiceTier"):
             raise RemoteRpcError(
                 f"Remote node '{spec.name}' does not support --service-tier. Upgrade remote harness-mux to v0.9.1+.",
                 exit_code=2, error_type="UnsupportedRemoteCapability", node=spec.name,
@@ -1469,6 +1485,25 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             return await protected_codex_send(
                 spec, op, rpc_args, request_id=request_id, sender=qualified_sender,
                 origin_node=registry.local_node_id, external=args.external, timeout=call_timeout)
+        if exact_fork:
+            op = "fork"
+            rpc_args["lastTurnId"] = args.last_turn
+            if args.session:
+                op = "driver.fork"
+                rpc_args.update(harness="codex", sessionId=rpc_args.pop("thread"))
+            rpc_args = {"op": op, "args": rpc_args, "requires": [fork_boundary.CAPABILITY]}
+            try:
+                result = await transport.call(
+                    "v1.strict", rpc_args, request_id=request_id, sender=qualified_sender,
+                    origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
+                )
+            except (DeliveryUnknownError, TransportError, OSError):
+                result = None
+            except RemoteRpcError as error:
+                if error.exit_code == 2 or (error.exit_code != 7 and error.error_type != "RemoteRpcError"):
+                    raise
+                result = None
+            return fork_boundary.remote_result(result, request_id, args.last_turn)
         result = await transport.call(
             command, rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
@@ -1910,6 +1945,10 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             raise UsageFailure("Conflicting --node values for models")
         args.node = args.models_node
     actor, explicit_actor = _resolve_actor(args)
+    if command == "handoff":
+        return await handoff.run(args, node_arg=_resolve_node_arg(args))
+    if command == "search":
+        return await history_search.run(args, node_arg=_resolve_node_arg(args))
     if command in {"snapshot", "ui"}:
         return await ui.run(args, node_arg=_resolve_node_arg(args))
     mutating = (
@@ -2539,8 +2578,11 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 effort=args.effort,
                 service_tier=args.service_tier,
                 context=context,
+                **({"last_turn_id": args.last_turn} if hasattr(args, "last_turn") else {}),
             ),
         )
+        if hasattr(args, "last_turn"):
+            result = fork_boundary.guard(result, source["id"], args.last_turn)
         if result.get("blocked") is True:
             return result
         row = {"id": result["threadId"], "modelProvider": result["provider"]}
@@ -2592,6 +2634,15 @@ def main(argv=None):
             return result
         if args.command == "watch":
             return status_code(result)
+        if args.command == "handoff" and args.handoff_command == "prepare":
+            # Redirected output is the exact UTF-8 mail body, including at 64 KiB.
+            body = handoff.dumps(result)
+            if hasattr(sys.stdout, "buffer"):
+                sys.stdout.buffer.write(body.encode("utf-8"))
+            else:
+                sys.stdout.write(body)
+            sys.stdout.flush()
+            return 0
         if status_code(result) == 7 and result.get("recoveryHint"):
             print(json.dumps(result, ensure_ascii=True), file=sys.stderr)
             return 7

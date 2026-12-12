@@ -4,9 +4,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 
+from . import native_features
 from .config import ConfigUsageError
 from .runtime import RuntimeFailure
 from .tasks import TERMINAL
+from .transport import RpcError
+
+CAPABILITY = "codexForkLastTurnV1"
+
+
+class BoundaryUsageError(ConfigUsageError, RuntimeFailure):
+    """Preserve runtime validation errors while mapping invalid boundaries to exit 2."""
 
 
 def add_parser(parser):
@@ -19,7 +27,7 @@ def _exact_id(value):
 
 
 def check_request(last_turn_id, *, harness="codex", source_node=None, target_node=None, params=None):
-    """Use on both sides of v1.fork and v1.driver.fork, before acquiring a receipt."""
+    """Validate both sides of a strict fork before acquiring a receipt."""
     if harness != "codex" or source_node != target_node:
         raise ConfigUsageError("--last-turn requires Codex on the same node")
     if not _exact_id(last_turn_id):
@@ -81,20 +89,51 @@ async def validate(source, thread_id, last_turn_id):
         seen.add(cursor)
     if (await _page(source, thread_id))[0][0]["id"] != head:
         raise RuntimeFailure("Source history changed during validation")
-    if (await _metadata(source, thread_id)).get("ephemeral") is not False:
+    metadata = await _metadata(source, thread_id)
+    if metadata.get("ephemeral") is not False:
         raise RuntimeFailure("Source persistence changed")
+    return metadata
 
 
-def may_continue(result):
-    """Required guard on both fresh and replayed boundary results, before rename/send."""
-    return (result.get("status") == "completed" and result.get("created") is True
+def _verified_child(result):
+    return (result.get("created") is True
             and result.get("boundaryVerified") is True and result.get("blocked") is False
             and _exact_id(result.get("childId")) and result["childId"] == result.get("threadId")
             and result["childId"] != result.get("sourceThreadId")
             and _exact_id(result.get("sourceThreadId")) and _exact_id(result.get("lastTurnId")))
 
 
-async def fork(source, target, thread_id, last_turn_id, *, supports, params=None, **route):
+def may_continue(result):
+    """Required guard on both fresh and replayed boundary results, before rename/send."""
+    return result.get("status") == "completed" and _verified_child(result)
+
+
+def guard(result, source_id, last_turn_id):
+    """Also check the identity of a replayed result before a compound send."""
+    if result.get("blocked") is True:
+        return result
+    if (may_continue(result) and result["sourceThreadId"] == source_id
+            and result["lastTurnId"] == last_turn_id):
+        return result
+    return dict(result, status="incomplete", blocked=True, boundaryVerified=False,
+                reason="unverifiedForkReceipt")
+
+
+def remote_result(result, request_id, last_turn_id):
+    """A missing or unrelated strict reply cannot confirm a fork or authorize a retry."""
+    if (isinstance(result, dict) and result.get("lastTurnId") == last_turn_id
+            and result.get("requestId") in (request_id, request_id + ":send")):
+        if (result.get("blocked") is True and result.get("boundaryVerified") is False
+                and result.get("status") in ("incomplete", "delivery_unknown")):
+            return result
+        # A compound command may already carry the status of its first turn.
+        if _verified_child(result):
+            return result
+    return dict(status="delivery_unknown", reason="forkReplyUnconfirmed", retryable=False,
+                requestId=request_id, lastTurnId=last_turn_id, blocked=True, boundaryVerified=False)
+
+
+async def fork(source, target, thread_id, last_turn_id, *, supports=None, params=None, **route):
     """supports(connection, field) must use evidence from this exact target connection.
 
     Return a serializable receipt even on lost replies. Only a verified receipt may
@@ -104,9 +143,20 @@ async def fork(source, target, thread_id, last_turn_id, *, supports, params=None
     check_request(last_turn_id, params=params, **route)
     if params.get("threadId", thread_id) != thread_id or params.get("ephemeral", False) is not False:
         raise ConfigUsageError("Conflicting source or ephemeral fork")
-    if not all(supports(target, field) is True for field in ("lastTurnId", "deferGoalContinuation")):
+    if supports is None:
+        supported = native_features.supports_fork_last_turn(getattr(target, "server_user_agent", None))
+    else:
+        supported = all(supports(target, field) is True for field in ("lastTurnId", "deferGoalContinuation"))
+    if supported is not True:
         raise ConfigUsageError("Target cannot confirm lastTurnId and deferGoalContinuation")
-    await validate(source, thread_id, last_turn_id)
+    try:
+        metadata = await validate(source, thread_id, last_turn_id)
+    except (RuntimeFailure, RpcError, AttributeError, KeyError, TypeError) as error:
+        raise BoundaryUsageError(f"Cannot confirm --last-turn on the source: {error}") from error
+    if metadata.get("model"):
+        params.setdefault("model", metadata["model"])
+    if metadata.get("reasoningEffort"):
+        params.setdefault("config", {}).setdefault("model_reasoning_effort", metadata["reasoningEffort"])
     params.update(threadId=thread_id, lastTurnId=last_turn_id, excludeTurns=True, deferGoalContinuation=True)
     receipt = dict(sourceThreadId=thread_id, lastTurnId=last_turn_id, childId=None,
                    boundaryVerified=False, blocked=True)
@@ -118,7 +168,7 @@ async def fork(source, target, thread_id, last_turn_id, *, supports, params=None
             raise ValueError
     except (Exception, asyncio.CancelledError):
         return dict(receipt, status="delivery_unknown", reason="forkReplyUnconfirmed")
-    receipt.update(childId=child_id, threadId=child_id, status="incomplete")
+    receipt.update(childId=child_id, threadId=child_id, status="incomplete", partial=True)
     if child_id == thread_id:
         return dict(receipt, reason="sourceReturned")
     receipt["created"] = True
@@ -136,7 +186,7 @@ async def fork(source, target, thread_id, last_turn_id, *, supports, params=None
             return dict(receipt, reason="wrongLastTurn")
     except (Exception, asyncio.CancelledError):
         return dict(receipt, reason="childHistoryUnconfirmed")
-    return dict(receipt, status="completed", blocked=False, boundaryVerified=True,
+    return dict(receipt, status="completed", blocked=False, partial=False, boundaryVerified=True,
                 provider=metadata.get("modelProvider"), model=result.get("model"),
                 effort=result.get("reasoningEffort"), serviceTier=result.get("serviceTier"),
                 warning="A later explicit turn may resume an inherited goal. Files and settings were not rewound.")

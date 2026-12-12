@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,6 +11,7 @@ import math
 from pathlib import Path
 import time
 
+from . import native_features, observe, snapshot
 from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir
 from .drivers.store import SessionOverlayStore
 from .nodes import NodeRegistry
@@ -34,7 +36,9 @@ def add_parser(commands):
     parser.add_argument("--archived", action="store_true")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--cursor")
-    parser.add_argument("--thread", help="Locate occurrences in one Codex thread with --scope text")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--thread", help="Locate occurrences in one Codex thread with --scope text")
+    target.add_argument("--occurrences", metavar="THREAD", help="Find text occurrences in one Codex thread")
     parser.add_argument("--timeout", type=float, default=10)
 
 
@@ -46,7 +50,7 @@ def _options(op, args):
     if op not in (SEARCH, OCCURRENCES) or not isinstance(args, dict):
         raise ConfigUsageError("Invalid history operation")
     allowed = {"query", "scope", "harness", "provider", "archived", "limit", "cursor", "timeout",
-               "threadId", "home", "stateDir", "busDir", "configFile"}
+               "threadId", "home", "stateDir", "busDir", "configFile", "appSocket", "binary"}
     if args.keys() - allowed:
         raise ConfigUsageError("Unsupported search arguments")
     query, scope = args.get("query"), args.get("scope", "text" if op == OCCURRENCES else "title")
@@ -196,8 +200,9 @@ async def _supplement(connections, initial_ids, sessions_root, opts, budget, hit
         path = row.get("path")
         if row["id"] != sid or (path and "archived_sessions" in Path(path).parts):
             return
-        if initial and (not path or not sessions_root or
-                        not Path(path).resolve().is_relative_to(Path(sessions_root).resolve())):
+        if initial and (not path or not sessions_root):
+            return
+        if path and sessions_root and (".." in Path(path).parts or not Path(path).is_relative_to(sessions_root)):
             return
         hit = _codex_row(row, opts, "initialTitle" if initial else "loadedTitle")
         if hit:
@@ -231,7 +236,8 @@ async def _supplement(connections, initial_ids, sessions_root, opts, budget, hit
 
 async def _native(conn, supports, opts, state, budget, warnings, *, extra_connections, initial_ids, sessions_root):
     title, thread = opts["scope"] == "title", opts["threadId"]
-    if title and (supports is None or supports(conn, "useStateDbOnly") is not True):
+    if title and not (native_features.supports_use_state_db_only(getattr(conn, "server_user_agent", None))
+                      if supports is None else supports(conn, "useStateDbOnly") is True):
         raise ConfigUsageError("indexedTitleUnsupported")
     method = "thread/searchOccurrences" if thread else "thread/list" if title else "thread/search"
     params = dict(searchTerm=opts["query"])
@@ -389,29 +395,50 @@ def _overlay(store, opts, state, budget, warnings, info, hits):
 
 async def handle_rpc(op, args, *, connection=None, supports=None, extra_connections=(), initial_ids=(),
                      sessions_root=None, store=None, node_id=None, cancel_event=None):
-    """Pass only already-open read-only endpoints and locally selected initial IDs."""
+    """Open existing endpoints only. Injected connections are already scoped to node_id."""
     opts = _options(op, args)
+    if cancel_event and cancel_event.is_set():
+        raise asyncio.CancelledError
+    deadline = time.monotonic() + opts["timeout"]
+    discover = node_id is None and connection is None and opts["harness"] in ("codex", "all")
     if node_id is None or (store is None and opts["harness"] != "codex"):
-        cfg = resolve_state_dir(home=args.get("home"), state_dir=args.get("stateDir"),
-                                config_path=args.get("configFile"), bus_dir=args.get("busDir"), inspect_config=True)
+        cfg = await observe.on_disk(lambda: resolve_state_dir(**snapshot.paths(args), inspect_config=True))
         node_id = node_id or cfg["effectiveNodeId"]
         store = store or SessionOverlayStore(cfg["effectiveStateDir"])
     binding = _hash([node_id, op, {k: v for k, v in opts.items() if k not in ("cursor", "timeout")}])
     state = _resume(opts["cursor"], binding)
-    deadline = time.monotonic() + opts["timeout"]
-    hits, warnings, info = [], set(), {}
+    warnings = set()
+    hits, info = [], {}
     more = False
     available = False
     native = opts["harness"] in ("codex", "all")
     overlay = opts["harness"] != "codex"
     if native and not state.get("done"):
         budget = _Budget(deadline, cancel_event)
-        coverage = "occurrences" if op == OCCURRENCES else "indexedTitle" if opts["scope"] == "title" else "nativeText"
+        coverage = "occurrences" if opts["threadId"] else "indexedTitle" if opts["scope"] == "title" else "nativeText"
         try:
-            if connection is None:
-                raise ConfigUsageError("endpointUnavailable")
-            hits = await _native(connection, supports, opts, state, budget, warnings,
-                                 extra_connections=extra_connections, initial_ids=initial_ids, sessions_root=sessions_root)
+            async with AsyncExitStack() as stack:
+                if discover:
+                    notes = []
+                    pairs = await stack.enter_async_context(observe.open_existing(
+                        cfg, app_socket=args.get("appSocket"), warnings=notes))
+                    warnings.update(notes)
+                    conns = [conn for _, conn in pairs]
+                    if opts["scope"] == "title":
+                        conns.sort(key=lambda conn: not native_features.supports_use_state_db_only(
+                            getattr(conn, "server_user_agent", None)))
+                        if conns and not opts["archived"] and not state.get("loaded"):
+                            initial_ids = await observe.on_disk(snapshot._initial, cfg["effectiveStateDir"], MAX_PAGES + 1)
+                            if len(initial_ids) > MAX_PAGES:
+                                warnings.add("initialIncomplete")
+                            sessions_root = cfg["codexHome"] / "sessions"
+                    if conns:
+                        connection, *extra_connections = conns
+                if connection is None:
+                    raise ConfigUsageError("endpointUnavailable")
+                hits = await _native(connection, supports, opts, state, budget, warnings,
+                                     extra_connections=extra_connections, initial_ids=initial_ids,
+                                     sessions_root=sessions_root)
             more = not state.get("done")
             available = bool(hits) or "nativeTruncated" not in warnings
             info["codex"] = coverage
@@ -433,7 +460,7 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
             budget = _Budget(deadline, cancel_event)
             info.update(gaps=0, assistantOnly=False)
             try:
-                more = await asyncio.to_thread(_overlay, store, opts, state, budget, warnings, info, hits) or more
+                more = await observe.on_disk(_overlay, store, opts, state, budget, warnings, info, hits) or more
                 available = available or not opts["archived"]
             except _Limit:
                 warnings.add("overlayTruncated")
@@ -455,11 +482,13 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
                 partial=bool(warnings or more), warnings=sorted(warnings), nextCursor=token, available=available)
 
 
-async def run(args, *, node_arg=None, registry=None, transport=SshTransport, on_result=None, **local):
+async def run(args, *, node_arg=None, registry=None, transport=None, on_result=None, **local):
     """Emit completed node frames through on_result, preserving local routing aliases."""
-    op = OCCURRENCES if args.thread is not None else SEARCH
-    opts = _options(op, dict(query=args.query, scope=args.scope, harness=args.harness, limit=args.limit,
-                             timeout=args.timeout, archived=args.archived, threadId=args.thread,
+    thread = args.occurrences if args.occurrences is not None else args.thread
+    op = OCCURRENCES if thread is not None else SEARCH
+    scope = "text" if args.occurrences is not None else args.scope
+    opts = _options(op, dict(query=args.query, scope=scope, harness=args.harness, limit=args.limit,
+                             timeout=args.timeout, archived=args.archived, threadId=thread,
                              cursor=args.cursor, provider=args.provider))
     node_arg = node_arg or getattr(args, "node", None)
     if node_arg == "all" and (opts["cursor"] is not None or op == OCCURRENCES):
@@ -477,15 +506,24 @@ async def run(args, *, node_arg=None, registry=None, transport=SshTransport, on_
             async with asyncio.timeout(opts["timeout"]):
                 if spec is None:
                     wire = dict(opts, home=paths["home"], stateDir=paths["state_dir"],
-                                busDir=paths["bus_dir"], configFile=paths["config_path"])
-                    result = await handle_rpc(op, wire, node_id=route, **local)
-                    reported = route
+                                busDir=paths["bus_dir"], configFile=paths["config_path"],
+                                appSocket=getattr(args, "app_socket", None))
+                    result = await handle_rpc(op, wire, node_id=route if local else None, **local)
+                    reported = result["reportedNode"]
                 else:
-                    client = transport(spec)
-                    ping = await client.call("ping", {}, timeout=opts["timeout"])
+                    client = (transport or SshTransport)(spec)
+
+                    async def call(method, params):
+                        if transport is not None:
+                            return await client.call(method, params, timeout=opts["timeout"])
+                        envelope = client._build_envelope(method, params, origin_node=registry.local_node_id,
+                                                          external=getattr(args, "external", False))
+                        return await observe._exchange(spec, envelope)
+
+                    ping = await call("ping", {})
                     reported = ping.get("node")
                     caps = ping.get("capabilities")
-                    if (not _string(reported) or not isinstance(caps, dict)
+                    if (ping.get("protoVersion", 1) != 1 or not _string(reported) or not isinstance(caps, dict)
                             or caps.get("historySearchV1") is not True):
                         raise ConfigUsageError("Target lacks historySearchV1")
                     if op == OCCURRENCES and caps.get("codexSearchOccurrencesV1") is not True:
@@ -495,11 +533,23 @@ async def run(args, *, node_arg=None, registry=None, transport=SshTransport, on_
                             and caps.get("codexTextSearchV1") is not True):
                         reason = "textUnsupported"
                         raise ConfigUsageError(reason)
-                    result = await client.call(op, opts, timeout=opts["timeout"])
+                    result = await call(op, opts)
                     if result.get("reportedNode") != reported:
                         raise ValueError
-                rows = [dict(item, routeNode=route, reportedNode=reported) for item in result["items"]]
-                return dict(result, items=rows, routeNode=route, reportedNode=reported)
+                rows = []
+                for item in result["items"][:opts["limit"]]:
+                    row = {key: item[key] for key in (
+                        "harness", "sessionId", "provider", "updatedAt", "title", "matchKind", "coverage",
+                        "turnId", "itemId", "turnCursor", "snippet", "snippetMatchRange") if key in item}
+                    for key in ("title", "snippet"):
+                        if key in row:
+                            row[key] = _clean(row[key])
+                    if type(row["updatedAt"]) not in (int, float) or not math.isfinite(row["updatedAt"]):
+                        raise ValueError
+                    rows.append(dict(row, routeNode=route, reportedNode=reported))
+                return dict(items=rows, routeNode=route, reportedNode=reported, coverage=result["coverage"],
+                            nextCursor=result["nextCursor"], warnings=result["warnings"],
+                            available=result["available"] is True, partial=result["partial"] is True)
         except ConfigUsageError:
             if node_arg != "all":
                 raise
@@ -508,18 +558,23 @@ async def run(args, *, node_arg=None, registry=None, transport=SshTransport, on_
         return dict(routeNode=route, reportedNode=reported, items=[], partial=True, warnings=[reason],
                     nextCursor=None, available=False, coverage={})
 
-    tasks = [asyncio.create_task(query(spec)) for spec in targets]
-    frames = []
-    try:
-        for future in asyncio.as_completed(tasks):
-            frame = await future
+    if node_arg == "all":
+        routes = {spec.name if spec else registry.local_node_id: spec for spec in targets}
+        frames = []
+        async for sample in observe.iter_node_results(routes, lambda route: query(routes[route]),
+                                                      timeout=opts["timeout"]):
+            if sample["health"] == "pending":
+                continue
+            frame = sample.get("result") or dict(routeNode=sample["routeNode"], reportedNode=None, items=[],
+                                                 partial=True, warnings=[sample["reason"]], available=False,
+                                                 nextCursor=None, coverage={})
             frames.append(frame)
             if on_result:
                 on_result(frame)
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    else:
+        frames = [await query(targets[0])]
+        if on_result:
+            on_result(frames[0])
     rows = sorted((row for frame in frames for row in frame["items"]), key=lambda row: -row["updatedAt"])
     return dict(items=rows, status="completed" if any(f["available"] for f in frames) else "incomplete",
                 partial=any(f["partial"] for f in frames),

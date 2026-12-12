@@ -16,7 +16,6 @@ import unicodedata
 from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir, validate_node_id
 from .inbox import MAX_INBOX_EVENT_BYTES
 from .mail import MAX_MAIL_BODY_BYTES, MAX_MAIL_RECORD_BYTES
-from .nodes import NodeRegistry
 
 SCHEMA = "hmux.handoff/1"
 MAX_REFS = 8
@@ -314,62 +313,45 @@ def prepare(handoff_id, source, summary, *, root=None, files=None, stage_for_fet
 
 
 def add_parser(commands):
-    actions = commands.add_parser("handoff").add_subparsers(dest="handoff_command", required=True)
-    p = actions.add_parser("prepare")
+    command = commands.add_parser("handoff", help="Prepare or verify explicit local file references")
+    actions = command.add_subparsers(dest="handoff_command", required=True)
+    p = actions.add_parser("prepare", description="UTF-8 limits: mail body 64 KiB, mail record 80 KiB, inbox event 16 KiB")
     p.add_argument("--id", required=True)
     p.add_argument("--source", required=True, metavar="HARNESS:SESSION")
     p.add_argument("--turn")
     p.add_argument("--summary-file", required=True)
     p.add_argument("--root")
     p.add_argument("--file", action="append")
-    p.add_argument("--stage-for-fetch", action="store_true")
     v = actions.add_parser("verify")
     v.add_argument("--input", required=True)
     v.add_argument("--root", required=True)
     v.add_argument("--git-commit")
-    f = actions.add_parser("fetch")
-    f.add_argument("--input", required=True)
-    f.add_argument("--ref-index", required=True, type=int)
-    f.add_argument("--from-node", required=True)
-    f.add_argument("--dest", required=True)
-    f.add_argument("--name")
 
 
 def _read(path):
     with Path(path).open("rb") as stream:
         raw = stream.read(MAX_MAIL_BODY_BYTES + 1)
     if len(raw) > MAX_MAIL_BODY_BYTES:
-        raise ConfigUsageError("Shorten the JSON document")
+        raise ConfigUsageError("Shorten the JSON document to 64 KiB of UTF-8 or less")
     return raw
 
 
 async def run(args, *, node_arg=None, registry=None, state_dir=None):
     action = args.handoff_command
-    writes = action == "fetch" or getattr(args, "stage_for_fetch", False)
-    actors = {s.strip() for s in (getattr(args, "as_agent", None), getattr(args, "sender", None)) if s is not None}
-    if "" in actors or len(actors) > 1 or (writes and getattr(args, "external", False) and not actors):
-        raise ConfigUsageError("Supply one explicit --as or --sender for external writes")
-    config = dict(home=getattr(args, "home", None), state_dir=state_dir or getattr(args, "state_dir", None),
-                  bus_dir=getattr(args, "bus_dir", None), config_path=getattr(args, "config_file", None))
-    registry = registry or NodeRegistry.load(**config)
-    if not registry.is_local_name(node_arg or getattr(args, "node", None)):
-        raise ConfigUsageError("Handoff is local. Select a fetch source with --from-node")
-    if action == "prepare":
-        harness, _, session = args.source.partition(":")
-        source = dict(node=registry.local_node_id, harness=harness, sessionId=session)
-        if args.turn is not None:
-            source["turnId"] = args.turn
-        if args.stage_for_fetch and not state_dir:
-            state_dir = resolve_state_dir(**config, inspect_config=True)["effectiveStateDir"]
-        return prepare(args.id, source, decode(_read(args.summary_file)), root=args.root, files=args.file,
-                       stage_for_fetch=args.stage_for_fetch, state_dir=state_dir)
-    doc = loads(_read(args.input))
+    if action not in ("prepare", "verify") or getattr(args, "stage_for_fetch", False):
+        raise ConfigUsageError("File transfer is unavailable in this release")
+    if registry is None:
+        resolved = resolve_state_dir(home=args.home, state_dir=state_dir or args.state_dir,
+                                     bus_dir=args.bus_dir, config_path=args.config_file, inspect_config=True)
+        node = resolved["effectiveNodeId"]
+    else:
+        node = registry.local_node_id
+    if (node_arg or getattr(args, "node", None)) not in (None, "local", node):
+        raise ConfigUsageError("Handoff requires a local node")
     if action == "verify":
-        return verify(doc, args.root, git_commit=args.git_commit)
-    from .handoff_transfer import fetch
-    if not 0 <= args.ref_index < len(doc["refs"]):
-        raise ConfigUsageError("Invalid reference index")
-    result = await fetch(registry, args.from_node, doc["refs"][args.ref_index], args.dest, name=args.name)
-    ok = result["status"] in ("fetched", "existing")
-    return {"handoffId": doc["handoffId"], "refs": [dict(result, index=args.ref_index)],
-            "status": "completed" if ok else "incomplete"}
+        return verify(loads(_read(args.input)), args.root, git_commit=args.git_commit)
+    harness, _, session = args.source.partition(":")
+    source = dict(node=node, harness=harness, sessionId=session)
+    if args.turn is not None:
+        source["turnId"] = args.turn
+    return prepare(args.id, source, decode(_read(args.summary_file)), root=args.root, files=args.file)

@@ -227,7 +227,8 @@ async def test_bare_session_options_resume_mcp_and_receipts(adapter, monkeypatch
     expected = set(FEATURES) | {"readOnlySnapshotV1", "readOnlyTailV1",
                                 "codexQueueListV1", "codexQueueAddV1", "codexDeliveryCheckV1",
                                 "codexQueueUpdateV1", "codexQueueDeleteV1", "codexQueueReorderV1",
-                                "codexServiceTierForTurnV1"}
+                                "codexServiceTierForTurnV1", "handoffRefsV1", "historySearchV1",
+                                "codexTextSearchV1", "codexSearchOccurrencesV1", "codexForkLastTurnV1"}
     assert {k for k in ping["capabilities"] if k.endswith("V1")} == expected
     assert all(ping["capabilities"][key] is True for key in expected)
     assert not trace.exists()
@@ -1036,3 +1037,340 @@ async def test_resolved_thread_rejects_unrelated_or_malformed_error_frame(monkey
     result = await rpc.protected_codex_send(NodeSpec("lab"), "send", {"thread": "T12", "mode": "queue", "message": "hi"},
                                             request_id="R", sender=None, origin_node="local", external=False, timeout=1)
     assert result["threadId"] == "T12" and result["requestId"] == "R" and cli.status_code(result) == 7
+
+
+def test_t4_handoff_local_canonical_json(observation, capsys, monkeypatch):
+    from harness_mux import handoff
+
+    root = observation
+    summary = root / "brief.json"
+    summary.write_text('{"goal":"核对记录"}', encoding="utf-8")
+    (root / "proof").write_bytes(b"abc")
+    before = _tree(root)
+    monkeypatch.setenv("HMUX_NODE", "other")
+    args = ["handoff", "prepare", "--source", "codex:T", "--turn", "U", "--id", "H",
+            "--summary-file", str(summary)]
+    files = ["--root", str(root), "--file", "proof"] if handoff.supported() else []
+    assert cli.main(args + files) == 0
+    raw = capsys.readouterr().out
+    doc = handoff.loads(raw)
+    assert raw == handoff.dumps(doc)
+    assert doc["source"]["turnId"] == "U" and doc["goal"] == "核对记录"
+    assert _tree(root) == before
+    path = root / "H.json"
+    path.write_text(raw, encoding="utf-8")
+    verify = ["handoff", "verify", "--input", str(path), "--root", str(root)]
+    assert cli.main(verify) == 0
+    assert json.loads(capsys.readouterr().out)["refs"] == ([{"path": "proof", "status": "verified"}] if files else [])
+    if files:
+        (root / "proof").write_bytes(b"xyz")
+        assert cli.main(verify) == 4
+        assert json.loads(capsys.readouterr().out)["refs"][0]["status"] == "mismatch"
+    assert cli.main(args + ["--root", str(root), "--file", "../unsafe"]) == 2
+    assert cli.main(["--node", "other", *args]) == 2
+    summary.write_text(json.dumps({"goal": "汉" * 22000}, ensure_ascii=False), encoding="utf-8")
+    assert cli.main(args) == 2
+    assert "64 KiB" in capsys.readouterr().err
+
+
+def test_t4_no_binary_rpc_or_cli(observation, capsys, monkeypatch):
+    assert "handoffFetchV1" not in rpc.ping_capabilities()
+    with pytest.raises(SystemExit) as exc:
+        cli.parser().parse_args(["handoff", "fetch"])
+    assert exc.value.code == 2
+    for op, args, code in (("handoff.fetch", {"exportId": "a" * 32}, 2),
+                           ("history.search", {"harness": "pi", "query": "hello"}, 0)):
+        request = {"protoVersion": 1, "op": op, "args": args}
+        if op == "handoff.fetch":
+            request["stream"] = "bytes-v1"
+        raw = (json.dumps(request) + "\n").encode()
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw)))
+        assert asyncio.run(rpc.run_rpc_stdio()) == code
+        line, = capsys.readouterr().out.splitlines()
+        assert json.loads(line)["ok"] is (code == 0)
+    assert not list(observation.iterdir())
+
+
+@pytest.fixture
+def history_endpoint(observation, monkeypatch):
+    calls = []
+    conn = SimpleNamespace(server_user_agent="codex/0.177.0")
+
+    async def request(method, params):
+        calls.append((method, params))
+        row = dict(id="T", name="Result", modelProvider="p", updatedAt=4)
+        if method == "thread/list":
+            return {"data": [row, dict(row, id="skip", name="unrelated")]}
+        if method == "thread/loaded/list":
+            return {"data": ["empty"]}
+        if method == "thread/read":
+            assert params == {"threadId": "empty", "includeTurns": False}
+            return {"thread": dict(row, id="empty", updatedAt=5)}
+        if method == "thread/search":
+            return {"data": [{"thread": row, "snippet": "Result\x1b" + "x" * 400}]}
+        if method == "thread/searchOccurrences":
+            return {"data": [dict(turnId="U", itemId="item", turnCursor="anchor", snippet="😀Result",
+                                  snippetMatchRange={"start": 2, "end": 8})]}
+        pytest.fail(method)
+
+    conn.request = request
+
+    @asynccontextmanager
+    async def existing(cfg, *, app_socket, warnings):
+        assert cfg["effectiveStateDir"] == observation / "state"
+        yield [(SimpleNamespace(provider="p"), conn)]
+
+    monkeypatch.setattr(observe, "open_existing", existing)
+    return conn, calls
+
+
+def test_t4_search_covers_only_index_and_visible_history(history_endpoint, observation, capsys, monkeypatch):
+    conn, calls = history_endpoint
+    _legacy_acp(observation)
+    before = _tree(observation)
+    monkeypatch.setenv("HMUX_SCOPE", "text")
+    assert cli.main(["search", "result", "--provider", "p"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [r["sessionId"] for r in result["items"]] == ["empty", "T"]
+    assert calls[0][0] == "thread/list" and calls[0][1]["useStateDbOnly"] is True
+    assert calls[0][1]["modelProviders"] == ["p"] and calls[0][1]["searchTerm"] == "result"
+    calls.clear()
+    assert cli.main(["search", "result", "--archived"]) == 0
+    assert [r["sessionId"] for r in json.loads(capsys.readouterr().out)["items"]] == ["T"]
+    assert len(calls) == 1 and calls[0][1]["archived"] is True
+    assert cli.main(["search", "result", "--scope", "text", "--provider", "p"]) == 0
+    hit, = json.loads(capsys.readouterr().out)["items"]
+    assert hit["turnId"] is None and len(hit["snippet"]) <= 256 and "\x1b" not in hit["snippet"]
+    assert calls[-1][0] == "thread/search" and "modelProviders" not in calls[-1][1]
+    assert cli.main(["search", "result", "--occurrences", "T"]) == 0
+    hit, = json.loads(capsys.readouterr().out)["items"]
+    assert hit["turnCursor"] == "anchor" and hit["snippetMatchRange"] == {"start": 2, "end": 8}
+    assert cli.main(["search", "visible", "--scope", "text", "--harness", "acp"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["items"][0]["coverage"] == "retainedEvents" and "PRIVATE_STDERR" not in str(result)
+    assert _tree(observation) == before
+    calls.clear()
+    conn.server_user_agent = "codex/0.178.0 codex/0.176.0"
+    assert cli.main(["search", "result"]) != 0
+    assert "indexedTitleUnsupported" in capsys.readouterr().out and not calls
+
+
+@pytest.mark.parametrize("flags,op", [([], "history.search"), (["--scope", "text"], "history.search"),
+                                      (["--occurrences", "T"], "history.occurrences")])
+async def test_t4_remote_search_read_only_exchange(remote, history_endpoint, monkeypatch, flags, op):
+    calls = []
+
+    async def exchange(spec, envelope):
+        calls.append(envelope["op"])
+        assert spec.name == "other" and envelope["originNode"] == "here"
+        if envelope["op"] == "ping":
+            return {"node": "there", "capabilities": rpc.ping_capabilities()}
+        result = await rpc.dispatch_rpc_request(envelope)
+        return dict(result, reportedNode="there", routeNode="spoof")
+
+    monkeypatch.setattr(observe, "_exchange", exchange)
+    target = "other" if op == "history.occurrences" else "all"
+    result = await t2_run("--node", target, "search", "Result", *flags)
+    assert calls == ["ping", op] and result["status"] == "completed"
+    assert {r["routeNode"] for r in result["items"]} == ({"other"} if target == "other" else {"here", "other"})
+    assert all(r["reportedNode"] == "there" for r in result["items"] if r["routeNode"] == "other")
+    remote.assert_not_called()
+
+
+@pytest.fixture
+def fork_route(codex_route):
+    env = codex_route
+    env.head = "U2"
+    env.parent = ["U3", "U2", "U1"]
+    env.tasks.send = AsyncMock(return_value={"turnId": "start", "accepted": True})
+
+    async def request(method, params):
+        env.calls.append((method, params))
+        tid = params["threadId"]
+        if method == "thread/read":
+            assert params["includeTurns"] is False
+            if tid == "C" and env.drop == "child":
+                raise TransportError("lost after fork")
+            row = dict(id=tid, ephemeral=False, status={"type": "active" if env.active else "idle"},
+                       modelProvider="p" if tid == "T" else "dst", model="m", reasoningEffort="high")
+            if tid == "C":
+                row.update(forkedFromId="T", parentThreadId="unrelated")
+            return {"thread": row}
+        if method == "thread/turns/list":
+            assert params["sortDirection"] == "desc"
+            ids = env.parent if tid == "T" else [env.head, "U1"]
+            index = int(params["cursor"] or 0)
+            return {"data": [{"id": ids[index], "status": "completed"}],
+                    "nextCursor": str(index + 1) if index + 1 < len(ids) else None}
+        if method == "thread/fork":
+            if env.drop == "fork":
+                raise TransportError("unknown fork reply")
+            return {"thread": {"id": "C", "turns": []}, "model": "m", "reasoningEffort": "high"}
+        if method == "thread/name/set":
+            assert tid == "C"
+            return {}
+        pytest.fail(method)
+
+    @asynccontextmanager
+    async def target():
+        yield env
+
+    async def endpoint(provider, *, start=True):
+        assert provider == ("dst" if start else "p")
+        return SimpleNamespace(provider=provider, rpc=target)
+
+    env.tasks.runtime.endpoint = endpoint
+    env.request = request
+    return env
+
+
+async def _t4_fork(env, route, turn="U2"):
+    if route == "driver":
+        return await CodexDriver(tasks=env.tasks).fork("T", last_turn_id=turn, title="child", provider="dst",
+                                                      message="hello", request_id="F")
+    node = [] if route == "local" else ["--node", "lab"]
+    target = ["--session", "codex:T"] if route == "driver.fork" else ["--thread", "T"]
+    return await t2_run(*node, "fork", *target, "--last-turn", turn, "--request-id", "F", "--provider", "dst",
+                        "--message", "hello", "--title", "child")
+
+
+@pytest.mark.parametrize("route", ["local", "fork", "driver.fork", "driver"])
+@pytest.mark.parametrize("failure", [None, "child", "later", "fork"])
+async def test_t4_exact_fork_and_replay(fork_route, route, failure):
+    env = fork_route
+    env.drop = failure
+    if failure == "later":
+        env.head = "U3"
+    result = await _t4_fork(env, route)
+    if route in ("fork", "driver.fork"):
+        ping, write = env.wire
+        assert ping["op"] == "ping" and write["op"] == "v1.strict"
+        assert write["args"]["requires"] == ["codexForkLastTurnV1"]
+        assert write["args"]["op"] == route and write["args"]["args"]["lastTurnId"] == "U2"
+    record = read_json(env.receipt("F"))
+    assert record["state"] == "succeeded" and record["result"]["lastTurnId"] == "U2"
+    env.active = True
+    replay = await _t4_fork(env, route)
+    assert replay["reusedReceipt"] and env.parent == ["U3", "U2", "U1"]
+    params, = [p for m, p in env.calls if m == "thread/fork"]
+    assert params["threadId"] == "T" and params["lastTurnId"] == "U2"
+    assert params["excludeTurns"] is True and params["deferGoalContinuation"] is True
+    assert not {"path", "beforeTurnId"}.intersection(params)
+    assert params["modelProvider"] == "dst" and params["config"]["model_reasoning_effort"] == "high"
+    if failure:
+        for row in (result, replay, record["result"]):
+            assert row["blocked"] is True and row["boundaryVerified"] is False
+            assert row["sourceThreadId"] == "T" and row["childId"] == (None if failure == "fork" else "C")
+            assert row["status"] == ("delivery_unknown" if failure == "fork" else "incomplete")
+        assert not env.receipt("F:send").exists()
+        env.tasks.send.assert_not_called()
+        assert all(m != "thread/name/set" for m, _ in env.calls)
+    else:
+        assert result["boundaryVerified"] is True and result["childId"] == "C"
+        assert env.calls[-1][0] == "thread/name/set" and env.calls[-2][0] == "thread/turns/list"
+        env.tasks.send.assert_awaited_once()
+        assert env.tasks.send.await_args.kwargs["message_id"] == "F:send"
+        assert env.tasks.send.await_args.args[0] == {"id": "C", "modelProvider": "dst"}
+        with pytest.raises(runtime.RuntimeFailure, match="different operation"):
+            await _t4_fork(env, route, turn="U1")
+
+
+@pytest.mark.parametrize("turn,active,agent", [
+    ("U", False, "codex/0.177.0"), ("absent", False, "codex/0.179.0"), ("U2", True, "codex/0.177.0"),
+    ("U2", False, None), ("U2", False, "codex/0.176.9"), ("U2", False, "codex/0.178.1 codex/0.177.0"),
+])
+def test_t4_reject_before_fork(fork_route, turn, active, agent):
+    fork_route.active = active
+    fork_route.server_user_agent = agent
+    assert cli.main(["fork", "--thread", "T", "--provider", "dst", "--last-turn", turn]) == 2
+    assert not any(m == "thread/fork" for m, _ in fork_route.calls)
+
+
+@pytest.mark.parametrize("target", [
+    ["--thread", "T", "--last-turn", " "], ["--session", "pi:s", "--last-turn", "U"],
+    ["--harness", "claude", "--session", "s", "--last-turn", "U"],
+    ["--session", "s", "--last-turn", "U"], ["--session", "local:codex:T", "--last-turn", "U"],
+])
+def test_t4_reject_static_before_ping(remote, target):
+    assert cli.main(["--node", "other", "fork", *target]) == 2
+    remote.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, False, 1, "true"])
+def test_t4_old_node_rejected(remote, value):
+    remote.return_value = {"capabilities": {"codexForkLastTurnV1": value}}
+    assert cli.main(["--node", "other", "fork", "--thread", "T", "--last-turn", "U"]) == 2
+    assert remote.await_count == 1 and remote.await_args.args == ("ping", {})
+
+
+@pytest.mark.parametrize("op", ["fork", "driver.fork"])
+async def test_t4_strict_revalidation(observation, op):
+    args = {"thread": "T"} if op == "fork" else {"sessionId": "T", "harness": "codex"}
+    args["lastTurnId"] = "U"
+    for envelope in ({"protoVersion": 1, "op": op, "args": args},
+                     strict(op, args, "historySearchV1"),
+                     strict(op, dict(args, harness="pi"), "codexForkLastTurnV1"),
+                     strict(op, dict(args, lastTurnId=None), "codexForkLastTurnV1"),
+                     strict(op, dict(args, beforeTurnId="X"), "codexForkLastTurnV1"),
+                     strict(op, dict(args, path="unknown"), "codexForkLastTurnV1"),
+                     strict(op, dict(args, targetNode="another"), "codexForkLastTurnV1"),
+                     strict(op, dict(args, deferGoalContinuation=False), "codexForkLastTurnV1")):
+        with pytest.raises(config.ConfigUsageError):
+            await rpc.dispatch_rpc_request(dict(envelope, requestId="F"))
+    assert not list(observation.iterdir())
+
+
+# v0.9.0–2 local/native RPC and pre-T4 driver receipts, with and without the v0.9.1 tier.
+@pytest.mark.parametrize("route,tier,digest", [
+    ("local", None, "53d35ad110177677ae4e37473b7efb93333bc4ed9494e79ab6426361c6c92d92"),
+    ("remote", None, "2d2245de82a21f482b337912123b04e002a1d36f08ae39e1e2f2d96e64a48bfc"),
+    ("driver", None, "ac7ac436bc649d3438794a18c2739f7174796d2ca726c20172102add1f17eeb1"),
+    ("local", "fast", "c9894f0093f72004f647781e8dd4a2189e86137f463f203515687d98d3dffd4c"),
+    ("remote", "fast", "476ee2a1445369a0605db0dfdf4553ee9e388e8570fd20ff2a194d9f53a6e402"),
+    ("driver", "fast", "97f7179959bcfa6dbee41b45f93b2da02f40e81f6436fae03736c17193ce6d8f"),
+])
+async def test_t4_legacy_fork_fingerprint(codex_route, monkeypatch, route, tier, digest):
+    for name in ("HMUX_AGENT", "CPR_AGENT"):
+        monkeypatch.delenv(name, raising=False)
+    path = codex_route.receipt("F")
+    atomic_json(path, {"requestId": "F", "state": "succeeded", "fingerprint": digest,
+                       "result": {"threadId": "old", "provider": "p", "created": True}})
+    before = path.read_bytes()
+    if route == "driver":
+        result = await CodexDriver(tasks=codex_route.tasks).fork("T", request_id="F", service_tier=tier)
+    else:
+        node = ["--node", "lab"] if route == "remote" else []
+        result = await t2_run(*node, "fork", "--thread", "T", "--request-id", "F",
+                              *(["--service-tier", tier] if tier else []))
+    assert result["reusedReceipt"] and not codex_route.calls and path.read_bytes() == before
+    if route == "remote":
+        assert [e["op"] for e in codex_route.wire] == (["ping", "fork"] if tier else ["fork"])
+        assert "lastTurnId" not in codex_route.wire[-1]["args"]
+
+
+@pytest.mark.parametrize("loss", ["ssh", "malformed"])
+async def test_t4_ambiguous_remote_reply_never_repeats_fork(fork_route, loss):
+    fork_route.drop = loss
+    result = await _t4_fork(fork_route, "fork")
+    assert result["status"] == "delivery_unknown" and result["retryable"] is False
+    assert result["requestId"] == "F" and result["blocked"] is True
+    assert [e["op"] for e in fork_route.wire] == ["ping", "v1.strict"]
+    fork_route.drop = None
+    replay = await _t4_fork(fork_route, "fork")
+    assert replay["reusedReceipt"] and replay["childId"] == "C"
+    assert sum(m == "thread/fork" for m, _ in fork_route.calls) == 1
+    fork_route.tasks.send.assert_awaited_once()
+
+
+def test_t4_exact_body_limit_round_trip(observation, capsysbinary):
+    summary = observation / "brief.json"
+    args = ["handoff", "prepare", "--source", "pi:s", "--id", "H", "--summary-file", str(summary)]
+    summary.write_text('{"goal":"汉"}', encoding="utf-8")
+    assert cli.main(args) == 0
+    room = 65536 - len(capsysbinary.readouterr().out)
+    summary.write_text(json.dumps({"goal": "汉" + "x" * room}, ensure_ascii=False), encoding="utf-8")
+    assert cli.main(args) == 0
+    body = capsysbinary.readouterr().out
+    assert len(body) == 65536
+    summary.write_bytes(body)
+    assert cli.main(["handoff", "verify", "--root", str(observation), "--input", str(summary)]) == 0

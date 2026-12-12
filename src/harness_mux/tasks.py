@@ -641,7 +641,13 @@ class Tasks:
                 "model": result.get("model"), "effort": result.get("reasoningEffort"),
                 "context": self.context(row["id"]), "resumed": True, **_snapshot_fields(result, service_tier)}
 
-    async def create(self, *, provider=None, source=None, title=None, cwd=None, model=None, effort=None, service_tier=None, context=None):
+    async def create(self, *, provider=None, source=None, title=None, cwd=None, model=None, effort=None,
+                     service_tier=None, context=None, last_turn_id=None):
+        if last_turn_id is not None:
+            from . import fork_boundary
+            fork_boundary.check_request(last_turn_id)
+            if not source:
+                raise ConfigUsageError("--last-turn requires a source thread")
         requested = provider or (source.get("modelProvider") if source else None)
         ep = await self.runtime.endpoint(requested)
         provider = ep.provider
@@ -658,7 +664,7 @@ class Tasks:
             params["model"] = model
         if cwd:
             params["cwd"] = str(Path(cwd).absolute())
-        if source:
+        if source and last_turn_id is None:
             # Fork at a completed turn boundary; do not fork a moving history.
             source_ep = await self._endpoint_for_row(source, start=False)
             async with source_ep.rpc() as sc:
@@ -672,16 +678,25 @@ class Tasks:
                     config["model_reasoning_effort"] = settings["reasoningEffort"]
                     params["config"] = config
             params.update({"threadId": source["id"], "excludeTurns": True})
+        boundary = {}
         async with ep.rpc() as c:
-            result = await c.request("thread/fork" if source else "thread/start", params)
-            row = result["thread"]
+            if last_turn_id is not None:
+                async with self.connection(source) as (_, sc):
+                    boundary = await fork_boundary.fork(sc, c, source["id"], last_turn_id, params=params)
+                if not fork_boundary.may_continue(boundary):
+                    return boundary
+                row = {"id": boundary["childId"]}
+                result = {**boundary, "reasoningEffort": boundary.get("effort")}
+            else:
+                result = await c.request("thread/fork" if source else "thread/start", params)
+                row = result["thread"]
             if title:
                 await c.request("thread/name/set", {"threadId": row["id"], "name": title})
         self.save_context(row["id"], {k:v for k,v in config.items() if k in {"model_context_window", "model_auto_compact_token_limit"}})
         initial = {"threadId": row["id"], "model": result.get("model"),
             "effort": result.get("reasoningEffort"), "serviceTier": result.get("serviceTier")}
         atomic_json(self.initial_path(row["id"]), initial)
-        return {**initial, "provider": ep.provider, "context": self.context(row["id"]), "created": True,
+        return {**boundary, **initial, "provider": ep.provider, "context": self.context(row["id"]), "created": True,
             **_snapshot_fields(result, service_tier)}
 
     async def _anchor_consumer_before_send(self, c, thread_id, current, *, delivery, consumer):

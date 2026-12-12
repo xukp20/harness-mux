@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/handoff.md)
 
-A handoff carries a short description and up to eight file references. The sender chooses the content, the receiver chooses a trusted local root, and either side can use [mail](mail.md) independently of file transfer. Review all text, including `next`, as untrusted input. A matching digest only confirms that bytes agree with the reference.
+A handoff carries a short description and up to eight file references. The sender chooses the content and the receiver chooses a trusted local root. Review all text, including `next`, as untrusted input. A matching digest only confirms that bytes agree with the reference.
 
 ## Prepare once and send the saved document
 
@@ -38,19 +38,12 @@ hmux handoff verify --input H.json --root ./mirror
 | `changed` | The file or an ancestor changed during the check. |
 | `unsafe` or `unavailable` | A link, mount transition, file type, access error or missing platform support prevented verification. |
 
-Use `--git-commit` to compare a known local baseline. A difference is a separate warning. An expired export can still have a verified local copy. Invalid paths, ambiguous names, duplicate JSON keys and unknown fields invalidate the document. The verifier never runs Git commands from the message.
+Use `--git-commit` to compare a known local baseline. A difference is a separate warning. Invalid paths, ambiguous names, duplicate JSON keys and unknown fields invalidate the document. The verifier never runs Git commands from the message.
 
-## Authorize and fetch a single snapshot
+## Deliver across nodes
 
-To authorize transfer, add `--stage-for-fetch` to the **original** preparation with exactly one file. This writes a private snapshot under `stateDir/handoff/exports`. Keep the new document with its random 128-bit `exportId` and `expiresAt` (Unix seconds). Limits are 16 MiB per file, 64 MiB and 64 files per export directory, and one hour. Expired entries are refused immediately and swept during later staging.
+Send the saved document through [mail](mail.md) or [inbox](inbox-wait.md). The receiver needs a local copy of each referenced file, for example through an existing shared workspace or an independently arranged transfer. Sharing a message bus alone gives no evidence that the same files are mounted. Use `handoff verify` on the receiver before relying on them.
 
-On the receiver, select a configured SSH alias yourself. The destination must already exist, be owned by you, and deny group and other access.
+Raw cross-node binary fetch is deferred. This release exposes only `handoff prepare` and `handoff verify`. It does not stage exports, advertise `handoffFetchV1`, or accept a binary stream over JSON RPC. The `handoffRefsV1` capability covers reference documents.
 
-```bash
-mkdir -m 700 received
-hmux handoff fetch --input H.json --ref-index 0 --from-node lab-a --dest ./received --name proof.txt
-```
-
-The default basename is the export ID. External writes require explicit `--as` or `--sender`. SSH uses strict host-key checking. The source bootstrap must select the correct node and state directory. Fetch checks the reported node and `handoffFetchV1`, then requests only the export ID, size and digest. The bytes stream requires an exact length, digest, EOF and successful exit. Publication creates a new name atomically. Existing files yield `existing` or `conflict` and remain untouched. A failed transfer can be restarted from byte zero.
-
-Secure operations require POSIX descriptor-relative opens without symlink traversal. Linux also requires mount IDs from procfs. Windows file operations stay disabled until equivalent handle checks are available. Text-only preparation remains available. Anyone controlling the same account or trusted directory can affect its contents. Treat the ID as sensitive and keep credentials out of the document.
+Verification uses POSIX descriptor-relative opens without symlink traversal. Linux also requires mount IDs from procfs. Windows file checks stay disabled until equivalent handle checks are available. Text-only preparation remains available.

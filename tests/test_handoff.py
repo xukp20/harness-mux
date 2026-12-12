@@ -100,9 +100,9 @@ async def test_cli_no_staging_and_local_status(tmp_path):
             proof.unlink()
 
 
-async def test_external_explicit_identity_before_writes():
+async def test_no_cli_staging_even_with_a_constructed_namespace():
     args = SimpleNamespace(handoff_command="prepare", stage_for_fetch=True, external=True)
-    with pytest.raises(ConfigUsageError, match="explicit"):
+    with pytest.raises(ConfigUsageError, match="unavailable"):
         await h.run(args)
 
 
@@ -175,23 +175,10 @@ async def test_mail_deduplicates_after_failed_notification(tmp_path):
     assert "refs" not in notify.call_args.kwargs["payload"]
 
 
-async def test_cli_fetch_requires_explicit_ref_and_reports_failure(tmp_path, monkeypatch):
-    from harness_mux import handoff_transfer
-
+def test_no_fetch_or_staging_in_parser():
     parser = argparse.ArgumentParser()
     h.add_parser(parser.add_subparsers())
-    registry = SimpleNamespace(is_local_name=lambda node: node is None)
-    ref_file = tmp_path / "H.json"
-    doc = document()
-    doc["refs"][0].update(exportId="e" * 32, expiresAt=1)
-    ref_file.write_text(h.dumps(doc), encoding="utf-8")
-    args = parser.parse_args(["handoff", "fetch", "--input", str(ref_file), "--ref-index", "-1",
-                              "--from-node", "lab-a", "--dest", str(tmp_path)])
-    receive = AsyncMock(return_value={"status": "expired"})
-    monkeypatch.setattr(handoff_transfer, "fetch", receive)
-    with pytest.raises(ConfigUsageError):
-        await h.run(args, registry=registry)
-    args.ref_index = 0
-    result = await h.run(args, registry=registry)
-    assert result["status"] == "incomplete" and result["refs"][0]["status"] == "expired"
-    receive.assert_awaited_once_with(registry, "lab-a", doc["refs"][0], str(tmp_path), name=None)
+    for argv in (["fetch"], ["prepare", "--id", "H", "--source", "pi:s", "--summary-file", "a", "--stage-for-fetch"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["handoff", *argv])
+        assert exc.value.code == 2

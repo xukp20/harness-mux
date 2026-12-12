@@ -7,7 +7,7 @@ Use `search` for discovery. It leaves `find` and unique name resolution unchange
 ```bash
 hmux --node all search "disconnect" --harness all --scope title --limit 20
 hmux --node lab-a search "disconnect" --scope text --provider review
-hmux --node lab-a search "disconnect" --scope text --thread T
+hmux --node lab-a search "disconnect" --occurrences T
 ```
 
 ## Read the coverage
@@ -19,7 +19,7 @@ The default scope is `title` and the default harness is Codex. Body searches req
 | `indexedTitle` | Codex's title index on a connection known to support index-only reads. |
 | `loadedTitle`, `initialTitle` | Metadata for loaded and newly created threads, including empty threads. Archive queries skip these supplements. |
 | `nativeText` | Experimental Codex text search. Provider filtering happens after each page. A snippet alone gives no turn ID. |
-| `occurrences` | Matches within one selected thread. Use `--thread` with text scope on a single node and omit provider and archive filters. |
+| `occurrences` | Matches within one selected thread. Use `--occurrences T` (or `--scope text --thread T`) on a single node without provider or archive filters. |
 | `retainedTitles`, `retainedEvents` | Local session titles or visible user and assistant events retained by hmux. A session contributes its first retained match. |
 
 For occurrences, `turnCursor` anchors the matching turn. `snippetMatchRange` uses [Codex UTF-16 offsets](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/thread.rs) within the displayed snippet, with an inclusive start and exclusive end. For example, in `😀OK` the range for `OK` is 2–4. `textUnsupported` or `locationUnknown` indicates missing native methods. A failed endpoint has a separate warning.

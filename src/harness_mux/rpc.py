@@ -16,7 +16,7 @@ import time
 from typing import Any
 import uuid
 
-from . import __version__, codex_queue, delivery, queue_cli
+from . import __version__, codex_queue, delivery, fork_boundary, queue_cli
 from .compat import LEGACY_REMOTE_COMMAND, RUNTIME_PREFIX, env_get, external_message, hmux_command_missing
 from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir
 from .drivers import (
@@ -78,6 +78,11 @@ def ping_capabilities() -> dict[str, Any]:
         "codexArchive": True,
         "codexUnarchive": True,
         "codexCompact": True,
+        "handoffRefsV1": True,
+        "historySearchV1": True,
+        "codexTextSearchV1": True,
+        "codexSearchOccurrencesV1": True,
+        fork_boundary.CAPABILITY: True,
         **dict.fromkeys(acp_v1.FEATURES, True),
         **dict.fromkeys(codex_queue.CAPABILITIES.values(), True),
         **CAPABILITIES,
@@ -690,6 +695,13 @@ async def _dispatch_driver_rpc(
         codex_kwargs["service_tier_for_turn"] = args["serviceTierForTurn"]
     if op == "driver.send" and harness == "codex" and args.get("consumer"):
         codex_kwargs["consumer"] = args["consumer"]
+    if op == "driver.fork" and "lastTurnId" in args:
+        codex_kwargs["last_turn_id"] = args["lastTurnId"]
+        codex_kwargs["consumer"] = args.get("consumer")
+        codex_kwargs["context"] = {
+            key: int(args[field]) for field, key in (("contextWindow", "model_context_window"),
+                ("autoCompactTokenLimit", "model_auto_compact_token_limit")) if args.get(field) is not None
+        }
     if op in {"driver.create", "driver.send", "driver.fork"}:
         if harness:
             harness = normalize_harness_name(harness)
@@ -777,7 +789,7 @@ async def _dispatch_driver_rpc(
     elif not sid and sname and harness == "codex":
         codex_drv = registry.get("codex")
         tasks_obj = codex_drv._ensure_tasks()
-        row = await tasks_obj.resolve(name=str(sname), provider=args.get("provider"))
+        row = await tasks_obj.resolve(name=str(sname), provider=None if "lastTurnId" in args else args.get("provider"))
         sid = row["id"]
     if not sid:
         raise ConfigUsageError(f"{op} requires 'sessionId' (or 'name')")
@@ -841,6 +853,8 @@ async def _dispatch_driver_rpc(
             request_id=request_id,
             actor=sender,
         )
+        if res.get("blocked") is True:
+            return {**res, "node": node_id}
         if res.get("sessionId"):
             await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         res = decorate_fork_result(res, harness, body)
@@ -895,6 +909,27 @@ async def dispatch_rpc_request(
         for k, v in defaults.items():
             if v is not None and args.get(k) is None:
                 args[k] = v
+    if op.startswith("handoff."):
+        raise ConfigUsageError(f"Unsupported RPC op: {op}")
+    if ({"last_turn_id", "last_turn", "lastTurnId"} & args.keys() or fork_boundary.CAPABILITY in required
+            or (required and op in ("fork", "driver.fork"))):
+        if (op not in ("fork", "driver.fork") or required != {fork_boundary.CAPABILITY}
+                or {"last_turn_id", "last_turn"} & args.keys() or not codex_queue.nonempty(envelope.get("requestId"))):
+            raise ConfigUsageError("A lastTurnId fork requires matching v1.strict requirements and requestId")
+        if envelope.get("external") and not codex_queue.nonempty(envelope.get("sender")):
+            raise ConfigUsageError("External writes require --as or --sender attribution")
+        fork_boundary.check_request(args.get("lastTurnId"), params=args,
+                                    harness=args.get("harness", "codex" if op == "fork" else None))
+        target_key = "thread" if op == "fork" else "sessionId"
+        sources = [args[k] for k in (target_key, "name") if args.get(k) is not None]
+        conflicts = {"thread", "sessionId", "session", "sourceNode", "targetNode", "replyTo", "reply_to", "node"}
+        if (len(sources) != 1 or not codex_queue.nonempty(sources[0])
+                or (conflicts - {target_key}).intersection(args)
+                or args.get("mode", "followup") != "followup" or args.get("ephemeral")):
+            raise ConfigUsageError("Expected one local persistent Codex fork source")
+    if op in {"history.search", "history.occurrences"}:
+        from . import history_search
+        return await history_search.handle_rpc(op, args, cancel_event=cancel_event)
     # Reject injected config locations before reading them. For a bare session
     # the actual harness is checked again after the target overlay lookup.
     acp_fields = acp_v1.ACP_FIELDS.intersection(args)
@@ -1225,8 +1260,11 @@ async def dispatch_rpc_request(
                     effort=args.get("effort"),
                     service_tier=service_tier,
                     context=context,
+                    **({"last_turn_id": args["lastTurnId"]} if "lastTurnId" in args else {}),
                 ),
             )
+            if "lastTurnId" in args:
+                result = fork_boundary.guard(result, source["id"], args["lastTurnId"])
             if result.get("blocked") is True:
                 return {**result, "node": runtime.node_id}
             row = {"id": result["threadId"], "modelProvider": result["provider"]}
