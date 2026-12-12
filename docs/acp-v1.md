@@ -1,6 +1,6 @@
 # ACP v1 sessions
 
-This guide covers the v0.10 driver core. The shared CLI, RPC, configuration reader and worker still need integration. Examples show the intended interface after that step.
+Use the ACP driver for adapters that support protocol version 1. Each turn starts a fresh adapter process and negotiates the session again.
 
 ## Start or continue a session
 
@@ -69,9 +69,10 @@ Example target administrator configuration, with paths replaced by trusted local
 
 Use `--mcp-profile docs` on a create with a message or on a send. Repeat the selection for every turn that needs it. Otherwise the adapter receives `mcpServers: []`. Only a profile name crosses SSH. No inline commands, environment overrides, URLs or alternate configuration files are accepted. Protect the target configuration and executables. Only grant access to trusted adapters because the adapter receives the selected credentials.
 
-## Integration checklist
+## Remote writes
 
-1. Call `acp_v1.add_parser` on create and send. Merge `run` fields into wire arguments and `fingerprint_fields` into existing fingerprints before applying preferences. Keep the existing model and policy fields. Resolve bare session harnesses on the receiver. Keep other drivers' effort rules.
-2. Check `required_features` on the actual ACP target. Use `remote_op` and validate the original alias via `handle_rpc` before dispatch to the existing handler. Supply only target-owned `trusted_defaults`. Keep attribution, request IDs, timeouts and ownership checks. Advertise each of the four `FEATURES` only after wiring it.
-3. Pass the unmerged driver config to `permission_info`. Preserve `legacySetModel` and validated `mcpProfiles` in local config. Use `redact_profile` for display. Call `mcp_spec` after receipt lookup with the trusted config path and current adapter command. Reconstruct `McpServers` in the worker from the same trusted source. Never use a saved command fallback for MCP. Drain stderr through `McpServers.stderr` and discard empty chunks.
-4. Use `initialize_params` and `parse_initialize` for probes. For `preflight_send`, pass callbacks returning the replayed result or null, and the bounded initialize result. Run one `AcpTurn.execute` per worker. Set `consumed` from the pre-reservation turn count because the runner increments it before launch. Pass the cancellation predicate and handle `AcpCancelled` as an interruption. Its synchronous request callback returns unwrapped result objects and owns deadlines and cancellation. Route notifications through `update` and approval through `permission`. Persist only projected events and the final `snapshot()` under the existing turn ownership check. Keep the worker's stop reason, truncation, receipt and wait handling. Never log raw frames or adapter errors.
+The target advertises `acpResumeV1`, `acpConfigOptionsV1`, `acpPolicyInfoV1` and `acpMcpProfileV1`. These describe driver support. The selected adapter still has to advertise recovery and session options.
+
+For `--acp-mode`, `--acp-speed`, custom effort values outside the traditional list and `--mcp-profile`, the client checks the target’s capabilities once and sends a `v1.strict` envelope. The target validates the required capabilities before dispatch. If a capability is missing, upgrade the node. The client never retries by dropping a setting. Existing requests without these fields retain the original operation and receipt fingerprint.
+
+The target resolves bare session IDs and rechecks driver-specific options. When selecting MCP, use the target’s own configuration. The worker checks the profile and file revision again before sending the server list. If configuration changes, the turn fails. Raw adapter stderr and non-protocol stdout are discarded on MCP turns.

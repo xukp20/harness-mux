@@ -95,6 +95,8 @@ def merged_acp_profiles(driver_config: dict[str, Any] | None = None) -> dict[str
                 "initTimeout": float(spec.get("initTimeout") or base.get("initTimeout") or default_init_timeout),
                 "env": dict(spec.get("env") or {}),
                 "source": "config",
+                "legacySetModel": spec.get("legacySetModel") is True,
+                "mcpProfileNames": tuple(spec.get("mcpProfiles") or {}),
                 "installHint": spec.get("installHint") or base.get("installHint")
                 or f"Ensure ACP profile '{name}' command `{cmd[0]}` is installed and executable.",
             }
@@ -148,7 +150,7 @@ def probe_acp_profiles(driver_config: dict[str, Any] | None = None) -> list[dict
             "name": name,
             "installed": bool(binary),
             "binary": binary,
-            "command": cmd,
+            "command": cmd[:1] if spec.get("mcpProfileNames") else cmd,
             "source": spec["source"],
             "permissionPolicy": spec["permissionPolicy"],
         })

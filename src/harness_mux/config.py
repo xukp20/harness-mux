@@ -326,6 +326,13 @@ def validate_drivers_config(raw: object, *, source_name: str = "drivers config")
                     if not isinstance(raw_pspec, dict):
                         raise ConfigUsageError(f"drivers.acp.profiles.{pname} must be a JSON object")
                     pclean: dict = {}
+                    if "legacySetModel" in raw_pspec:
+                        if not isinstance(raw_pspec["legacySetModel"], bool):
+                            raise ConfigUsageError("ACP legacySetModel must be boolean")
+                        pclean["legacySetModel"] = raw_pspec["legacySetModel"]
+                    if "mcpProfiles" in raw_pspec:
+                        from .drivers.acp_mcp import validate_mcp_profiles
+                        pclean["mcpProfiles"] = validate_mcp_profiles(raw_pspec["mcpProfiles"])
                     raw_cmd = raw_pspec.get("command")
                     if (
                         not isinstance(raw_cmd, list)
@@ -967,6 +974,7 @@ def redact_drivers_config(drivers: dict | None) -> dict:
             for pname, pcfg in cleaned["profiles"].items():
                 if isinstance(pcfg, dict):
                     pcopy = dict(pcfg)
+                    pcopy.pop("mcpProfiles", None)
                     if isinstance(pcopy.get("env"), dict):
                         pcopy["env"] = {str(ek): "<redacted>" for ek in pcopy["env"]}
                     redacted_profiles[pname] = pcopy

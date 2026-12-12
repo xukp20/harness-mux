@@ -132,9 +132,9 @@ def test_replay_lookup_precedes_removed_binary_and_reprobe():
     receipt = {"replayed": True}
     assert preflight_send(session, lookup_receipt=lambda: receipt,
                           probe=lambda: pytest.fail("adapter removed")) is receipt
-    assert preflight_send(session, lookup_receipt=lambda: None, probe=hello) is None
+    assert preflight_send(session, lookup_receipt=lambda: None, probe=lambda: parse_initialize(hello())) is None
     with pytest.raises(UnsupportedCapabilityError):
-        preflight_send(session, lookup_receipt=lambda: None, probe=lambda: hello(False, False))
+        preflight_send(session, lookup_receipt=lambda: None, probe=lambda: parse_initialize(hello(False, False)))
     with pytest.raises(ConfigUsageError, match="Missing native"):
         preflight_send({"turnCount": 1}, lookup_receipt=lambda: None, probe=hello)
     with pytest.raises(ConfigUsageError, match="Missing native"):
@@ -178,7 +178,7 @@ def test_replay_never_wakes_and_metadata_is_replaced():
         return {"stopReason": "end_turn"}
 
     turn.execute(request, cwd="/p", message="now", args={"acpSpeed": "true"}, publish=published.append)
-    assert len(published[-1]["acpAvailableCommands"][0]["description"]) == 256
+    assert len(published[1]["acpAvailableCommands"][0]["description"]) == 256
     assert turn.update(frame("current_mode_update", currentModeId="late")) is None
     assert turn.update(frame("agent_message_chunk", content={"type": "text", "text": marker})) is None
     assert turn.config.modes == {"currentModeId": "ask"} and turn.config.options == [] and turn.commands == []

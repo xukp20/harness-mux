@@ -42,6 +42,7 @@ from .drivers import (
     wait_driver_sessions,
 )
 from .drivers.base import decorate_fork_result
+from .drivers import acp_v1
 from .drivers.codex import validate_permission_mode, validate_service_tier
 from .drivers.detached import select_last_turn, validate_detached_effort
 from .drivers.wait import session_cursor_key
@@ -200,6 +201,7 @@ def parser():
         else:
             q.add_argument("--provider")
             q.add_argument("--harness", help="Target Layer 1 harness (codex [default], claude, pi, agy, dsh, acp)")
+            acp_v1.add_parser(q)
             q.add_argument("--agent", help="ACP agent profile name (used with --harness acp, e.g. cursor, opencode, copilot, gemini-cli, qwen, droid)")
             q.add_argument("--ephemeral", action="store_true", help="Purge overlay state automatically once turn finishes")
             q.add_argument("--format", choices=["json", "text", "quiet"], default="json")
@@ -215,6 +217,7 @@ def parser():
     message(q)
     mutation(q)
     q = commands.add_parser("send")
+    acp_v1.add_parser(q)
     target(q)
     config(q, context=False)
     q.add_argument("--permission-mode", choices=VALID_DRIVER_PERMISSION_MODES)
@@ -1049,6 +1052,9 @@ async def _run_local_driver_command(
     validate_permission_mode(canonical, getattr(args, "permission_mode", None))
     validate_service_tier(canonical, service_tier)
     validate_detached_effort(canonical, getattr(args, "effort", None))
+    acp_kwargs = acp_v1.driver_kwargs(acp_v1.run(args, harness=canonical, message=body))
+    if "mcp_profile" in acp_kwargs:
+        acp_kwargs["mcp_config_path"] = resolved["configSource"]
     tier_kwargs = {"service_tier": service_tier} if service_tier is not None else {}
 
     if command == "list":
@@ -1112,7 +1118,7 @@ async def _run_local_driver_command(
         }
         if canonical == "acp":
             create_kwargs["agent"] = getattr(args, "agent", None)
-        res = await driver.create(**create_kwargs, **tier_kwargs)
+        res = await driver.create(**create_kwargs, **tier_kwargs, **acp_kwargs)
         if res.get("sessionId") and not res.get("purged"):
             # Initialize missing anchor at 0 so consumer sees turn 1 events even with --wait,
             # while idempotent request-id replays never reset already-consumed progress.
@@ -1152,6 +1158,7 @@ async def _run_local_driver_command(
             str(resolved_sid),
             body,
             **({"mode": send_mode} if canonical == "codex" else {}),
+            **acp_kwargs,
             **tier_kwargs,
             provider=getattr(args, "provider", None),
             model=getattr(args, "model", None),
@@ -1235,6 +1242,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     command = args.command
     eff_harness = _infer_effective_harness(args)
     _validate_target_options(args, eff_harness, explicit_actor if args.external else actor)
+    acp_fields = acp_v1.run(args, harness=eff_harness, message=body)
     transport = SshTransport(spec)
     qualified_sender = registry.qualify_sender(explicit_actor if args.external else actor)
     mutating = (
@@ -1252,8 +1260,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     service_tier = getattr(args, "service_tier", None)
     if eff_harness not in (None, "__session_auto__"):
         validate_service_tier(eff_harness, service_tier)
-    if eff_harness is not None:
-        # Bare sessions resolve through the remote non-Codex overlay, even on older nodes.
+    if eff_harness is not None and not (eff_harness == "__session_auto__" and command == "send"):
         validate_detached_effort(eff_harness, getattr(args, "effort", None))
     capability = {"models": "codexModels", "archive": "codexArchive",
                   "unarchive": "codexUnarchive", "compact": "codexCompact"}.get(command)
@@ -1320,6 +1327,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         if remote_drv_consumer and not registry.is_same_bus(spec):
             remote_drv_consumer = registry.qualify_sender(remote_drv_consumer)
         drv_args: dict = {
+            **acp_fields,
             **({"serviceTier": service_tier} if service_tier is not None else {}),
             "harness": canonical_harness,
             "agent": getattr(args, "agent", None),
@@ -1347,6 +1355,19 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             drv_args["last"] = True
         if drv_args.get("wait"):
             call_timeout = drv_args["timeout"] + 30.0 if drv_args["timeout"] else None
+        if eff_harness in ("acp", "__session_auto__") and command in ("create", "send"):
+            required = acp_v1.required_features(drv_args)
+            if required:
+                ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=30.0)
+                caps = ping.get("capabilities")
+                for key in sorted(required):
+                    if not isinstance(caps, dict) or caps.get(key) is not True:
+                        raise RemoteRpcError(
+                            f"Remote node '{spec.name}' lacks {key}. Upgrade harness-mux to v0.10.0+.",
+                            exit_code=2, error_type="UnsupportedRemoteCapability", node=spec.name,
+                        )
+                drv_args = {"op": rpc_op, "args": drv_args, "requires": sorted(required)}
+                rpc_op = "v1.strict"
         try:
             result = await transport.call(
                 rpc_op,
@@ -1952,6 +1973,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
     if command == "send" and body is None:
         raise UsageFailure("send requires --message or --message-file")
+    if command in {"create", "send"}:
+        acp_v1.run(args, harness=_infer_effective_harness(args), message=body)
     raw_body = body
     if args.external and body is not None:
         body = external_message(explicit_actor, body)

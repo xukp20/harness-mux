@@ -10,9 +10,10 @@ from ..config import (
     ConfigUsageError,
     VALID_ACP_PERMISSION_POLICIES,
     VALID_DRIVER_PERMISSION_MODES,
+    validate_drivers_config,
     validate_identifier,
 )
-from .acp_profiles import BUILTIN_ACP_PROFILES, select_acp_permission_option
+from .acp_profiles import BUILTIN_ACP_PROFILES, resolve_acp_profile, select_acp_permission_option
 
 
 def permission_info(
@@ -141,8 +142,8 @@ def _selected(path: Path, agent: str, name: str, command: list[str]) -> tuple[li
     try:
         before = _revision(path)
         data = json.loads(path.read_text(encoding="utf-8"))
-        profile = data["drivers"]["acp"]["profiles"][agent]
-        servers = validate_mcp_profiles(profile["mcpProfiles"])[profile_name(name)]
+        profile = validate_drivers_config(data["drivers"])["acp"]["profiles"][agent]
+        servers = profile["mcpProfiles"][profile_name(name)]
         if profile["command"] != command or not command or before != _revision(path):
             raise ConfigUsageError("ACP profile changed")
         for server in servers:
@@ -160,6 +161,22 @@ def mcp_spec(name: str | None, *, trusted_path: Path, agent: str, command: list[
         return {}
     revision, _ = _selected(trusted_path, agent, name, command)
     return {"mcpProfile": name, "mcpConfigRevision": revision}
+
+
+def worker_profile(spec: dict, binary: str) -> dict:
+    """Recover adapter arguments locally, checking the dispatch revision before launch."""
+    try:
+        path = Path(spec["mcpConfigPath"])
+        if _revision(path) != spec["mcpConfigRevision"]:
+            raise ConfigUsageError("Changed configuration")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        config = validate_drivers_config(data["drivers"])["acp"]
+        profile = resolve_acp_profile(spec["agent"], config)
+        if profile["binary"] != binary or _revision(path) != spec["mcpConfigRevision"]:
+            raise ConfigUsageError("Changed adapter")
+        return profile
+    except (KeyError, ValueError, TypeError, RuntimeError, OSError):
+        raise ConfigUsageError("MCP adapter unavailable or changed on target") from None
 
 
 class McpServers:

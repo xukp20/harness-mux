@@ -1,6 +1,6 @@
 # ACP v1 会话
 
-本文介绍 v0.10 的驱动核心。共享 CLI、RPC、配置读取和 worker 尚待接线，示例展示接线后的用法。
+ACP 驱动适用于支持协议版本 1 的适配器。每轮都会启动新的适配器进程，重新协商会话能力。
 
 ## 新建和继续会话
 
@@ -69,9 +69,10 @@ hmux status --session acp:ID --format json
 
 带消息创建或发送时可传 `--mcp-profile docs`。每轮需要时都要重新选择，省略时发送 `mcpServers: []`。SSH 只传选择名。拒绝内联命令、环境覆盖、URL 和另指定的配置文件。请保护目标配置和可执行文件。适配器能接触被选中的凭据，只应授权受信任的适配器。
 
-## 接线清单
+## 跨节点写入
 
-1. 在 create 和 send 上调用 `acp_v1.add_parser`。将 `run` 的结果并入协议参数，在套用偏好前把 `fingerprint_fields` 并入既有指纹，保留原模型和策略字段。裸会话在接收端解析真实驱动，其他驱动继续使用原 effort 校验。
-2. 对实际 ACP 目标检查 `required_features`。通过 `remote_op` 选操作名，交给原处理函数前用 `handle_rpc` 校验原始别名。`trusted_defaults` 只能来自目标机管理员。保留身份、请求 ID、超时和归属校验。`FEATURES` 四项能力分别在接通后公布。
-3. 将未合并的驱动配置交给 `permission_info`。本地配置保留 `legacySetModel` 和已校验的 `mcpProfiles`，展示用 `redact_profile`。查回执后，凭受信任的配置路径和当前适配器命令调用 `mcp_spec`，worker 从同一可信来源重建 `McpServers`。使用 MCP 时禁止回退到旧会话保存的命令。stderr 经 `McpServers.stderr` 处理，丢弃空块。
-4. 探测共用 `initialize_params` 和 `parse_initialize`。传给 `preflight_send` 的回调分别返回重放结果或 null、限时握手结果。每轮 worker 执行一次 `AcpTurn.execute`。runner 在启动前已递增轮数，应按预留前的轮数设置 `consumed`。传入取消检查回调，将 `AcpCancelled` 作为中断处理。同步请求回调负责超时和取消，返回解包后的 result 对象。通知交给 `update`，审批交给 `permission`。沿用当前轮归属校验，只持久化投影事件和最终 `snapshot()`。保留 worker 的停止原因、截断、回执和 wait 处理。禁止记录原始帧和适配器错误原文。
+目标节点公布 `acpResumeV1`、`acpConfigOptionsV1`、`acpPolicyInfoV1` 和 `acpMcpProfileV1`，表示驱动支持相应功能。恢复能力和会话选项仍需由当前适配器声明。
+
+使用 `--acp-mode`、`--acp-speed`、传统枚举之外的自定义 effort 或 `--mcp-profile` 时，客户端先一次性检查目标能力，再发送 `v1.strict` 信封。接收端分派前复验所需能力。若能力缺失，请升级目标节点。客户端不会删掉设置重试。未带这些字段的原有请求沿用旧操作名和回执指纹。
+
+裸会话 ID 由目标节点解析，再按实际驱动校验选项。选用 MCP 时应使用目标节点自己的配置。worker 在发送服务列表前再次核对 profile 和配置文件版本，配置变动会导致该轮失败。使用 MCP 的轮次会丢弃适配器原始 stderr 和非协议 stdout。

@@ -664,11 +664,20 @@ async def test_codex_driver_send_preserves_mode(codex_server, mode):
 
 @pytest.mark.parametrize("op", ["send", "fork"])
 @pytest.mark.parametrize("effort", ["persistent", "model-specific"])
-async def test_remote_auto_session_rejects_effort_before_network(codex_server, op, effort):
+async def test_remote_session_validates_effort_for_target(codex_server, tmp_path, op, effort):
     argv = ["--node", "other", op, "--session", "s", "--message", "hi", "--effort", effort]
     with pytest.raises(ConfigUsageError, match="--effort"):
-        await run(parser().parse_args(argv))
+        await run(parser().parse_args([*argv, "--harness", "pi"]))
     assert not codex_server.wire
+
+    # A bare send can target ACP. Resolve it on the receiving node before enforcing Pi's enum.
+    store = cli.DriverRegistry(tmp_path).store
+    store.create_session("pi", session_id="s")
+    with pytest.raises(ConfigUsageError, match="--effort"):
+        await run(parser().parse_args(argv))
+    expected = ["ping", "v1.strict"] if op == "send" else []
+    assert [method for method, _ in codex_server.wire] == expected
+    assert not list(store.receipts_root.glob("*.json"))
 
 
 @pytest.mark.parametrize("op", ["create", "fork", "resume", "send"])

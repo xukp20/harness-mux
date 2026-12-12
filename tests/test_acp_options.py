@@ -6,7 +6,7 @@ import pytest
 
 from harness_mux.config import ConfigUsageError
 from harness_mux.drivers.acp_options import OptionFailure, OptionState, parse_config_options
-from harness_mux.drivers.acp_v1 import AcpTurn, add_parser, fingerprint_fields, handle_rpc, remote_op, run
+from harness_mux.drivers.acp_v1 import AcpTurn, add_parser, fingerprint_fields, handle_rpc, required_features, run
 from harness_mux.drivers.detached import validate_detached_effort
 from harness_mux.runtime import RuntimeFailure
 
@@ -174,21 +174,15 @@ def test_cli_rpc_and_legacy_fingerprint():
     original = parser.parse_args([])
     assert vars(original) == {"command": "send", "effort": None}
     assert run(original, harness="acp", message="hi") == {}
-    assert remote_op("driver.send", {"model": "old"}, {}) == "driver.send"
+    assert required_features({"model": "old", "effort": "high"}) == set()
     assert handle_rpc("driver.send", {"model": "old"}, harness="acp") == {}
     args = parser.parse_args("--acp-mode edit --acp-speed false --effort turbo --mcp-profile docs".split())
     fields = run(args, harness="acp", message="hi")
     assert fields == {"acpMode": "edit", "acpSpeed": "false", "mcpProfile": "docs"}
     payload = {**fields, "effort": args.effort, "message": "hi"}
-    caps = {"acpConfigOptionsV1": True, "acpMcpProfileV1": True}
-    op = remote_op("driver.send", payload, caps)
-    assert op == "v1.driver.send"
+    assert required_features(payload) == {"acpConfigOptionsV1", "acpMcpProfileV1"}
+    op = "driver.send"
     assert handle_rpc(op, payload, harness="acp") == {"acp_mode": "edit", "acp_speed": "false", "mcp_profile": "docs"}
-    for invalid in (False, None, 1, "true"):
-        with pytest.raises(ConfigUsageError):
-            remote_op("driver.send", payload, {**caps, "acpConfigOptionsV1": invalid})
-    with pytest.raises(ConfigUsageError):
-        handle_rpc("driver.send", payload, harness="acp")
     with pytest.raises(ConfigUsageError):
         handle_rpc(op, payload, harness="pi")
     with pytest.raises(ConfigUsageError):
@@ -196,7 +190,7 @@ def test_cli_rpc_and_legacy_fingerprint():
     with pytest.raises(ConfigUsageError):
         validate_detached_effort("pi", "turbo")
     with pytest.raises(ConfigUsageError):
-        handle_rpc("v1.driver.send", {"effort": "  "}, harness="acp")
+        handle_rpc("driver.send", {"effort": "  "}, harness="acp")
 
 
 def test_fingerprint_omits_absent_fields_and_defaults():

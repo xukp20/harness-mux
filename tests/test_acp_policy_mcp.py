@@ -114,7 +114,7 @@ def test_only_wire_contains_secrets(method, caplog, capsys):
     native = None if method == "session/new" else "s"
     turn = AcpTurn(native_id=native, mcp=mcp)
     public = [spec, redact_profile(profile), dict.fromkeys(FEATURES, True), mcp.stderr(SECRET.encode()).decode(),
-              handle_rpc("v1.driver.send", {"mcpProfile": "local"}, harness="acp")]
+              handle_rpc("driver.send", {"mcpProfile": "local"}, harness="acp")]
 
     def request(op, params):
         if op == "initialize":
@@ -170,14 +170,14 @@ def test_reject_bad_definitions_without_echo(bad):
 ])
 def test_remote_only_accepts_name(extra):
     with pytest.raises(ConfigUsageError) as err:
-        handle_rpc("v1.driver.send", {"mcpProfile": "local", **extra}, harness="acp")
+        handle_rpc("driver.send", {"mcpProfile": "local", **extra}, harness="acp")
     assert SECRET not in str(err.value) and ARG not in str(err.value)
 
 
 def test_promptless_create_unknown_profile_compat_command_and_revocation():
     cfg, _ = trusted()
     with pytest.raises(ConfigUsageError, match="first send"):
-        handle_rpc("v1.driver.create", {"mcpProfile": "local"}, harness="acp")
+        handle_rpc("driver.create", {"mcpProfile": "local"}, harness="acp")
     with pytest.raises(ConfigUsageError):
         mcp_spec("other", **cfg)
     with pytest.raises(ConfigUsageError):
@@ -208,9 +208,9 @@ def test_adapter_error_echo_is_redacted():
 def test_node_defaults_cannot_be_replaced_by_rpc():
     defaults = {"configFile": "/trusted/config", "stateDir": "/trusted/state"}
     args = {**defaults, "mcpProfile": "local"}
-    assert handle_rpc("v1.driver.send", args, harness="acp", trusted_defaults=defaults) == {"mcp_profile": "local"}
+    assert handle_rpc("driver.send", args, harness="acp", trusted_defaults=defaults) == {"mcp_profile": "local"}
     with pytest.raises(ConfigUsageError):
-        handle_rpc("v1.driver.send", dict(args, configFile="/other"), harness="acp", trusted_defaults=defaults)
+        handle_rpc("driver.send", dict(args, configFile="/other"), harness="acp", trusted_defaults=defaults)
 
 
 def test_revocation_during_handshake_and_split_echo():

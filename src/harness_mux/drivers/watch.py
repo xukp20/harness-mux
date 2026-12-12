@@ -279,7 +279,10 @@ def format_status_text(result: dict[str, Any]) -> str:
     if result.get("model"):
         lines.append(f"Model:   {result['model']}")
     if result.get("singleTurnOnly") is True:
-        lines.append("Mode:    single-turn only (adapter does not advertise loadSession)")
+        lines.append("Mode:    single-turn only (no resume or loadSession)")
+    if harness == "acp" and result.get("permission"):
+        from .acp_mcp import format_permission
+        lines.append(format_permission(result["permission"]))
     latest = result.get("latestTurnId") or result.get("lastTurnId")
     if result.get("turnCount") is not None or latest or result.get("activeTurnId"):
         lines.append(f"Turns:   {result.get('turnCount', '?')} (active={result.get('activeTurnId') or '-'}, last={latest or '-'})")

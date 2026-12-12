@@ -12,10 +12,11 @@ from ..runtime import RuntimeFailure
 from .acp_mcp import McpServers, permission_decision, profile_name
 from .acp_options import OptionFailure, OptionState, Request, preferences
 from .base import UnsupportedCapabilityError
+from .detached import DETACHED_EFFORTS
 
 FEATURES = ("acpResumeV1", "acpConfigOptionsV1", "acpPolicyInfoV1", "acpMcpProfileV1")
 _FIELDS = {"acp_mode": "acpMode", "acp_speed": "acpSpeed", "mcp_profile": "mcpProfile"}
-_WRITES = {"v1.driver.create": "driver.create", "v1.driver.send": "driver.send"}
+ACP_FIELDS = frozenset(_FIELDS.values())
 
 
 def add_parser(parser: argparse.ArgumentParser) -> None:
@@ -53,26 +54,22 @@ def fingerprint_fields(args: dict) -> dict:
 
 def required_features(args: dict) -> set[str]:
     required = set()
-    if any(args.get(key) is not None for key in ("acpMode", "effort", "acpSpeed")):
+    if (any(args.get(key) is not None for key in ("acpMode", "acpSpeed"))
+            or args.get("effort") is not None and args["effort"] not in DETACHED_EFFORTS):
         required.add("acpConfigOptionsV1")
     if args.get("mcpProfile") is not None:
         required.add("acpMcpProfileV1")
     return required
 
 
-def remote_op(op: str, args: dict, capabilities: dict) -> str:
-    required = required_features(args)
-    if not required:
-        return op
-    if op not in _WRITES.values() or any(capabilities.get(key) is not True for key in required):
-        raise ConfigUsageError("Remote node does not support the requested ACP options")
-    return f"v1.{op}"
+def driver_kwargs(args: dict) -> dict:
+    return {key: args[wire] for key, wire in _FIELDS.items() if args.get(wire) is not None}
 
 
 def handle_rpc(op: str, args: dict, *, harness: str, trusted_defaults: dict | None = None) -> dict:
-    """Validate original op and resolved harness. Return extra driver kwargs only."""
+    """Validate logical driver arguments before resolving any supplied config path."""
     if harness != "acp":
-        if op in _WRITES or any(args.get(k) is not None for k in _FIELDS.values()):
+        if ACP_FIELDS.intersection(args):
             raise ConfigUsageError("ACP options cannot target another driver")
         return {}
     # Accept only existing driver arguments and the three name/value fields.
@@ -88,7 +85,7 @@ def handle_rpc(op: str, args: dict, *, harness: str, trusted_defaults: dict | No
         if required_features(args):
             raise ConfigUsageError("ACP status cannot change session options")
         return {}
-    if op not in _WRITES and (op not in _WRITES.values() or required_features(args)):
+    if op not in ("driver.create", "driver.send"):
         raise ConfigUsageError("Expected a supported ACP driver operation")
     defaults = trusted_defaults or {}
     if args.get("mcpProfile") is not None and any(
@@ -96,8 +93,8 @@ def handle_rpc(op: str, args: dict, *, harness: str, trusted_defaults: dict | No
         for k in ("configFile", "binary", "home", "appSocket", "stateDir", "busDir")
     ):
         raise ConfigUsageError("MCP selection requires the target's trusted configuration")
-    _validate(args, create=_WRITES.get(op, op) == "driver.create")
-    return {key: args[wire] for key, wire in _FIELDS.items() if args.get(wire) is not None}
+    _validate(args, create=op == "driver.create")
+    return driver_kwargs(args)
 
 
 def initialize_params() -> dict:
@@ -155,8 +152,25 @@ def preflight_send(session: dict, *, lookup_receipt: Callable, probe: Callable) 
     if consumed and not native_id:
         raise ConfigUsageError("Missing native ACP session ID. Create a new session or hand off explicitly")
     if native_id and session.get("singleTurnOnly") is True:
-        session_method(native_id, consumed, parse_initialize(probe()))
+        session_method(native_id, consumed, probe())
     return None
+
+
+def _extract_content_text(content: Any) -> str:
+    """Extract plain text from ACP content blocks (dict, list of dicts, or str)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        ctype = str(content.get("type") or "").lower()
+        if ctype in ("", "text") and isinstance(content.get("text"), str):
+            return content["text"]
+        if isinstance(content.get("content"), (dict, list, str)):
+            return _extract_content_text(content["content"])
+        return ""
+    if isinstance(content, list):
+        parts = [_extract_content_text(item) for item in content]
+        return "".join(p for p in parts if p)
+    return ""
 
 
 _METADATA = {"available_commands_update", "config_option_update", "current_mode_update"}
@@ -191,12 +205,15 @@ class AcpTurn:
         return self.mcp.public(value) if self.mcp else value
 
     def snapshot(self) -> dict:
-        return self.public({
-            **self.handshake, **self.config.snapshot(), "nativeSessionId": self.native_id,
+        snapshot = self.public({
+            **self.handshake, **self.config.snapshot(),
             "acpAvailableCommands": self.commands, "acpPlan": self.plan, "acpTools": list(self.tools.values()),
             "acpIgnoredUpdates": self.ignored, "acpPhase": self.phase, "acpFailedPhase": self.failed_phase,
             "promptSent": self.prompt_sent, "acpConfigFailure": self.failure,
         })
+        # Existing IDs are trusted overlay data. Validate new IDs before accepting them.
+        snapshot["nativeSessionId"] = self.native_id
+        return snapshot
 
     def permission(self, params: dict, info: dict, *, cancelled: bool) -> tuple[dict, dict | None]:
         active = self.phase == "prompt" and self.native_id is not None and params.get("sessionId") == self.native_id
@@ -242,9 +259,8 @@ class AcpTurn:
             self.ignored += 1
             return None
         if kind in {"agent_message_chunk", "agent_thought_chunk"}:
-            content = update.get("content")
-            if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
-                text = content["text"]
+            text = _extract_content_text(update.get("content"))
+            if text:
                 if self.mcp:
                     text = self.mcp.text_chunk(kind, text)
                 return {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
@@ -300,6 +316,8 @@ class AcpTurn:
             sid = result.get("sessionId", self.native_id)
             if not isinstance(sid, str) or not sid.strip() or (self.native_id is not None and sid != self.native_id):
                 raise RuntimeFailure(f"Invalid ACP {method} sessionId")
+            if self.native_id is None and self.public(sid) != sid:
+                raise RuntimeFailure("ACP returned sensitive data in sessionId")
             self.native_id = sid
             for (pending_id, kind), update in self._pending.items():
                 if pending_id == sid:
@@ -313,6 +331,8 @@ class AcpTurn:
             self.phase = "configure"
             self.config.configure(sid, targets, call)
             self.phase = "prompt"
+            if publish:
+                publish(self.snapshot())
             result = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": message}]})
             if not isinstance(result, dict) or "error" in result:
                 raise RuntimeFailure("Invalid ACP prompt result")

@@ -28,6 +28,7 @@ from .drivers import (
     resolve_driver_route,
     wait_driver_sessions,
 )
+from .drivers import acp_v1
 from .drivers.base import decorate_fork_result
 from .drivers.codex import validate_permission_mode, validate_service_tier
 from .drivers.detached import select_last_turn, validate_detached_effort
@@ -58,6 +59,42 @@ TUNNEL_RPC_OPS = (
     "tunnel.register",
     "tunnel.deregister",
 )
+STRICT_LOGICAL_OPS = frozenset({"send", "fork", "driver.create", "driver.send", "driver.fork"})
+
+
+def ping_capabilities() -> dict[str, Any]:
+    """Static protocol support, independent of installed adapters or running services."""
+    return {
+        "driverOps": list(DRIVER_RPC_OPS),
+        "tunnelOps": list(TUNNEL_RPC_OPS),
+        "readOnlyWatch": True,
+        "driverReadCursor": True,
+        "codexServiceTier": True,
+        "codexReadLimit": True,
+        "driverReadLast": True,
+        "codexModels": True,
+        "codexArchive": True,
+        "codexUnarchive": True,
+        "codexCompact": True,
+        **dict.fromkeys(acp_v1.FEATURES, True),
+    }
+
+
+def _unwrap_strict(payload: dict) -> tuple[str, dict, set[str]]:
+    op = payload.get("op")
+    required = payload.get("requires")
+    if (payload.keys() != {"op", "args", "requires"} or not isinstance(op, str)
+            or op not in STRICT_LOGICAL_OPS or not isinstance(payload.get("args"), dict)
+            or not isinstance(required, list) or not required
+            or not all(isinstance(key, str) and key.strip() for key in required)):
+        raise ConfigUsageError("Invalid v1.strict logical op, args or requires")
+    capabilities = ping_capabilities()
+    for key in required:
+        if capabilities.get(key) is not True:
+            raise UnsupportedCapabilityError("rpc", key)
+    return op, payload["args"], set(required)
+
+
 _lease_epoch_lock = threading.Lock()
 _last_lease_epoch = 0
 
@@ -196,7 +233,8 @@ class SshTransport:
         external: bool = False,
         exit_on_stdin_eof: bool = False,
     ) -> dict[str, Any]:
-        env_args = dict(args)
+        # Node routing defaults belong to the logical operation, never the strict wrapper.
+        env_args = dict(args["args"] if op == "v1.strict" else args)
         if self.spec.codex_home and "home" not in env_args:
             env_args["home"] = self.spec.codex_home
         if self.spec.state_dir and "stateDir" not in env_args:
@@ -208,7 +246,7 @@ class SshTransport:
         return {
             "protoVersion": PROTO_VERSION,
             "op": op,
-            "args": env_args,
+            "args": {**args, "args": env_args} if op == "v1.strict" else env_args,
             "requestId": request_id,
             "sender": sender,
             "originNode": origin_node,
@@ -641,6 +679,9 @@ async def _dispatch_driver_rpc(
         }
         if harness == "acp":
             create_kwargs["agent"] = args.get("agent")
+            create_kwargs.update(acp_v1.driver_kwargs(args))
+            if args.get("mcpProfile") is not None:
+                create_kwargs["mcp_config_path"] = resolved["configSource"]
         elif args.get("agent") is not None:
             raise ConfigUsageError("--agent is only supported with --harness acp")
         res = await drv.create(**create_kwargs, **codex_kwargs)
@@ -671,6 +712,11 @@ async def _dispatch_driver_rpc(
 
     drv = registry.get(harness)
     if op == "driver.send":
+        if harness != "acp" and acp_v1.ACP_FIELDS.intersection(args):
+            raise ConfigUsageError("ACP options cannot target another driver")
+        acp_kwargs = acp_v1.driver_kwargs(args)
+        if args.get("mcpProfile") is not None:
+            acp_kwargs["mcp_config_path"] = resolved["configSource"]
         if body is None:
             raise ConfigUsageError("driver.send requires 'message'")
         send_mode = args.get("mode")
@@ -690,6 +736,7 @@ async def _dispatch_driver_rpc(
             str(sid),
             str(body),
             **codex_kwargs,
+            **acp_kwargs,
             provider=args.get("provider"),
             model=args.get("model"),
             effort=args.get("effort"),
@@ -773,11 +820,27 @@ async def dispatch_rpc_request(
     raw_args = envelope.get("args", {})
     if not isinstance(raw_args, dict):
         raise ConfigUsageError("RPC args must be a JSON object")
+    required = set()
+    if op == "v1.strict":
+        op, raw_args, required = _unwrap_strict(raw_args)
+    if op.startswith("v1."):
+        raise ConfigUsageError(f"Unsupported RPC op: {op}")
     args = dict(raw_args)
     if defaults:
         for k, v in defaults.items():
             if v is not None and args.get(k) is None:
                 args[k] = v
+    # Reject injected config locations before reading them. For a bare session
+    # the actual harness is checked again after the target overlay lookup.
+    acp_fields = acp_v1.ACP_FIELDS.intersection(args)
+    if acp_fields and op not in {"driver.create", "driver.send"}:
+        raise ConfigUsageError("ACP options require driver.create or driver.send")
+    if op in {"driver.create", "driver.send"}:
+        target = normalize_harness_name(args["harness"]) if args.get("harness") else None
+        if target == "acp" or acp_fields or (target is None and acp_v1.required_features(args)):
+            acp_v1.handle_rpc(op, args, harness=target or "acp", trusted_defaults=defaults)
+            if not acp_v1.required_features(args).issubset(required):
+                raise ConfigUsageError("Missing v1.strict requirements for ACP options")
     if op.startswith("driver.") and op not in DRIVER_RPC_OPS:
         raise ConfigUsageError(f"Unsupported RPC op: {op}")
     if op == "models" or op in THREAD_OPERATIONS:
@@ -938,20 +1001,7 @@ async def dispatch_rpc_request(
             "stateDirNetworkFs": detect_network_fs(runtime.state),
             "busDir": str(runtime.bus_dir),
             "busDirNetworkFs": detect_network_fs(runtime.bus_dir),
-            "capabilities": {
-                "harnesses": drv_probes,
-                "driverOps": list(DRIVER_RPC_OPS),
-                "tunnelOps": list(TUNNEL_RPC_OPS),
-                "readOnlyWatch": True,
-                "driverReadCursor": True,
-                "codexServiceTier": True,
-                "codexReadLimit": True,
-                "driverReadLast": True,
-                "codexModels": True,
-                "codexArchive": True,
-                "codexUnarchive": True,
-                "codexCompact": True,
-            },
+            "capabilities": {"harnesses": drv_probes, **ping_capabilities()},
         }
 
     if op == "bus.probe":

@@ -284,11 +284,12 @@ def test_acp_routing_namespace_and_zero_spawn_probe(tmp_path: Path):
     with pytest.raises(config.ConfigUsageError):
         asyncio.run(reg.get("acp").create(message="hi"))
 
-    # Fork / provider / effort rejected cleanly
+    # Provider remains unsupported. Effort depends on negotiated session options.
     with pytest.raises(UnsupportedCapabilityError):
         asyncio.run(reg.get("acp").create(agent="custom-mock", provider="openai", message="hi"))
-    with pytest.raises(UnsupportedCapabilityError):
-        asyncio.run(reg.get("acp").create(agent="custom-mock", effort="high", message="hi"))
+    assert acp_probe["capabilities"]["supportsEffort"] and acp_probe["capabilities"]["requiresSessionOptions"]
+    failed = asyncio.run(reg.get("acp").create(agent="custom-mock", effort="high", message="hi", wait=True))
+    assert failed["failedOption"] == "thought_level" and failed["promptSent"] is False
 
 
 def test_acp_multiturn_replay_suppression_and_model_override(tmp_path: Path):
@@ -299,7 +300,7 @@ def test_acp_multiturn_replay_suppression_and_model_override(tmp_path: Path):
 
     reg = DriverRegistry(
         state_dir,
-        drivers_config={"acp": {"profiles": {"mock": {"command": [str(mock_acp)]}}}},
+        drivers_config={"acp": {"profiles": {"mock": {"command": [str(mock_acp)], "legacySetModel": True}}}},
     )
     drv = reg.get("acp")
 

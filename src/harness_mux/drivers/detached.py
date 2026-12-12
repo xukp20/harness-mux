@@ -42,11 +42,15 @@ def select_last_turn(result: dict[str, Any]) -> dict[str, Any]:
     return {**result, "events": [e for e in events if target and e.get("turnId") == target]}
 
 
+DETACHED_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
 def validate_detached_effort(harness: str, effort: str | None) -> None:
-    allowed = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
-    if harness in ("pi", "agy", "__session_auto__") and effort is not None and effort not in allowed:
+    if harness == "acp" and effort is not None and (not isinstance(effort, str) or not effort.strip()):
+        raise ConfigUsageError("ACP --effort requires a non-empty string")
+    if harness in ("pi", "agy", "__session_auto__") and effort is not None and effort not in DETACHED_EFFORTS:
         target = "non-Codex sessions" if harness == "__session_auto__" else harness
-        raise ConfigUsageError(f"Invalid --effort {effort!r} for {target}. Expected one of {', '.join(allowed)}")
+        raise ConfigUsageError(f"Invalid --effort {effort!r} for {target}. Expected one of {', '.join(DETACHED_EFFORTS)}")
 
 
 class DetachedCliDriver:

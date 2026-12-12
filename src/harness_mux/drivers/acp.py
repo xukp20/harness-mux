@@ -9,7 +9,7 @@ Enforces 5 mandatory lifecycle invariants:
 2. Strict `session/load` history replay suppression (no duplicate events or false wakes).
 3. Non-blocking `session/request_permission` evaluation (default conservative `deny`),
    recorded into `events.jsonl`.
-4. Upfront `initialize` capability caching (`loadSession` -> `singleTurnOnly`) on create.
+4. Independent resume and load capability discovery on create and each worker handshake.
 5. Zero client `fs`/`terminal` capabilities; graceful `session/cancel` before process-tree kill.
 """
 from __future__ import annotations
@@ -29,23 +29,22 @@ import uuid
 
 import psutil
 
-from .. import __version__
-from ..config import ConfigUsageError, VALID_ACP_PERMISSION_POLICIES
+from ..config import ConfigUsageError, default_config_path
 from ..runtime import RuntimeFailure
+from . import acp_v1
+from .acp_mcp import McpServers, mcp_spec, permission_info, worker_profile
+from .acp_options import preferences
 from .acp_profiles import (
     DEFAULT_ACP_INIT_TIMEOUT,
     _resolve_command_binary,
-    merged_acp_profiles,
     probe_acp_profiles,
     resolve_acp_profile,
-    select_acp_permission_option,
 )
 from .base import (
     ACTIVE_SESSION_STATUSES,
     DriverCapabilities,
     HarnessNotInstalledError,
     TERMINAL_SESSION_STATUSES,
-    UnsupportedCapabilityError,
 )
 from .detached import DetachedCliDriver
 from .runner import (
@@ -70,7 +69,6 @@ from .runner import (
 )
 from .store import SessionOverlayStore
 
-_ACP_PROTOCOL_VERSION = 1
 _CANCEL_GRACE_SECS = 1.5
 _INTERRUPT_WAIT_SECS = 2.5
 MAX_ACP_FRAME_BYTES = 2 * 1024 * 1024  # 2 MiB per JSON-RPC frame
@@ -114,17 +112,6 @@ def _wait_unreaped_exit(pid: int, timeout: float) -> bool:
     return False
 
 
-def _validate_acp_protocol_version(init_result: dict[str, Any]) -> None:
-    """Validate negotiated ACP protocolVersion (must be integer 1)."""
-    if "protocolVersion" not in init_result:
-        return
-    ver = init_result.get("protocolVersion")
-    if isinstance(ver, bool) or ver != _ACP_PROTOCOL_VERSION:
-        raise RuntimeFailure(
-            f"Incompatible ACP protocolVersion {ver!r}; harness-mux requires protocolVersion {_ACP_PROTOCOL_VERSION}"
-        )
-
-
 def _probe_acp_initialize(
     *,
     binary: str,
@@ -132,7 +119,7 @@ def _probe_acp_initialize(
     cwd: str,
     env_overrides: dict[str, str] | None,
     init_timeout: float,
-) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+) -> dict[str, Any]:
     """Run a bounded `initialize`-only ACP handshake for promptless `create` and clean up process group."""
     argv = resolve_executable_argv(binary, list(cli_args))
     env = {**os.environ, **(env_overrides or {})}
@@ -199,11 +186,7 @@ def _probe_acp_initialize(
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "initialize",
-                    "params": {
-                        "protocolVersion": _ACP_PROTOCOL_VERSION,
-                        "clientCapabilities": {},
-                        "clientInfo": {"name": "harness-mux", "version": __version__},
-                    },
+                    "params": acp_v1.initialize_params(),
                 },
                 ensure_ascii=True,
                 separators=(",", ":"),
@@ -250,16 +233,11 @@ def _probe_acp_initialize(
                 continue
             if msg.get("id") == 1:
                 if "error" in msg and msg["error"]:
-                    err = msg["error"]
-                    raise RuntimeFailure(f"ACP initialize failed: {err.get('message') if isinstance(err, dict) else err}")
+                    raise RuntimeFailure("ACP initialize failed")
                 init_res = msg.get("result")
                 if not isinstance(init_res, dict):
                     raise RuntimeFailure("ACP initialize response did not contain a valid JSON object result")
-                _validate_acp_protocol_version(init_res)
-                caps = dict(init_res["agentCapabilities"]) if isinstance(init_res.get("agentCapabilities"), dict) else {}
-                info = dict(init_res["agentInfo"]) if isinstance(init_res.get("agentInfo"), dict) else None
-                single_turn = not bool(caps.get("loadSession", False))
-                return caps, info, single_turn
+                return acp_v1.parse_initialize(init_res)
     finally:
         if child is not None:
             with suppress(OSError):
@@ -282,23 +260,6 @@ def _probe_acp_initialize(
                     except subprocess.TimeoutExpired:
                         _terminate_pid_tree(child.pid, child_created, pgid=child_pgid)
         job.close()
-
-
-def _extract_content_text(content: Any) -> str:
-    """Extract plain text from ACP content blocks (dict, list of dicts, or str)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, dict):
-        ctype = str(content.get("type") or "").lower()
-        if ctype in ("", "text") and isinstance(content.get("text"), str):
-            return content["text"]
-        if isinstance(content.get("content"), (dict, list, str)):
-            return _extract_content_text(content["content"])
-        return ""
-    if isinstance(content, list):
-        parts = [_extract_content_text(item) for item in content]
-        return "".join(p for p in parts if p)
-    return ""
 
 
 def _cancel_sentinel_path(store: SessionOverlayStore, session_id: str, turn_id: str) -> Path:
@@ -335,7 +296,8 @@ def run_acp_worker(
     agent_name = str(acp_spec.get("agent") or "acp")
     init_timeout = float(acp_spec.get("initTimeout") or DEFAULT_ACP_INIT_TIMEOUT)
     permission_policy = str(acp_spec.get("permissionPolicy") or "deny")
-    requested_model = acp_spec.get("model")
+    permission = acp_spec.get("permission") or {"effective": permission_policy, "source": "session/legacy",
+                                                "profile": agent_name, "shadowed": [], "warningCodes": []}
     cwd = spec.get("cwd") or str(Path.cwd())
     cli_args = list(spec.get("cliArgs") or [])
     env = {**os.environ, **(spec.get("envOverrides") or {})}
@@ -385,12 +347,11 @@ def run_acp_worker(
     last_text_bytes = 0
     exit_code: int | None = None
     denied_permissions = 0
-    suppressed_replay_count = 0
-    single_turn_only: bool | None = initial_sess.get("singleTurnOnly")
-    acp_capabilities: dict[str, Any] | None = initial_sess.get("acpCapabilities")
-    acp_agent_info: dict[str, Any] | None = initial_sess.get("acpAgentInfo")
-    acp_modes: Any = initial_sess.get("acpModes")
-    acp_models: Any = initial_sess.get("acpModels")
+    turn = acp_v1.AcpTurn(
+        native_id=native_session_id,
+        consumed=int(initial_sess.get("turnCount") or 0) > 1,  # runner already reserved this turn
+        legacy_set_model=acp_spec.get("legacySetModel", False),
+    )
 
     def _receipt_result() -> dict[str, Any]:
         return {
@@ -400,7 +361,10 @@ def run_acp_worker(
             "nativeSessionId": native_session_id,
             "turnId": turn_id,
             "status": final_status,
-            "singleTurnOnly": single_turn_only,
+            "singleTurnOnly": turn.handshake["singleTurnOnly"],
+            "acpRecovery": turn.handshake["acpRecovery"],
+            "acpFailedPhase": turn.failed_phase,
+            "permission": permission,
             "accepted": True,
             **completion,
         }
@@ -422,6 +386,12 @@ def run_acp_worker(
             return False
 
     try:
+        if acp_spec.get("mcpProfile") is not None:
+            profile = worker_profile(acp_spec, spec["binary"])
+            cli_args = profile["args"]
+            env.update(profile["env"])
+            turn.mcp = McpServers(acp_spec, trusted_path=Path(acp_spec["mcpConfigPath"]),
+                                  agent=agent_name, command=profile["command"])
         argv = resolve_executable_argv(spec["binary"], cli_args)
         with store.lock_native_session(harness, native_root, lock_native_id, timeout=0.0):
             if os.name == "nt":
@@ -500,7 +470,8 @@ def run_acp_worker(
                         chunk = child.stderr.read(4096)
                         if not chunk:
                             break
-                        store.append_stderr(harness, session_id, chunk)
+                        if not turn.mcp:
+                            store.append_stderr(harness, session_id, chunk)
                 except OSError:
                     pass
 
@@ -527,7 +498,8 @@ def run_acp_worker(
                             frame = json.loads(line)
                         except json.JSONDecodeError:
                             # Non-JSON banner noise goes to stderr log so protocol stays uncorrupted.
-                            store.append_stderr(harness, session_id, (line + "\n").encode("utf-8", errors="replace"))
+                            if not turn.mcp:
+                                store.append_stderr(harness, session_id, (line + "\n").encode("utf-8", errors="replace"))
                             continue
                         if isinstance(frame, dict):
                             inbox.put(frame)
@@ -586,35 +558,19 @@ def run_acp_worker(
                 method = str(msg.get("method") or "")
                 params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if method == "session/request_permission":
-                    tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
-                    options = params.get("options") if isinstance(params.get("options"), list) else []
-                    # Per ACP cancellation rules, never grant pending permissions once cancellation has started.
-                    if _is_cancel_requested():
-                        outcome: dict[str, Any] = {"outcome": "cancelled"}
-                        decision = "cancelled"
-                    else:
-                        outcome, decision = select_acp_permission_option(permission_policy, tool_call, options)
+                    reply, event = turn.permission(params, permission, cancelled=_is_cancel_requested())
+                    _send_json({"jsonrpc": "2.0", "id": req_id, "result": reply})
+                    if event is not None:
+                        decision = event["decision"]
                         if decision == "denied":
                             denied_permissions += 1
-                    _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}})
-                    tc_title = str(tool_call.get("title") or tool_call.get("kind") or "tool")
-                    store.append_event(
-                        harness,
-                        session_id,
-                        {
+                        store.append_event(harness, session_id, {
                             "kind": "system_event",
                             "severity": "warning" if decision != "allowed" else "info",
                             "turnId": turn_id,
-                            "summary": f"ACP permission {decision} ({permission_policy}): {tc_title}",
-                            "payload": {
-                                "acpEvent": "permission_decision",
-                                "policy": permission_policy,
-                                "decision": decision,
-                                "outcome": outcome,
-                                "toolCall": tool_call,
-                            },
-                        },
-                    )
+                            "summary": f"ACP permission {decision} ({permission_policy})",
+                            "payload": event,
+                        })
                     return
                 # Invariant #5: zero client fs/terminal capabilities — reject unsupported callbacks immediately.
                 _send_json({
@@ -626,18 +582,14 @@ def run_acp_worker(
                     },
                 })
 
-            def _handle_session_update(params: dict[str, Any], *, suppress_updates: bool) -> None:
-                nonlocal last_text_bytes, suppressed_replay_count
-                if suppress_updates:
-                    # Invariant #2: discard all replayed history notifications during session/load.
-                    suppressed_replay_count += 1
+            def _handle_session_update(params: dict[str, Any]) -> None:
+                nonlocal last_text_bytes
+                update = turn.update(params)
+                if update is None:
                     return
-                update = params.get("update")
-                if not isinstance(update, dict):
-                    return
-                utype = str(update.get("sessionUpdate") or update.get("type") or "").strip()
+                utype = update["sessionUpdate"]
                 if utype == "agent_message_chunk":
-                    text = _extract_content_text(update.get("content"))
+                    text = update["content"]["text"]
                     if text:
                         last_text_bytes = _append_bounded(
                             last_text_chunks, text, last_text_bytes, MAX_COLLECTED_TEXT_BYTES
@@ -657,7 +609,7 @@ def run_acp_worker(
                                 },
                             )
                 elif utype == "agent_thought_chunk":
-                    thought = _extract_content_text(update.get("content"))
+                    thought = update["content"]["text"]
                     if thought:
                         store.append_event(
                             harness,
@@ -690,25 +642,12 @@ def run_acp_worker(
                             },
                         },
                     )
-                elif utype:
-                    store.append_event(
-                        harness,
-                        session_id,
-                        {
-                            "kind": "system_event",
-                            "severity": "info",
-                            "turnId": turn_id,
-                            "summary": f"ACP update: {utype}",
-                            "payload": {"acpUpdate": utype},
-                        },
-                    )
 
             def _await_response(
                 req_id: int,
                 *,
                 phase: str,
                 timeout: float | None,
-                suppress_updates: bool = False,
             ) -> dict[str, Any]:
                 deadline = (time.monotonic() + timeout) if timeout is not None else None
                 while True:
@@ -738,153 +677,48 @@ def run_acp_worker(
                     if "method" in msg:
                         if msg.get("method") == "session/update":
                             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                            _handle_session_update(params, suppress_updates=suppress_updates)
+                            _handle_session_update(params)
                         continue
                     if msg.get("id") == req_id:
                         return msg
 
-            # 1. Handshake: initialize (Invariant #1 & #4 & #5)
-            init_rid = _send_request(
-                "initialize",
-                {
-                    "protocolVersion": _ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {},
-                    "clientInfo": {"name": "harness-mux", "version": __version__},
-                },
-            )
-            init_resp = _await_response(init_rid, phase="initialize", timeout=init_timeout, suppress_updates=True)
-            if "error" in init_resp and init_resp["error"]:
-                err = init_resp["error"]
-                raise RuntimeError(f"ACP initialize failed: {err.get('message') if isinstance(err, dict) else err}")
-            init_result = init_resp.get("result") if isinstance(init_resp.get("result"), dict) else {}
-            _validate_acp_protocol_version(init_result)
-            agent_caps = init_result.get("agentCapabilities")
-            acp_capabilities = dict(agent_caps) if isinstance(agent_caps, dict) else {}
-            agent_info = init_result.get("agentInfo")
-            acp_agent_info = dict(agent_info) if isinstance(agent_info, dict) else None
-            supports_load_session = bool(acp_capabilities.get("loadSession", False))
-            single_turn_only = not supports_load_session
-            # Publish discovered capabilities immediately so non-`--wait` `create` can surface singleTurnOnly!
-            _update_session_if_turn_owned(
-                store,
-                harness,
-                session_id,
-                turn_id,
-                {
-                    "acpCapabilities": acp_capabilities,
-                    "acpAgentInfo": acp_agent_info,
-                    "singleTurnOnly": single_turn_only,
-                },
-            )
+            def _request(method: str, params: dict) -> dict:
+                response = _await_response(
+                    _send_request(method, params), phase=method,
+                    timeout=None if method == "session/prompt" else init_timeout,
+                )
+                if response.get("error"):
+                    if _is_cancel_requested():
+                        raise _AcpCancelledError()
+                    raise RuntimeFailure(f"ACP {method} failed")
+                return response.get("result")
 
-            # 2. Create or load ACP session (Invariant #2 & #4)
-            if not native_session_id:
-                new_rid = _send_request("session/new", {"cwd": cwd, "mcpServers": []})
-                new_resp = _await_response(new_rid, phase="session/new", timeout=init_timeout, suppress_updates=True)
-                if "error" in new_resp and new_resp["error"]:
-                    err = new_resp["error"]
-                    raise RuntimeError(f"ACP session/new failed: {err.get('message') if isinstance(err, dict) else err}")
-                new_result = new_resp.get("result") if isinstance(new_resp.get("result"), dict) else {}
-                new_sid = new_result.get("sessionId")
-                if not isinstance(new_sid, str) or not new_sid.strip():
-                    raise RuntimeError("ACP session/new response did not include a valid sessionId")
-                native_session_id = new_sid.strip()
-                acp_modes = new_result.get("modes")
-                acp_models = new_result.get("models")
-                _update_session_if_turn_owned(
-                    store,
-                    harness,
-                    session_id,
-                    turn_id,
-                    {
-                        "nativeSessionId": native_session_id,
-                        "nativeSessionIdSource": "native",
-                        "acpCapabilities": acp_capabilities,
-                        "acpAgentInfo": acp_agent_info,
-                        "singleTurnOnly": single_turn_only,
-                        **({"acpModes": acp_modes} if acp_modes is not None else {}),
-                        **({"acpModels": acp_models} if acp_models is not None else {}),
-                    },
+            def _publish(snapshot: dict) -> None:
+                nonlocal native_session_id
+                native_session_id = snapshot["nativeSessionId"]
+                if native_session_id:
+                    snapshot["nativeSessionIdSource"] = "native"
+                if _update_session_if_turn_owned(store, harness, session_id, turn_id, snapshot) is None:
+                    raise _AcpCancelledError()
+
+            p_result = turn.execute(
+                _request, cwd=cwd, message=prompt_text, args=acp_spec,
+                publish=_publish, cancelled=_is_cancel_requested,
+            )
+            completion = _prompt_completion(p_result.get("stopReason"))
+            stop_reason = (completion["stopReason"] or "").strip().lower()
+            if stop_reason == "cancelled":
+                final_status = "interrupted"
+                final_error = "Session interrupted by user"
+            elif stop_reason == "refusal":
+                final_status = "permission_denied" if denied_permissions > 0 else "failed"
+                final_error = (
+                    "ACP adapter refused tool execution after permission denial"
+                    if denied_permissions > 0
+                    else "ACP adapter returned stopReason=refusal"
                 )
             else:
-                if not supports_load_session:
-                    raise RuntimeError(
-                        f"ACP agent '{agent_name}' does not advertise loadSession (singleTurnOnly)"
-                    )
-                load_rid = _send_request(
-                    "session/load",
-                    {"sessionId": native_session_id, "cwd": cwd, "mcpServers": []},
-                )
-                # Strict replay suppression while session/load is in flight!
-                load_resp = _await_response(
-                    load_rid,
-                    phase="session/load",
-                    timeout=init_timeout,
-                    suppress_updates=True,
-                )
-                if "error" in load_resp and load_resp["error"]:
-                    err = load_resp["error"]
-                    raise RuntimeError(f"ACP session/load failed: {err.get('message') if isinstance(err, dict) else err}")
-
-            # 3. Optional model override via session/set_model
-            if requested_model:
-                sm_rid = _send_request(
-                    "session/set_model",
-                    {"sessionId": native_session_id, "modelId": str(requested_model)},
-                )
-                sm_resp = _await_response(
-                    sm_rid,
-                    phase="session/set_model",
-                    timeout=init_timeout,
-                    suppress_updates=False,
-                )
-                if "error" in sm_resp and sm_resp["error"]:
-                    err = sm_resp["error"]
-                    raise RuntimeError(
-                        f"ACP session/set_model '{requested_model}' failed: "
-                        f"{err.get('message') if isinstance(err, dict) else err}"
-                    )
-
-            # 4. Execute turn via session/prompt
-            prompt_rid = _send_request(
-                "session/prompt",
-                {
-                    "sessionId": native_session_id,
-                    "prompt": [{"type": "text", "text": prompt_text}],
-                },
-            )
-            prompt_resp = _await_response(
-                prompt_rid,
-                phase="session/prompt",
-                timeout=None,
-                suppress_updates=False,
-            )
-            if "error" in prompt_resp and prompt_resp["error"]:
-                err = prompt_resp["error"]
-                if _is_cancel_requested():
-                    final_status = "interrupted"
-                    final_error = "Session interrupted by user"
-                else:
-                    final_status = "failed"
-                    final_error = f"ACP session/prompt error: {err.get('message') if isinstance(err, dict) else err}"
-            else:
-                p_result = prompt_resp.get("result")
-                if not isinstance(p_result, dict):
-                    raise RuntimeError("ACP session/prompt returned an invalid result")
-                completion = _prompt_completion(p_result.get("stopReason"))
-                stop_reason = (completion["stopReason"] or "").strip().lower()
-                if stop_reason == "cancelled":
-                    final_status = "interrupted"
-                    final_error = "Session interrupted by user"
-                elif stop_reason == "refusal":
-                    final_status = "permission_denied" if denied_permissions > 0 else "failed"
-                    final_error = (
-                        "ACP adapter refused tool execution after permission denial"
-                        if denied_permissions > 0
-                        else "ACP adapter returned stopReason=refusal"
-                    )
-                else:
-                    final_status = "completed"
+                final_status = "completed"
 
             # Graceful shutdown of ACP adapter stdio after turn finishes.
             # On POSIX, defer reaping (`child.wait`) until `finally` cleans up `child_pgid`,
@@ -903,7 +737,7 @@ def run_acp_worker(
                 stdout_thread.join(timeout=1.0)
                 stderr_thread.join(timeout=1.0)
 
-    except _AcpCancelledError:
+    except (_AcpCancelledError, acp_v1.AcpCancelled):
         final_status = "interrupted"
         final_error = "Session interrupted by user"
     except TimeoutError as error:
@@ -942,6 +776,10 @@ def run_acp_worker(
             with suppress(ValueError, OSError):
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
+    snapshot = turn.snapshot()
+    native_session_id = snapshot["nativeSessionId"]
+    if turn.failure:
+        completion.update(turn.failure)
     preview_text = "".join(ch for ch in last_text_chunks if ch).strip()
     if len(preview_text) > MAX_COLLECTED_TEXT_BYTES:
         preview_text = preview_text[-MAX_COLLECTED_TEXT_BYTES:]
@@ -1006,20 +844,14 @@ def run_acp_worker(
                 "lastExitCode": exit_code,
                 "lastError": final_error,
                 "lastAssistantPreview": preview,
-                "acpSuppressedReplays": suppressed_replay_count,
+                **snapshot,
+                "acpPending": {} if turn.prompt_sent else initial_sess.get("acpPending", {}),
+                "acpPreferences": preferences(acp_spec),
+                "permission": permission,
+                "acpSuppressedReplays": turn.ignored,
                 "acpDeniedPermissions": denied_permissions,
                 **acp_session_patch(completion),
             }
-            if acp_capabilities is not None:
-                patch["acpCapabilities"] = acp_capabilities
-            if acp_agent_info is not None:
-                patch["acpAgentInfo"] = acp_agent_info
-            if single_turn_only is not None:
-                patch["singleTurnOnly"] = single_turn_only
-            if acp_modes is not None:
-                patch["acpModes"] = acp_modes
-            if acp_models is not None:
-                patch["acpModels"] = acp_models
             # Finalize receipt BEFORE clearing `activeRequestId` in session.json so a crash between
             # the two can never leave a terminal session with an orphaned `running` receipt. If receipt
             # persistence fails (e.g. PermissionError), still publish the terminal outcome and record a
@@ -1071,7 +903,7 @@ class AcpDriver(DetachedCliDriver):
         supports_fork=False,
         supports_multi_provider=False,
         supports_model=True,
-        supports_effort=False,
+        supports_effort=True,
         supports_permission_mode=True,
         supports_native_agents=False,
     )
@@ -1088,17 +920,38 @@ class AcpDriver(DetachedCliDriver):
             "profiles": profiles,
             "installedProfiles": installed_profiles,
             "installHint": None if installed_profiles else self.install_hint,
-            "capabilities": self.capabilities.to_dict(),
+            "capabilities": {**self.capabilities.to_dict(), "requiresSessionOptions": True},
         }
 
-    def _effective_permission_policy(self, permission_mode: str | None, profile_default: str | None) -> str:
-        if permission_mode is not None:
-            # Validates against VALID_DRIVER_PERMISSION_MODES
-            self._validate_options(permission_mode=permission_mode)
-            return permission_mode
-        cfg_default = self.driver_config.get("permissionMode")
-        cand = str(profile_default or cfg_default or "deny").strip().lower()
-        return cand if cand in VALID_ACP_PERMISSION_POLICIES else "deny"
+    @staticmethod
+    def _turn_spec(profile: dict, permission: dict, targets: dict, mcp_profile: str | None,
+                   mcp_config_path: Path | None) -> dict:
+        spec = {
+            "agent": profile["name"],
+            "permissionPolicy": permission["effective"],
+            "permission": permission,
+            "initTimeout": float(profile.get("initTimeout") or DEFAULT_ACP_INIT_TIMEOUT),
+            "legacySetModel": profile.get("legacySetModel") is True,
+            **targets,
+        }
+        if mcp_profile is not None:
+            if mcp_profile not in profile.get("mcpProfileNames", ()):
+                raise ConfigUsageError("MCP profile unavailable on target")
+            config_path = mcp_config_path or default_config_path()
+            spec.update(mcp_spec(mcp_profile, trusted_path=config_path, agent=profile["name"],
+                                 command=profile["command"]))
+            spec["mcpConfigPath"] = str(config_path)
+        return spec
+
+    async def status(self, session_id: str) -> dict[str, Any]:
+        session = await super().status(session_id)
+        if not session.get("permission"):
+            session["permission"] = permission_info(
+                agent=session.get("acpAgent") or "custom", session=session, driver_config=self.driver_config)
+        session.setdefault("acpRecovery", None)
+        session.setdefault("acpConfigOptions", None)
+        session.setdefault("acpConfigSource", "unknown")
+        return session
 
     @staticmethod
     def parse_frame(raw_line: str) -> dict[str, Any] | None:
@@ -1112,6 +965,10 @@ class AcpDriver(DetachedCliDriver):
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        acp_mode: str | None = None,
+        acp_speed: str | None = None,
+        mcp_profile: str | None = None,
+        mcp_config_path: Path | None = None,
         permission_mode: str | None = None,
         agent: str | None = None,
         ephemeral: bool = False,
@@ -1122,8 +979,14 @@ class AcpDriver(DetachedCliDriver):
         actor: str | None = None,
     ) -> dict[str, Any]:
         self._validate_options(provider=provider, model=model, effort=effort, permission_mode=permission_mode)
+        if message is None and mcp_profile is not None:
+            raise ConfigUsageError("Choose --mcp-profile on the first send or create with a message")
         profile = resolve_acp_profile(agent, self.driver_config)
-        eff_policy = self._effective_permission_policy(permission_mode, profile.get("permissionPolicy"))
+        targets = preferences({"model": model, "effort": effort, "acpMode": acp_mode, "acpSpeed": acp_speed})
+        permission = permission_info(agent=profile["name"], driver_config=self.driver_config,
+                                     permission_mode=permission_mode, agent_mode=acp_mode)
+        eff_policy = permission["effective"]
+        spec = self._turn_spec(profile, permission, targets, mcp_profile, mcp_config_path)
 
         req_id = request_id or str(uuid.uuid4())
         res_id = uuid.uuid4().hex
@@ -1143,6 +1006,7 @@ class AcpDriver(DetachedCliDriver):
                 "ephemeral": bool(ephemeral),
                 "message": message,
                 "actor": actor,
+                **acp_v1.fingerprint_fields(spec),
             },
         )
         if replayed is not None:
@@ -1150,14 +1014,12 @@ class AcpDriver(DetachedCliDriver):
 
         # Never persist profile `env` into session metadata (prevents secret disclosure via status/list/read).
         init_timeout = float(profile.get("initTimeout") or DEFAULT_ACP_INIT_TIMEOUT)
-        probed_caps: dict[str, Any] | None = None
-        probed_info: dict[str, Any] | None = None
-        probed_single_turn: bool | None = None
+        handshake = {"singleTurnOnly": None, "acpRecovery": None}
         resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd().resolve())
 
         if message is None:
             try:
-                probed_caps, probed_info, probed_single_turn = await asyncio.to_thread(
+                handshake = await asyncio.to_thread(
                     _probe_acp_initialize,
                     binary=profile["binary"],
                     cli_args=list(profile["args"]),
@@ -1193,12 +1055,13 @@ class AcpDriver(DetachedCliDriver):
             ephemeral=ephemeral,
             extra={
                 "acpAgent": profile["name"],
-                "acpCommand": list(profile["command"]),
+                **({"acpCommand": list(profile["command"])} if not profile.get("mcpProfileNames") else {}),
                 "acpPermissionPolicy": eff_policy,
                 "acpInitTimeout": init_timeout,
-                "singleTurnOnly": probed_single_turn,
-                **({"acpCapabilities": probed_caps} if probed_caps is not None else {}),
-                **({"acpAgentInfo": probed_info} if probed_info is not None else {}),
+                "permission": permission,
+                "acpPreferences": targets,
+                "acpPending": targets if message is None else {},
+                **handshake,
             },
         )
         result: dict[str, Any] = {
@@ -1214,19 +1077,11 @@ class AcpDriver(DetachedCliDriver):
             "created": True,
             "status": "idle",
         }
-        if probed_single_turn is not None:
-            result["singleTurnOnly"] = probed_single_turn
-            if probed_single_turn:
-                result["warning"] = (
-                    f"ACP agent '{profile['name']}' does not advertise loadSession; "
-                    "this session is single-turn only."
-                )
-        if probed_caps is not None:
-            result["acpCapabilities"] = probed_caps
-        if probed_info is not None:
-            result["acpAgentInfo"] = probed_info
-
+        result["permission"] = permission
         if message is None:
+            result.update(handshake, acpPending=targets)
+            if handshake["singleTurnOnly"]:
+                result["warning"] = "This ACP session is single-turn only (no resume or loadSession)."
             self.store.update_receipt(
                 req_id,
                 state="finished",
@@ -1252,12 +1107,7 @@ class AcpDriver(DetachedCliDriver):
                 request_id=req_id,
                 reservation_id=res_id,
                 transport="acp",
-                acp_spec={
-                    "agent": profile["name"],
-                    "permissionPolicy": eff_policy,
-                    "initTimeout": init_timeout,
-                    "model": model,
-                },
+                acp_spec=spec,
             )
         except ConfigUsageError as exc:
             self.store.update_receipt(
@@ -1289,9 +1139,11 @@ class AcpDriver(DetachedCliDriver):
                 result["singleTurnOnly"] = bool(fresh["singleTurnOnly"])
                 if fresh["singleTurnOnly"]:
                     result["warning"] = (
-                        f"ACP agent '{profile['name']}' does not advertise loadSession; "
+                        f"ACP agent '{profile['name']}' does not advertise resume or loadSession; "
                         "this session is single-turn only."
                     )
+            if fresh.get("acpRecovery") is not None:
+                result["acpRecovery"] = fresh["acpRecovery"]
             if fresh.get("acpCapabilities") is not None:
                 result["acpCapabilities"] = fresh["acpCapabilities"]
             if fresh.get("acpAgentInfo") is not None:
@@ -1350,6 +1202,10 @@ class AcpDriver(DetachedCliDriver):
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        acp_mode: str | None = None,
+        acp_speed: str | None = None,
+        mcp_profile: str | None = None,
+        mcp_config_path: Path | None = None,
         permission_mode: str | None = None,
         wait: bool = False,
         timeout: float = 3600.0,
@@ -1362,12 +1218,14 @@ class AcpDriver(DetachedCliDriver):
             raise ConfigUsageError(f"Unknown session '{session_id}' for harness '{self.name}'")
 
         agent_name = str(session.get("acpAgent") or "custom")
-        cfg_profile = merged_acp_profiles(self.driver_config).get(agent_name) or {}
         eff_model = model if model is not None else session.get("model")
-        eff_policy = self._effective_permission_policy(
-            permission_mode,
-            session.get("acpPermissionPolicy") or cfg_profile.get("permissionPolicy"),
-        )
+        explicit = preferences({"model": model, "effort": effort, "acpMode": acp_mode, "acpSpeed": acp_speed})
+        targets = {**preferences(session.get("acpPending") or {}), **explicit}
+        if eff_model is not None:
+            targets["model"] = eff_model
+        permission = permission_info(agent=agent_name, driver_config=self.driver_config, session=session,
+                                     permission_mode=permission_mode, agent_mode=targets.get("acpMode"))
+        eff_policy = permission["effective"]
         req_id = request_id or str(uuid.uuid4())
         pre_seq = int(session.get("lastSeq") or 0)
         pre_gen = int(session.get("logGeneration") or 1)
@@ -1378,11 +1236,14 @@ class AcpDriver(DetachedCliDriver):
             "permissionPolicy": eff_policy,
             "message": message,
             "actor": actor,
+            **acp_v1.fingerprint_fields({**explicit, "mcpProfile": mcp_profile}),
         }
         # Locked, lookup-only replay check BEFORE resolving the executable or applying the singleTurnOnly
         # guard: retries of finalized sends work even if the adapter binary was moved, and concurrent GC
         # deleting an expired receipt cannot cause a stray `pending` receipt to be created before dispatch.
-        if request_id:
+        def lookup():
+            if not request_id:
+                return None
             replayed, _ = self.store.lookup_receipt(
                 req_id,
                 harness=self.name,
@@ -1390,44 +1251,52 @@ class AcpDriver(DetachedCliDriver):
                 session_id=session_id,
                 fingerprint_payload=fp_payload,
             )
-            if replayed is not None:
-                return replayed
+            return replayed
 
-        # Invariant #4: reject follow-up send cleanly when a single-turn-only session has already executed a turn.
-        # Promptless `create` (turnCount == 0 and no nativeSessionId yet) must still accept its first `send`.
-        if session.get("singleTurnOnly") is True and (
-            int(session.get("turnCount") or 0) >= 1 or bool(session.get("nativeSessionId"))
-        ):
-            raise UnsupportedCapabilityError(
-                self.name,
-                "multi_turn",
-                f"ACP session '{session_id}' (agent '{agent_name}') is single-turn only "
-                "because the adapter does not advertise `loadSession`.",
+        def resolve_turn():
+            try:
+                profile = resolve_acp_profile(session.get("acpAgent"), self.driver_config)
+            except ConfigUsageError:
+                if mcp_profile is not None:
+                    raise
+                stored_cmd = session.get("acpCommand")
+                if not isinstance(stored_cmd, list) or not stored_cmd:
+                    raise
+                binary, searched = _resolve_command_binary(str(stored_cmd[0]))
+                if not binary:
+                    raise HarnessNotInstalledError(
+                        f"acp:{agent_name}",
+                        f"ACP agent '{agent_name}' binary '{stored_cmd[0]}' could not be found.",
+                        searched_paths=searched,
+                    )
+                profile = {
+                    "name": agent_name,
+                    "command": list(stored_cmd),
+                    "binary": binary,
+                    "args": list(stored_cmd[1:]),
+                    "permissionPolicy": session.get("acpPermissionPolicy") or "deny",
+                    "initTimeout": float(session.get("acpInitTimeout") or DEFAULT_ACP_INIT_TIMEOUT),
+                    "env": {},
+                }
+
+            spec = self._turn_spec(profile, permission, targets, mcp_profile, mcp_config_path)
+            return profile, spec
+
+        resolved = None
+
+        def probe():
+            nonlocal resolved
+            resolved = resolve_turn()
+            profile, spec = resolved
+            return _probe_acp_initialize(
+                binary=profile["binary"], cli_args=list(profile["args"]), cwd=session["cwd"],
+                env_overrides=dict(profile.get("env") or {}), init_timeout=spec["initTimeout"],
             )
 
-        profile: dict[str, Any]
-        try:
-            profile = resolve_acp_profile(session.get("acpAgent"), self.driver_config)
-        except ConfigUsageError:
-            stored_cmd = session.get("acpCommand")
-            if not isinstance(stored_cmd, list) or not stored_cmd:
-                raise
-            binary, searched = _resolve_command_binary(str(stored_cmd[0]))
-            if not binary:
-                raise HarnessNotInstalledError(
-                    f"acp:{agent_name}",
-                    f"ACP agent '{agent_name}' binary '{stored_cmd[0]}' could not be found.",
-                    searched_paths=searched,
-                )
-            profile = {
-                "name": agent_name,
-                "command": list(stored_cmd),
-                "binary": binary,
-                "args": list(stored_cmd[1:]),
-                "permissionPolicy": session.get("acpPermissionPolicy") or "deny",
-                "initTimeout": float(session.get("acpInitTimeout") or DEFAULT_ACP_INIT_TIMEOUT),
-                "env": {},
-            }
+        replayed = await asyncio.to_thread(acp_v1.preflight_send, session, lookup_receipt=lookup, probe=probe)
+        if replayed is not None:
+            return replayed
+        profile, spec = resolved or resolve_turn()
 
         res_id = uuid.uuid4().hex
         replayed, _ = self.store.begin_receipt(
@@ -1460,12 +1329,7 @@ class AcpDriver(DetachedCliDriver):
                 native_storage_root=session.get("nativeStorageRoot"),
                 native_session_id=session.get("nativeSessionId"),
                 transport="acp",
-                acp_spec={
-                    "agent": profile["name"],
-                    "permissionPolicy": eff_policy,
-                    "initTimeout": float(profile.get("initTimeout") or DEFAULT_ACP_INIT_TIMEOUT),
-                    "model": eff_model,
-                },
+                acp_spec=spec,
             )
         except ConfigUsageError as exc:
             self.store.update_receipt(
@@ -1486,6 +1350,7 @@ class AcpDriver(DetachedCliDriver):
             raise
 
         spawned["agent"] = profile["name"]
+        spawned["permission"] = permission
         with suppress(Exception):
             self.store.update_receipt(
                 req_id,

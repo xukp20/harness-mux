@@ -330,15 +330,27 @@ _ACP_COMPLETION_KEYS = {
 
 
 def acp_session_patch(completion: dict[str, Any]) -> dict[str, Any]:
-    return {name: completion.get(key) for key, name in _ACP_COMPLETION_KEYS.items()}
+    patch = {name: completion.get(key) for key, name in _ACP_COMPLETION_KEYS.items()}
+    patch["acpConfigFailure"] = _config_failure(completion)
+    return patch
+
+
+def _config_failure(event: dict) -> dict | None:
+    if event.get("failedOption") and event.get("promptSent") is False:
+        return {key: event[key] for key in ("applied", "failedOption", "availableValues", "promptSent") if key in event}
+    return None
 
 
 def acp_completion_fields(
     event: dict[str, Any] | None, session: dict[str, Any] | None = None, turn_id: str | None = None
 ) -> dict[str, Any]:
     """Prefer durable turn data. Empty session fields also occur before a prompt succeeds."""
+    if event and (failure := _config_failure(event)):
+        return failure
     if event and "stopReason" in event:
         return {key: event[key] for key in _ACP_COMPLETION_KEYS if key in event}
+    if session and turn_id and session.get("lastTurnId") == turn_id and session.get("acpConfigFailure"):
+        return session["acpConfigFailure"]
     if session and turn_id and session.get("lastTurnId") == turn_id and (
         session.get("lastStopReason") is not None or session.get("lastCompletionWarning")
     ):
@@ -870,9 +882,16 @@ def spawn_detached_turn(
     acp_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate binary, reserve turn ownership under lock, and launch detached `_driver-run`."""
+    if acp_spec is not None and acp_spec.keys() - {
+        "agent", "permission", "permissionPolicy", "initTimeout", "legacySetModel", "model",
+        "acpMode", "effort", "acpSpeed", "mcpProfile", "mcpConfigPath", "mcpConfigRevision",
+    }:
+        raise ConfigUsageError("Unexpected ACP launch fields")
     # Pre-validate executable resolution before mutating session state (blocks cmd.exe batch fallbacks upfront).
     resolve_executable_argv(binary, list(cli_args))
 
+    # On MCP turns even the adapter arguments and environment stay in target config.
+    reload_adapter = acp_spec is not None and acp_spec.get("mcpProfile") is not None
     sdir = private_dir(store.session_dir(harness, session_id))
     prompt_path = sdir / f".prompt-{turn_id}.tmp"
     spec_path = sdir / f".run-{turn_id}.json"
@@ -890,12 +909,12 @@ def spawn_detached_turn(
         "requestId": request_id,
         "reservationId": eff_reservation_id,
         "binary": binary,
-        "cliArgs": list(cli_args),
+        "cliArgs": [] if reload_adapter else list(cli_args),
         "promptPath": str(prompt_path),
         "promptDelivery": prompt_delivery,
         "promptFlag": prompt_flag,
         "cwd": cwd,
-        "envOverrides": dict(env_overrides or {}),
+        "envOverrides": {} if reload_adapter else dict(env_overrides or {}),
         "nativeStorageRoot": native_storage_root,
         "nativeSessionId": native_session_id,
         "lockNativeSessionId": lock_native_session_id or native_session_id,
