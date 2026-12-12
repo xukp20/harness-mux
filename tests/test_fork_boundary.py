@@ -110,6 +110,7 @@ async def test_source_must_be_stationary(pair, fault):
 @pytest.mark.parametrize("fault", ["later", "active", "empty", "source", "origin", "read", "lost", "noId"])
 async def test_uncertain_receipt_survives_replay(pair, fault, tmp_path):
     _, child = pair
+    child.reply["thread"]["forkedFromId"] = "parent"
     if fault == "later":
         child.turns.insert(0, {"id": "u3", "status": "completed"})
     elif fault == "active":
@@ -150,3 +151,33 @@ async def test_detect_changed_head(pair):
     with pytest.raises(RuntimeFailure, match="changed"):
         await execute(pair)
     assert not pair[1].calls
+
+
+@pytest.mark.parametrize("created,read,valid", [
+    ("parent", None, True), (None, "parent", True), ("parent", "parent", True),
+    (None, None, False), ("parent", "sibling", False), ("sibling", "parent", False),
+])
+async def test_child_requires_unambiguous_source(pair, created, read, valid):
+    child = pair[1]
+    child.reply["thread"]["forkedFromId"] = created
+    child.meta["forkedFromId"] = read
+    result = await execute(pair)
+    assert fork.may_continue(result) is valid
+    if not valid:
+        assert result["blocked"] and result["childId"] == "child"
+        assert result["reason"] == ("missingSource" if created is read is None else "wrongSource")
+
+
+@pytest.mark.parametrize("target,confirmed", [
+    ("01a268cb", True), ("01a268cc", False),
+    ("01a268cb-be0b-7ba0-b9bf-e89e66a36dec", True),
+    ("01a268cb-be0b-7ba0-b9bf-e89e66a36ded", False),
+])
+def test_remote_result_binds_resolved_source(target, confirmed):
+    reply = dict(requestId="F", sourceThreadId="01a268cb-be0b-7ba0-b9bf-e89e66a36dec",
+                 lastTurnId="U", childId="C", threadId="C", created=True,
+                 status="completed", boundaryVerified=True, blocked=False)
+    result = fork.remote_result(reply, "F", "U", expected_source_id=target, first_turn_requested=False)
+    assert result["boundaryVerified"] is confirmed
+    if not confirmed:
+        assert result["status"] == "delivery_unknown" and result["retryable"] is False

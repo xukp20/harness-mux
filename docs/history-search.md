@@ -44,6 +44,8 @@ hmux --node lab-a fork --thread T --last-turn U --request-id F --title "Continue
 
 Supply the **exact** native turn ID. The child includes U and omits later turns. Both threads must be on the same node. Optional `--provider` selects the destination provider. The source must be persistent and idle. The target must confirm both the boundary field and deferred goal continuation. Omitting `--last-turn` preserves the existing fork behavior.
 
-Before renaming or sending a first message, check `boundaryVerified`. A blocked result with a child ID means the fork returned an ID but the boundary could not be confirmed. Inspect the child and parent. A lost reply without a child ID yields `delivery_unknown`. Keep the original request ID and inspect its receipt before attempting further work. Replaying a blocked receipt must leave the first message blocked.
+The fork reply or child metadata must identify the source via `forkedFromId`, and the two must agree when both are present. If verification fails, inspect the parent and `childId`. If renaming fails after verification, the receipt retains `childId` and reports `boundaryVerified=true` with `reason=renameFailed`. Both failures set `blocked=true` and prevent the first message on replay as well.
+
+A missing or mismatched remote receipt yields `delivery_unknown`. With `--message`, the reply must also confirm the corresponding `:send` request. Keep the original request ID and inspect the receipts before taking further action.
 
 The parent stays usable. Files, settings and current goals do not rewind with history. A later explicit turn may resume an inherited goal. Other clients can still write during the checks, so coordinate writers when the boundary matters.

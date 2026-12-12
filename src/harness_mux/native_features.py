@@ -5,7 +5,8 @@ import re
 
 
 _MIN_VERSION = (0, 177, 0)
-_ORIGIN = r"(?:codex_cli_rs|codex|codex-app-server|codex_app_server)"
+# App Server can use the initialize client name as its release token's origin.
+_ORIGIN = r"(?:codex_cli_rs|codex|codex-app-server|codex_app_server|harness_mux)"
 _NUMBER = r"(0|[1-9][0-9]{0,8})"
 _SERVER = re.compile(rf"{_ORIGIN}/{_NUMBER}\.{_NUMBER}\.{_NUMBER}")
 _MARKER = re.compile(r"codex[_a-z0-9-]*/([0-9]+\.[0-9]+\.[0-9]+)", re.I | re.ASCII)

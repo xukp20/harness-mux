@@ -308,6 +308,9 @@ async def test_no_remote_inline_mcp_or_config_override(adapter, extra):
 @pytest.mark.parametrize("agent,version,supported", [
     ("codex_cli_rs/0.176.9 (Linux) harness_mux/0.178.0", (0, 176, 9), False),
     ("codex_cli_rs/0.177.0", (0, 177, 0), True),
+    ("harness_mux/0.177.3 (Ubuntu 20.4.0; x86_64) unknown (harness_mux; 0.9.2)", (0, 177, 3), True),
+    ("harness_mux/0.176.9", (0, 176, 9), False),
+    ("harness_mux/0.177.3 codex/0.176.9", None, False),
     ("codex/0.177.3 (Linux; x86_64)", (0, 177, 3), True),
     ("codex-app-server/0.178.0 client/0.1.0", (0, 178, 0), True),
     ("codex/0.177.30", (0, 177, 30), True),
@@ -1193,7 +1196,7 @@ def fork_route(codex_route):
                 raise TransportError("lost after fork")
             row = dict(id=tid, ephemeral=False, status={"type": "active" if env.active else "idle"},
                        modelProvider="p" if tid == "T" else "dst", model="m", reasoningEffort="high")
-            if tid == "C":
+            if tid == "C" and env.drop != "origin":
                 row.update(forkedFromId="T", parentThreadId="unrelated")
             return {"thread": row}
         if method == "thread/turns/list":
@@ -1208,6 +1211,8 @@ def fork_route(codex_route):
             return {"thread": {"id": "C", "turns": []}, "model": "m", "reasoningEffort": "high"}
         if method == "thread/name/set":
             assert tid == "C"
+            if env.drop == "rename":
+                raise RpcError(method, {"code": -32603, "message": "name unavailable"})
             return {}
         pytest.fail(method)
 
@@ -1235,7 +1240,7 @@ async def _t4_fork(env, route, turn="U2"):
 
 
 @pytest.mark.parametrize("route", ["local", "fork", "driver.fork", "driver"])
-@pytest.mark.parametrize("failure", [None, "child", "later", "fork"])
+@pytest.mark.parametrize("failure", [None, "child", "later", "fork", "origin", "rename"])
 async def test_t4_exact_fork_and_replay(fork_route, route, failure):
     env = fork_route
     env.drop = failure
@@ -1259,12 +1264,15 @@ async def test_t4_exact_fork_and_replay(fork_route, route, failure):
     assert params["modelProvider"] == "dst" and params["config"]["model_reasoning_effort"] == "high"
     if failure:
         for row in (result, replay, record["result"]):
-            assert row["blocked"] is True and row["boundaryVerified"] is False
+            assert row["blocked"] is True and row["boundaryVerified"] is (failure == "rename")
+            if failure in ("rename", "origin"):
+                assert row["partial"] is True and row["created"] is True
+                assert row["reason"] == ("renameFailed" if failure == "rename" else "missingSource")
             assert row["sourceThreadId"] == "T" and row["childId"] == (None if failure == "fork" else "C")
             assert row["status"] == ("delivery_unknown" if failure == "fork" else "incomplete")
         assert not env.receipt("F:send").exists()
         env.tasks.send.assert_not_called()
-        assert all(m != "thread/name/set" for m, _ in env.calls)
+        assert sum(m == "thread/name/set" for m, _ in env.calls) == int(failure == "rename")
     else:
         assert result["boundaryVerified"] is True and result["childId"] == "C"
         assert env.calls[-1][0] == "thread/name/set" and env.calls[-2][0] == "thread/turns/list"
@@ -1374,3 +1382,59 @@ def test_t4_exact_body_limit_round_trip(observation, capsysbinary):
     assert len(body) == 65536
     summary.write_bytes(body)
     assert cli.main(["handoff", "verify", "--root", str(observation), "--input", str(summary)]) == 0
+
+
+@pytest.mark.parametrize("route", ["fork", "driver.fork"])
+@pytest.mark.parametrize("fault", ["source", "bare", "missingAck", "missingTurn", "wrongSend", "notRequested"])
+async def test_t4_remote_fork_binds_source_and_send(fork_route, monkeypatch, route, fault):
+    loopback = rpc.SshTransport.call
+
+    async def tampered(self, op, args, **kwargs):
+        reply = await loopback(self, op, args, **kwargs)
+        if op != "v1.strict":
+            return reply
+        assert reply["requestId"] == "F:send"
+        if fault == "bare":
+            return read_json(fork_route.receipt("F"))["result"]
+        if fault == "source":
+            return dict(reply, sourceThreadId="unrelated")
+        if fault == "wrongSend":
+            return dict(reply, clientUserMessageId="another:send")
+        if fault == "notRequested":
+            return dict(reply, firstTurnRequested=False)
+        reply.pop("accepted" if fault == "missingAck" else "turnId")
+        return reply
+
+    monkeypatch.setattr(rpc.SshTransport, "call", tampered)
+    result = await _t4_fork(fork_route, route)
+    assert result["status"] == "delivery_unknown" and result["retryable"] is False
+    assert result["blocked"] is True and result["boundaryVerified"] is False
+    assert [e["op"] for e in fork_route.wire] == ["ping", "v1.strict"]
+    fork_route.tasks.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("target", [("--name", "alias"), ("--thread", "last"), ("--thread", "T")])
+async def test_t4_remote_fork_without_message(fork_route, target):
+    result = await t2_run("--node", "lab", "fork", *target, "--last-turn", "U2",
+                          "--request-id", "F", "--provider", "dst")
+    assert result["status"] == "completed" and result["requestId"] == "F"
+    assert result["sourceThreadId"] == "T" and result["boundaryVerified"] is True
+    fork_route.tasks.send.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [
+    {"sessionId": "other"}, {"snippetMatchRange": {"start": 2, "end": 9}},
+    {"snippetMatchRange": {"start": 1, "end": 8}},
+])
+def test_t4_remote_occurrence_rejects_unrelated_or_invalid_match(remote, history_endpoint, monkeypatch, capsys, patch):
+    async def exchange(spec, envelope):
+        if envelope["op"] == "ping":
+            return {"node": "there", "capabilities": rpc.ping_capabilities()}
+        result = await rpc.dispatch_rpc_request(envelope)
+        result["items"][0].update(patch)
+        return dict(result, reportedNode="there")
+
+    monkeypatch.setattr(observe, "_exchange", exchange)
+    assert cli.main(["--node", "other", "search", "Result", "--occurrences", "T"]) == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "incomplete" and not result["items"]

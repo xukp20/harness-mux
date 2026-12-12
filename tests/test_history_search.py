@@ -314,3 +314,50 @@ async def test_missing_remote_experimental_feature(extra, reason):
     with pytest.raises(ConfigUsageError, match=reason):
         await search.run(cli("--scope", "text", *extra), node_arg="lab", registry=registry, transport=Old)
     assert calls == ["ping"]
+
+
+@pytest.mark.parametrize("live", [{"archived": True}, {"path": "/home/archived_sessions/a"}, {"name": "renamed"}])
+async def test_live_exclusion_survives_stale_index_pages(live):
+    conn = Native({None: {"data": [thread("a")], "nextCursor": "more"},
+                   "more": {"data": [thread("a")], "nextCursor": "last"},
+                   "last": {"data": [thread("b")]}}, {"a": dict(thread("a"), **live)})
+    first = await query(conn, limit=1)
+    assert first["items"] == [] and first["nextCursor"]
+    second = await query(conn, limit=1, cursor=first["nextCursor"])
+    assert [row["sessionId"] for row in second["items"]] == ["b"]
+    assert second["nextCursor"] is None
+
+
+async def test_archived_full_page_has_no_overlay_continuation(tmp_path):
+    conn = Native({None: {"data": [thread("a")], "nextCursor": "more"},
+                   "more": {"data": [thread("b")]}})
+    args = dict(query="断线", harness="all", limit=1, archived=True)
+    local = dict(connection=conn, store=overlay(tmp_path), node_id="lab", supports=lambda *_: True)
+    first = await search.handle_rpc(search.SEARCH, args, **local)
+    assert first["nextCursor"]
+    second = await search.handle_rpc(search.SEARCH, dict(args, cursor=first["nextCursor"]), **local)
+    assert second["available"] and second["items"][0]["sessionId"] == "b"
+    assert "overlayArchiveUnsupported" in second["warnings"] and second["nextCursor"] is None
+
+
+async def test_text_page_budget_returns_usable_cursor():
+    registry = NodeRegistry(local_node_id="here", local_bus=None, shared_bus=False, nodes={})
+    pages = {str(i) if i else None: {"data": [{"thread": thread(str(i), "other"), "snippet": "x"}],
+                                     "nextCursor": str(i + 1)} for i in range(32)}
+    pages["32"] = {"data": [{"thread": thread("match"), "snippet": "断线"}]}
+    conn = Native(pages)
+    flags = ["--scope", "text", "--provider", "p"]
+    first = await search.run(cli(*flags), registry=registry, connection=conn)
+    assert first["status"] == "completed" and first["partial"] and not first["items"]
+    assert len(conn.calls) == 32 and first["coverageByNode"]["here"]["truncated"]
+    args = cli(*flags, "--cursor", first["nextCursorByNode"]["here"])
+    second = await search.run(args, registry=registry, connection=conn)
+    assert second["items"][0]["sessionId"] == "match" and not second["nextCursorByNode"]
+
+
+async def test_page_budget_requires_valid_continuation(monkeypatch):
+    monkeypatch.setattr(search, "MAX_PAGES", 1)
+    conn = Native({None: {"data": [], "nextCursor": "x" * search.MAX_CURSOR}})
+    result = await query(conn, scope="text")
+    assert not result["available"] and result["nextCursor"] is None
+    assert "cursorUnavailable" in result["warnings"]

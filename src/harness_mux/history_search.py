@@ -193,22 +193,24 @@ def _codex_row(row, opts, coverage, snippet=None):
     return hit
 
 
-async def _supplement(connections, initial_ids, sessions_root, opts, budget, hits, warnings):
+async def _supplement(connections, initial_ids, sessions_root, opts, budget, hits, seen, warnings):
     async def read(conn, sid, initial):
         response = await budget.call(conn, "thread/read", {"threadId": sid, "includeTurns": False})
         row = response["thread"]
         path = row.get("path")
-        if row["id"] != sid or (path and "archived_sessions" in Path(path).parts):
+        if row["id"] != sid:
+            return
+        hit = _codex_row(row, opts, "initialTitle" if initial else "loadedTitle")
+        if not hit or (path and "archived_sessions" in Path(path).parts):
+            # A stale index entry may also appear on a later page.
+            hits.pop(sid, None)
+            seen.add(_hash(sid))
             return
         if initial and (not path or not sessions_root):
             return
         if path and sessions_root and (".." in Path(path).parts or not Path(path).is_relative_to(sessions_root)):
             return
-        hit = _codex_row(row, opts, "initialTitle" if initial else "loadedTitle")
-        if hit:
-            hits[sid] = hit
-        else:
-            hits.pop(sid, None)
+        hits[sid] = hit
 
     for conn in connections:
         cursor = None
@@ -251,8 +253,9 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
     hits, seen = {}, set(state.get("seen", []))
     start = cursor = state.get("native")
     exhausted = False
+    page_limited = False
     try:
-        while len(hits) < opts["limit"]:
+        while len(hits) < opts["limit"] and budget.pages < MAX_PAGES:
             page = await budget.call(conn, method, dict(params, cursor=cursor, limit=opts["limit"] - len(hits)))
             if not isinstance(page["data"], list) or len(page["data"]) > opts["limit"] - len(hits):
                 raise ValueError
@@ -272,8 +275,12 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
             if not _string(nxt) or nxt == cursor:
                 raise ValueError
             cursor = nxt
-        if title and not opts["archived"] and not state.get("loaded"):
-            await _supplement([conn, *extra_connections], initial_ids, sessions_root, opts, budget, hits, warnings)
+        if not exhausted and len(hits) < opts["limit"]:
+            # All pages were read successfully, but filtering left room for more.
+            page_limited = True
+            warnings.add("nativeTruncated")
+        elif title and not opts["archived"] and not state.get("loaded"):
+            await _supplement([conn, *extra_connections], initial_ids, sessions_root, opts, budget, hits, seen, warnings)
     except (_Limit, TimeoutError):
         warnings.add("nativeTruncated")
     rows = [row for row in hits.values() if _hash(row["sessionId"]) not in seen]
@@ -292,7 +299,7 @@ async def _native(conn, supports, opts, state, budget, warnings, *, extra_connec
     if cursor:
         state["native"] = cursor
     state["done"] = exhausted and not overflow
-    return rows
+    return rows, page_limited
 
 
 def _event_hit(event, opts, state):
@@ -333,9 +340,6 @@ def _event_hit(event, opts, state):
 
 def _overlay(store, opts, state, budget, warnings, info, hits):
     title = opts["scope"] == "title"
-    if opts["archived"]:
-        warnings.add("overlayArchiveUnsupported")
-        return
     budget.check()
     rows = store.list_sessions(opts["harness"], provider=opts["provider"])
     info["coverage"] = "retainedTitles" if title else "retainedEvents"
@@ -411,6 +415,7 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
     hits, info = [], {}
     more = False
     available = False
+    page_limited = False
     native = opts["harness"] in ("codex", "all")
     overlay = opts["harness"] != "codex"
     if native and not state.get("done"):
@@ -436,9 +441,9 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
                         connection, *extra_connections = conns
                 if connection is None:
                     raise ConfigUsageError("endpointUnavailable")
-                hits = await _native(connection, supports, opts, state, budget, warnings,
-                                     extra_connections=extra_connections, initial_ids=initial_ids,
-                                     sessions_root=sessions_root)
+                hits, page_limited = await _native(
+                    connection, supports, opts, state, budget, warnings, extra_connections=extra_connections,
+                    initial_ids=initial_ids, sessions_root=sessions_root)
             more = not state.get("done")
             available = bool(hits) or "nativeTruncated" not in warnings
             info["codex"] = coverage
@@ -454,14 +459,16 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
             warnings.add("nativeUnavailable")
         info["nativeBytes"] = budget.size
     if overlay:
-        if len(hits) == opts["limit"]:
+        if opts["archived"]:
+            warnings.add("overlayArchiveUnsupported")
+        elif len(hits) == opts["limit"]:
             more = True
         else:
             budget = _Budget(deadline, cancel_event)
             info.update(gaps=0, assistantOnly=False)
             try:
                 more = await observe.on_disk(_overlay, store, opts, state, budget, warnings, info, hits) or more
-                available = available or not opts["archived"]
+                available = True
             except _Limit:
                 warnings.add("overlayTruncated")
                 more = True
@@ -475,6 +482,8 @@ async def handle_rpc(op, args, *, connection=None, supports=None, extra_connecti
         if len(token) > MAX_CURSOR or token == opts["cursor"]:
             warnings.add("cursorUnavailable")
             token = None
+        elif page_limited:
+            available = True
     for row in hits:
         row.update(reportedNode=node_id, routeNode=node_id)
     info["truncated"] = bool(more or {"nativeTruncated", "overlayTruncated"} & warnings)
@@ -541,6 +550,10 @@ async def run(args, *, node_arg=None, registry=None, transport=None, on_result=N
                     row = {key: item[key] for key in (
                         "harness", "sessionId", "provider", "updatedAt", "title", "matchKind", "coverage",
                         "turnId", "itemId", "turnCursor", "snippet", "snippetMatchRange") if key in item}
+                    if spec is not None and op == OCCURRENCES:
+                        if row["sessionId"] != thread:
+                            raise ValueError
+                        row.update(_occurrence(item))
                     for key in ("title", "snippet"):
                         if key in row:
                             row[key] = _clean(row[key])

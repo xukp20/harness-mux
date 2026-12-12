@@ -1487,6 +1487,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
                 origin_node=registry.local_node_id, external=args.external, timeout=call_timeout)
         if exact_fork:
             op = "fork"
+            source_id = rpc_args["thread"]
             rpc_args["lastTurnId"] = args.last_turn
             if args.session:
                 op = "driver.fork"
@@ -1503,7 +1504,10 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
                 if error.exit_code == 2 or (error.exit_code != 7 and error.error_type != "RemoteRpcError"):
                     raise
                 result = None
-            return fork_boundary.remote_result(result, request_id, args.last_turn)
+            return fork_boundary.remote_result(
+                result, request_id, args.last_turn, expected_source_id=None if source_id == "last" else source_id,
+                first_turn_requested=body is not None,
+            )
         result = await transport.call(
             command, rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,

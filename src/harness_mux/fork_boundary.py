@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import uuid
 
 from . import native_features
 from .config import ConfigUsageError
@@ -119,15 +120,34 @@ def guard(result, source_id, last_turn_id):
                 reason="unverifiedForkReceipt")
 
 
-def remote_result(result, request_id, last_turn_id):
+def _matches_source(actual, expected):
+    if not _exact_id(actual):
+        return False
+    if expected is None or actual == expected:
+        return True
+    # Tasks.resolve also accepts a unique prefix of a native thread UUID.
+    try:
+        return actual.startswith(expected) and str(uuid.UUID(actual)) == actual
+    except ValueError:
+        return False
+
+
+def remote_result(result, request_id, last_turn_id, *, expected_source_id, first_turn_requested):
     """A missing or unrelated strict reply cannot confirm a fork or authorize a retry."""
     if (isinstance(result, dict) and result.get("lastTurnId") == last_turn_id
-            and result.get("requestId") in (request_id, request_id + ":send")):
-        if (result.get("blocked") is True and result.get("boundaryVerified") is False
+            and _matches_source(result.get("sourceThreadId"), expected_source_id)):
+        if (result.get("requestId") == request_id and result.get("blocked") is True
                 and result.get("status") in ("incomplete", "delivery_unknown")):
             return result
-        # A compound command may already carry the status of its first turn.
-        if _verified_child(result):
+        if not first_turn_requested and result.get("requestId") == request_id and may_continue(result):
+            return result
+        # A compound command may carry the turn's status after --wait.
+        send_id = request_id + ":send"
+        if (first_turn_requested and result.get("requestId") == send_id
+                and result.get("clientUserMessageId", send_id) == send_id
+                and result.get("firstTurnRequested", True) is True
+                and result.get("accepted") is True and _exact_id(result.get("turnId"))
+                and _verified_child(result)):
             return result
     return dict(status="delivery_unknown", reason="forkReplyUnconfirmed", retryable=False,
                 requestId=request_id, lastTurnId=last_turn_id, blocked=True, boundaryVerified=False)
@@ -181,6 +201,8 @@ async def fork(source, target, thread_id, last_turn_id, *, supports=None, params
                 return dict(receipt, reason="wrongSource")
             if row.get("status") is not None:
                 _idle(row, child_id)
+        if child.get("forkedFromId") is None and metadata.get("forkedFromId") is None:
+            return dict(receipt, reason="missingSource")
         turns, _ = await _page(target, child_id)
         if turns[0]["id"] != last_turn_id:
             return dict(receipt, reason="wrongLastTurn")

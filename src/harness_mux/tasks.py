@@ -691,7 +691,12 @@ class Tasks:
                 result = await c.request("thread/fork" if source else "thread/start", params)
                 row = result["thread"]
             if title:
-                await c.request("thread/name/set", {"threadId": row["id"], "name": title})
+                try:
+                    await c.request("thread/name/set", {"threadId": row["id"], "name": title})
+                except RpcError:
+                    if last_turn_id is None:
+                        raise
+                    return dict(boundary, status="incomplete", partial=True, blocked=True, reason="renameFailed")
         self.save_context(row["id"], {k:v for k,v in config.items() if k in {"model_context_window", "model_auto_compact_token_limit"}})
         initial = {"threadId": row["id"], "model": result.get("model"),
             "effort": result.get("reasoningEffort"), "serviceTier": result.get("serviceTier")}
