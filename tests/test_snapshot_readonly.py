@@ -381,3 +381,54 @@ async def test_terminal_baseline_survives_missing_turns(monkeypatch, args, cause
             assert list(stream.pending) == [("lab", "codex", idle[0])]
             assert (await stream.get())["kind"] == "completed"
         assert not stream.pending and not stream.lost
+
+
+@pytest.mark.skipif(not hasattr(observe.os, "getuid"), reason="POSIX Unix socket discovery")
+def test_trusted_app_socket_allows_private_symlink_and_rejects_untrusted_target():
+    import socket as sockmod
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="hmux-s-") as td:
+        base = Path(td)
+        link_dir = base / "ctrl"
+        link_dir.mkdir(mode=0o700)
+        daemon_dir = base / "d"
+        daemon_dir.mkdir(mode=0o700)
+        target = daemon_dir / "a.sock"
+        srv = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+        try:
+            srv.bind(str(target))
+            link = link_dir / "app.sock"
+            link.symlink_to(target)
+            assert observe._trusted_app_socket(link) == target.resolve()
+
+            # Non-private target directory must be rejected.
+            daemon_dir.chmod(0o755)
+            assert observe._trusted_app_socket(link) is None
+            daemon_dir.chmod(0o700)
+
+            # Non-private link parent directory must be rejected.
+            link_dir.chmod(0o755)
+            assert observe._trusted_app_socket(link) is None
+            link_dir.chmod(0o700)
+
+            # Symlink to a regular file must be rejected.
+            regular = daemon_dir / "not-a-sock"
+            regular.write_text("x", encoding="utf-8")
+            bad_link = link_dir / "bad.sock"
+            bad_link.symlink_to(regular)
+            assert observe._trusted_app_socket(bad_link) is None
+        finally:
+            srv.close()
+
+
+@pytest.mark.skipif(not hasattr(observe.os, "getuid"), reason="POSIX Unix socket discovery")
+def test_discover_missing_managed_runtime_dir_has_no_spurious_unsafe_warning(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / "provider-runtime"
+    monkeypatch.setenv("HMUX_RUNTIME_DIR", str(tmp_path / "missing-rt"))
+    warnings = []
+    endpoints = observe._discover({"codexHome": home, "effectiveStateDir": state_dir}, None, warnings)
+    assert endpoints == []
+    assert "unsafeEndpoint" not in warnings

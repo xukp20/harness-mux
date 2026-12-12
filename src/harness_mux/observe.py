@@ -71,6 +71,17 @@ def _trusted_socket(path):
             and inspect_socket_directory(path.parent).get("private") is True)
 
 
+def _trusted_app_socket(path):
+    """Allow Codex's official app-server-control.sock symlink when both link and target dirs are private."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        if info.st_uid != os.getuid() or inspect_socket_directory(path.parent).get("private") is not True:
+            return None
+        resolved = path.resolve(strict=True)
+        return resolved if _trusted_socket(resolved) else None
+    return path if _trusted_socket(path) else None
+
+
 def _discover(resolved, app_socket, warnings):
     home, state = resolved["codexHome"], resolved["effectiveStateDir"]
     user = str(os.getuid())
@@ -80,14 +91,22 @@ def _discover(resolved, app_socket, warnings):
                or home / "app-server-control" / "app-server-control.sock")
     endpoints = []
     try:
-        if _trusted_socket(app):
-            endpoints.append(Endpoint("", str(app), ""))
+        trusted_app = _trusted_app_socket(app)
+        if trusted_app is not None:
+            endpoints.append(Endpoint("", str(trusted_app), ""))
         else:
             warnings.append("unsafeEndpoint")
     except FileNotFoundError:
         pass
     except OSError:
         warnings.append("unsafeEndpoint")
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return endpoints
+    except OSError:
+        warnings.append("unsafeEndpoint")
+        return endpoints
     if not inspect_socket_directory(root).get("private"):
         warnings.append("unsafeEndpoint")
         return endpoints

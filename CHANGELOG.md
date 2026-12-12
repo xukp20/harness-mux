@@ -4,6 +4,11 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.10.1] - 2026-12-12
+
+- Fixed read-only endpoint discovery (`snapshot`, `ui`, `search`, `queue`) rejecting official Codex `app-server-control.sock` symlinks on POSIX when both the control directory and resolved daemon directory are private to the current user (`0700`).
+- Avoided emitting a spurious `unsafeEndpoint` warning when no managed provider runtime directory exists yet.
+
 ## [0.10.0] - 2026-12-12
 
 - ACP v1 prefers `session/resume`, isolates replay during `session/load` and reports single-turn adapters. It validates model, mode, effort and speed before prompting, reports the effective permission policy and accepts target-defined stdio MCP profiles per turn.

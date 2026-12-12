@@ -4,6 +4,11 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.10.1] - 2026-12-12
+
+- 修复 POSIX 上只读端点发现（`snapshot`、`ui`、`search`、`queue`）误拒官方 Codex `app-server-control.sock` 符号链接的问题：当控制目录与解析后的目标守护目录均归当前用户私有（`0700`）且目标为当前用户的 Unix Socket 时允许接入，仍拒绝任何非私有目录或非 Socket 目标。
+- 修复本机尚未启动托管 provider 运行目录时产生多余 `unsafeEndpoint` 告警的问题。
+
 ## [0.10.0] - 2026-12-12
 
 - ACP v1 优先用 `session/resume` 恢复会话，隔离 `session/load` 的历史回放，并标明仅支持单轮的适配器。发送提示前校验模型、模式、推理强度与速度，展示生效的权限策略，支持逐轮选择目标端预设的 stdio MCP 配置。
