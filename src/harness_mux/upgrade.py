@@ -29,7 +29,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
 from . import __version__
-from .compat import LEGACY_INSTALL_NAME
+from .compat import HOME_STATE_NAME, env_get, legacy_config_path
 from .harnesses.registry import ADAPTERS
 
 
@@ -382,7 +382,11 @@ def _read_pyproject_identity(source_dir: Path) -> tuple[str, str]:
     pyproject = source_dir / "pyproject.toml"
     if not pyproject.is_file():
         raise UpgradeError(f"Missing pyproject.toml in {source_dir}")
-    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return _parse_pyproject_identity(pyproject.read_bytes())
+
+
+def _parse_pyproject_identity(content: bytes) -> tuple[str, str]:
+    data = tomllib.loads(content.decode("utf-8"))
     project = data.get("project") or {}
     name = str(project.get("name") or "").strip()
     version = str(project.get("version") or "").strip()
@@ -455,6 +459,58 @@ def _verify_local_file_checksum(
     return {"verified": False, "source": "none", "sha256": actual}
 
 
+def _bundle_version(path: Path) -> str:
+    """Read only the source root's metadata, without extracting an unconfirmed bundle."""
+    def project(names: list[str]) -> str:
+        files = {Path(name.replace("\\", "/")): name for name in names}
+        roots = [
+            p for p in files if p.name == "pyproject.toml" and len(p.parts) <= 2
+            and p.parent / "scripts" / "install.py" in files
+        ]
+        if Path("pyproject.toml") in roots:
+            return files[Path("pyproject.toml")]
+        if len(roots) != 1:
+            raise UpgradeError("Expected one bundle source root with pyproject.toml and scripts/install.py")
+        return files[roots[0]]
+
+    try:
+        if path.name.lower().endswith((".tar.gz", ".tgz")):
+            with tarfile.open(path, "r:gz") as tf:
+                member = tf.getmember(project([m.name for m in tf if m.isfile()]))
+                with tf.extractfile(member) as src:
+                    return _parse_pyproject_identity(src.read())[1]
+        if path.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(path) as zf:
+                return _parse_pyproject_identity(zf.read(project(zf.namelist())))[1]
+    except (tarfile.TarError, zipfile.BadZipFile) as error:
+        raise UpgradeError(f"Invalid bundle '{path}': {error}") from error
+    raise UpgradeError(f"Unsupported archive format: {path.name}")
+
+
+def _sibling_wheel(bundle: Path, version: str) -> tuple[Path | None, str | None]:
+    wheel = bundle.parent / f"harness_mux-{version}-py3-none-any.whl"
+    if wheel.is_file() and (bundle.parent / "SHA256SUMS.txt").is_file():
+        checksum = _verify_local_file_checksum(wheel, None, require_verified=True)
+        _check_wheel_version(wheel, version)
+        return wheel, checksum["sha256"]
+    return None, None
+
+
+def _check_wheel_version(path: Path, version: str) -> None:
+    _, wheel_ver = _read_wheel_identity(path)
+    if compare_versions(wheel_ver, version) != 0:
+        raise UpgradeError(f"Sibling wheel version mismatch: bundle is {version}, wheel metadata has {wheel_ver}")
+
+
+def _stage_artifact(path: Path, tmp: Path, digest: str, version: str) -> Path:
+    staged = tmp / path.name
+    shutil.copy2(path, staged)
+    _verify_local_file_checksum(staged, digest)
+    if staged.suffix.lower() == ".whl":
+        _check_wheel_version(staged, version)
+    return staged
+
+
 def _read_tool_sources_version(dest: Path) -> str | None:
     meta_path = dest / "BUILD_META.json"
     if meta_path.is_file():
@@ -462,7 +518,7 @@ def _read_tool_sources_version(dest: Path) -> str | None:
             ver = json.loads(meta_path.read_text(encoding="utf-8")).get("version")
             if isinstance(ver, str) and ver.strip():
                 return normalize_version(ver)[0]
-        except (OSError, json.JSONDecodeError, UpgradeUsageError):
+        except (OSError, ValueError, AttributeError):
             pass
     pyproject = dest / "pyproject.toml"
     if pyproject.is_file():
@@ -470,7 +526,7 @@ def _read_tool_sources_version(dest: Path) -> str | None:
             ver = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("version")
             if isinstance(ver, str) and ver.strip():
                 return normalize_version(ver)[0]
-        except (OSError, ValueError, UpgradeUsageError):
+        except (OSError, ValueError, AttributeError):
             pass
     return None
 
@@ -757,22 +813,34 @@ def _evaluate_target_versions(
     targets: list[str],
     detected: dict[str, Any],
     force: bool,
-) -> tuple[bool, list[str], bool]:
+    check_only: bool,
+) -> tuple[dict[str, str | None], list[str], bool]:
     """Compare target_ver against each actual installed target rather than only the launcher version.
 
-    Returns (all_up_to_date, ts_targets_to_install, should_upgrade_wheel).
+    Returns (selected installed versions, ts_targets_to_install, should_upgrade_wheel).
     Raises UpgradeUsageError if any selected target would be downgraded without --force.
     """
     ts_versions = detected.get("toolSourcesVersions") or {}
     wheel_ver = detected.get("wheelVersion")
 
+    installed: dict[str, str | None] = {}
     ts_to_install: list[str] = []
     downgrades: list[str] = []
     if mode in {"tool-sources", "both"}:
         for kind in targets:
             inst_ver = ts_versions.get(kind)
+            if inst_ver is not None:
+                installed[f"tool-sources:{kind}"] = inst_ver
+            elif kind in ts_versions:
+                path = detected.get("toolSourcesPaths", {}).get(kind)
+                # A placeholder directory with no files is a fresh install.
+                try:
+                    empty = path and next(Path(path).iterdir(), None) is None
+                except OSError:
+                    empty = False
+                if not empty:
+                    installed[f"tool-sources:{kind}"] = None
             if inst_ver is None:
-                # Target not installed yet or missing BUILD_META.json (legacy) -> install/upgrade it.
                 ts_to_install.append(kind)
                 continue
             cmp = compare_versions(inst_ver, target_ver)
@@ -783,6 +851,12 @@ def _evaluate_target_versions(
 
     upgrade_wheel = False
     if mode in {"wheel", "both"}:
+        has_wheel = bool(wheel_ver or detected.get("wheelPython"))
+        if not has_wheel and parse_semver(target_ver)[0] >= 1:
+            # Explicit wheel mode may target an interpreter with no hmux shim on PATH.
+            has_wheel, wheel_ver = _probe_wheel_python(Path(sys.executable))
+        if has_wheel:
+            installed["wheel"] = wheel_ver
         if wheel_ver is None:
             upgrade_wheel = True
         else:
@@ -792,13 +866,12 @@ def _evaluate_target_versions(
             elif cmp_w < 0 or force:
                 upgrade_wheel = True
 
-    if downgrades:
+    if downgrades and not check_only:
         raise UpgradeUsageError(
             f"Refusing to downgrade installed target(s): {', '.join(downgrades)}; pass --force to downgrade"
         )
 
-    all_up_to_date = (not ts_to_install) and (not upgrade_wheel)
-    return all_up_to_date, ts_to_install, upgrade_wheel
+    return installed, ts_to_install, upgrade_wheel
 
 
 def _build_install_argv(
@@ -883,6 +956,7 @@ def _run_tool_sources_install(
     *,
     python_exe: str,
     skip_deps: bool,
+    accept_breaking: bool = False,
     home_overrides: dict[str, Path | None] | None = None,
 ) -> dict[str, Any]:
     install_script = source_dir / "scripts" / "install.py"
@@ -896,6 +970,8 @@ def _run_tool_sources_install(
         skip_deps=skip_deps,
         home_overrides=home_overrides,
     )
+    if accept_breaking and parse_semver(_read_pyproject_identity(source_dir)[1])[0] >= 1:
+        argv.append("--accept-breaking")
     proc = subprocess.run(argv, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-600:]
@@ -998,6 +1074,125 @@ def _run_wheel_upgrade(
     }
 
 
+def _local_findings(home: Path | None) -> tuple[list[str], int]:
+    from .config import _config_base, _default_state_dir, default_config_path
+
+    findings = sorted(key for key in os.environ if key.startswith("CPR_"))
+    legacy = legacy_config_path(_config_base()).expanduser()
+    config = {}
+    try:
+        active = default_config_path()
+        if not active.exists() and env_get("HMUX_CONFIG_FILE") is None:
+            active = legacy
+    except (OSError, ValueError, RuntimeError):
+        findings.append("Could not locate active config.json")
+        active = None
+    for path in dict.fromkeys((legacy, active)):
+        if path is None or not path.is_file():
+            continue
+        if path == legacy:
+            findings.append("Legacy cpr/config.json")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if path == active and isinstance(data, dict):
+                config = data
+            for name, node in data.get("nodes", {}).items():
+                if isinstance(node, dict) and "remoteCpr" in node:
+                    prefix = "Legacy " if path != active else ""
+                    findings.append(f"{prefix}nodes.{name}.remoteCpr")
+        except (OSError, ValueError, AttributeError):
+            findings.append("Could not inspect config.json")
+
+    bins = [Path.home() / ".local" / "bin", Path.home() / "bin"]
+    bins.extend(Path(d) for d in os.get_exec_path() if d)
+    for directory in dict.fromkeys(bins):
+        for name in (("cpr", "cpr.exe", "cpr.cmd", "cpr.bat") if os.name == "nt" else ("cpr",)):
+            entry = directory / name
+            if entry.is_symlink():
+                findings.append(f"{name} symlink")
+            elif entry.is_file():
+                findings.append(f"{name} script" if entry.suffix != ".exe" else name)
+
+    external = unknown = 0
+    try:
+        raw = env_get("HMUX_STATE_DIR")
+        if raw is None:
+            raw = home / HOME_STATE_NAME if home else config.get("stateDir")
+        state = Path(str(raw).strip()).expanduser() if raw else _default_state_dir(ADAPTERS["codex"].home())
+        for path in (state / "receipts").glob("*.json"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(receipt, dict) or receipt.get("state") not in ("pending", "uncertain"):
+                continue
+            if receipt.get("external") is True:
+                external += 1
+            elif "external" not in receipt:
+                # Older receipts store only the request fingerprint, without attribution.
+                unknown += 1
+    except (OSError, RuntimeError, TypeError, ValueError):
+        findings.append("Could not inspect local receipts")
+    if unknown:
+        findings.append(f"{unknown} pending or uncertain receipt(s) without external attribution")
+    return findings, external
+
+
+def _breaking_report(
+    versions: dict[str, str | None], target_ver: str, *, accepted: bool, preview: bool,
+    from_file: str | Path | None, expected_sha256: str | None, repo: str, mode: str, target: str,
+    python_exe: str | None, skip_deps: bool, force: bool, timeout: float,
+    home: Path | None = None, node: str | None = None,
+) -> dict[str, Any]:
+    major = parse_semver(target_ver)[0]
+    affected = {
+        name: ver for name, ver in versions.items()
+        if (ver is None and major >= 1) or (ver is not None and parse_semver(ver)[0] < major)
+    }
+    findings, count = [], None
+    notes = []
+    if node is None and (preview or affected):
+        findings, count = _local_findings(home)
+    if affected:
+        summary = ", ".join(f"{name} ({ver or 'unknown'})" for name, ver in affected.items())
+        notes.append(f"Major upgrade to {target_ver} from {summary}. "
+                     "1.0.0 removes the cpr alias, CPR_* variables and legacy config fallback, "
+                     "and disables the message body prefix by default. Data directories stay in place.")
+        if node is not None:
+            notes.append(f"Check configuration and drain in-flight external tasks on node '{node}' first.")
+        else:
+            notes.append(f"Local findings: {', '.join(findings) or 'none'}. "
+                         f"In-flight --external receipts: {count}. Drain in-flight tasks before upgrading.")
+        if not accepted:
+            argv = ["hmux"]
+            if node is not None:
+                argv.extend(["--node", node])
+            if home:
+                argv.extend(["--home", str(home)])
+            argv.append("upgrade")
+            argv.extend(["--from-file", str(from_file)] if from_file else ["--version", target_ver])
+            if expected_sha256:
+                argv.extend(["--sha256", expected_sha256])
+            for flag, value, default in (("--repo", repo, DEFAULT_REPO), ("--mode", mode, "auto"),
+                                         ("--target", target, "auto"), ("--python", python_exe, None),
+                                         ("--timeout", timeout, DEFAULT_TIMEOUT)):
+                if value != default:
+                    argv.extend([flag, str(value)])
+            if skip_deps:
+                argv.append("--skip-deps")
+            if force:
+                argv.append("--force")
+            argv.append("--accept-breaking")
+            notes.append("After review, retry: " + (subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)))
+    return {
+        "breaking": {"required": bool(affected), "accepted": accepted, "targets": affected,
+                     "findings": findings, "inFlightExternalReceipts": count},
+        "notes": notes,
+    }
+
+
 def run_local_upgrade(
     *,
     check_only: bool = False,
@@ -1011,6 +1206,7 @@ def run_local_upgrade(
     python_exe: str | None = None,
     skip_deps: bool = False,
     force: bool = False,
+    accept_breaking: bool = False,
     dry_run: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     home_overrides: dict[str, Path | None] | None = None,
@@ -1029,115 +1225,100 @@ def run_local_upgrade(
     current_ver = detected["currentVersion"]
     install_python = str(python_exe or detected["python"])
 
-    # --- Source A: Local file / directory (--from-file) ---
+    artifact_kind = None
+    local_wheel = None
+    wheel_sha = None
     if from_file is not None:
         local_path = Path(from_file).expanduser().resolve()
         if not local_path.exists():
             raise UpgradeError(f"Local upgrade artifact not found: {local_path}")
-
-        artifact_kind: str
-        checksum_info: dict[str, Any] = {"verified": False, "source": "directory", "sha256": None}
-        with tempfile.TemporaryDirectory(prefix="hmux-upgrade-") as tmp:
-            tmp_dir = Path(tmp)
-            extracted_root: Path | None = None
-            local_wheel: Path | None = Path(wheel_file).expanduser().resolve() if wheel_file else None
-
-            if local_path.is_dir():
-                if expected_sha256 is not None:
-                    raise UpgradeUsageError("--sha256 cannot be used with a directory path")
-                artifact_kind = "directory"
-                _, target_ver = _read_pyproject_identity(local_path)
-                extracted_root = local_path
-            elif local_path.name.lower().endswith(".whl"):
+        if local_path.is_dir():
+            if expected_sha256 is not None:
+                raise UpgradeUsageError("--sha256 cannot be used with a directory path")
+            artifact_kind = "directory"
+            checksum_info = {"verified": False, "source": "directory", "sha256": None}
+            _, target_ver = _read_pyproject_identity(local_path)
+        else:
+            checksum_info = _verify_local_file_checksum(local_path, expected_sha256)
+            if local_path.name.lower().endswith(".whl"):
                 artifact_kind = "wheel"
-                staged_file = tmp_dir / local_path.name
-                shutil.copy2(local_path, staged_file)
-                checksum_info = _verify_local_file_checksum(staged_file, expected_sha256, sums_dir=local_path.parent)
-                _, target_ver = _read_wheel_identity(staged_file)
-                local_wheel = staged_file
+                _, target_ver = _read_wheel_identity(local_path)
+                local_wheel, wheel_sha = local_path, checksum_info["sha256"]
             else:
                 artifact_kind = "bundle"
-                staged_file = tmp_dir / local_path.name
-                shutil.copy2(local_path, staged_file)
-                checksum_info = _verify_local_file_checksum(staged_file, expected_sha256, sums_dir=local_path.parent)
-                extracted_root = safe_extract_archive(staged_file, tmp_dir / "extracted")
-                _, target_ver = _read_pyproject_identity(extracted_root)
-                if local_wheel is None:
-                    sibling_whl = local_path.parent / f"harness_mux-{target_ver}-py3-none-any.whl"
-                    sibling_sums = local_path.parent / "SHA256SUMS.txt"
-                    # Only auto-pick a sibling wheel when it is verified by sibling SHA256SUMS.txt.
-                    if sibling_whl.is_file() and sibling_sums.is_file():
-                        staged_whl = tmp_dir / sibling_whl.name
-                        shutil.copy2(sibling_whl, staged_whl)
-                        _verify_local_file_checksum(staged_whl, None, require_verified=True, sums_dir=local_path.parent)
-                        local_wheel = staged_whl
+                target_ver = _bundle_version(local_path)
+                if not wheel_file:
+                    local_wheel, wheel_sha = _sibling_wheel(local_path, target_ver)
+        if wheel_file and artifact_kind != "wheel":
+            local_wheel = Path(wheel_file).expanduser().resolve()
+            wheel_sha = sha256_file(local_wheel)
+            _check_wheel_version(local_wheel, target_ver)
+        source = {"source": "local_file", "artifact": str(local_path),
+                  "artifactKind": artifact_kind, "checksum": checksum_info}
+    else:
+        release = fetch_release_metadata(repo=repo, version=version, timeout=timeout)
+        target_ver = release["version"]
+        source = {"source": "github_release", "repo": release["repo"], "releaseUrl": release.get("url")}
 
-            _, target_tag = normalize_version(target_ver)
-            cmp = compare_versions(current_ver, target_ver)
+    _, target_tag = normalize_version(target_ver)
+    # A checkout with no detected install can still check releases without choosing a destination.
+    requested = mode
+    if check_only and mode == "auto" and detected["recommendedMode"] == "editable":
+        requested = "tool-sources" if artifact_kind != "wheel" else "wheel"
+    eff_mode, eff_targets, eff_wheel_py = _resolve_mode_and_targets(
+        requested, target, detected, artifact_kind=artifact_kind
+    )
+    installed, ts_to_install, should_upgrade_wheel = _evaluate_target_versions(
+        target_ver, mode=eff_mode, targets=eff_targets, detected=detected, force=force, check_only=check_only,
+    )
+    writes = bool(ts_to_install or should_upgrade_wheel)
+    report = _breaking_report(
+        {"launcher": current_ver, **installed} if writes else {}, target_ver,
+        accepted=accept_breaking, preview=check_only or dry_run, home=(home_overrides or {}).get("codex"),
+        from_file=from_file, expected_sha256=expected_sha256, repo=repo, mode=mode, target=target,
+        python_exe=python_exe, skip_deps=skip_deps, force=force, timeout=timeout,
+    )
+    if report["breaking"]["required"] and not (accept_breaking or check_only or dry_run):
+        raise UpgradeUsageError(" ".join(report["notes"]))
+    plan = {**source, "currentVersion": current_ver, "targetVersion": target_ver, "tag": target_tag, **report}
+    if check_only:
+        comparisons = [compare_versions(v, target_ver) for v in (current_ver, *installed.values()) if v]
+        status = "update_available" if -1 in comparisons else "up_to_date"
+        if status == "up_to_date" and 1 in comparisons:
+            status = "downgrade" if from_file is not None else "ahead"
+        if from_file is None:
+            plan.update(latestVersion=target_ver, publishedAt=release.get("publishedAt"), assets=sorted(release["assets"]))
+        return {"status": status, **plan, "detectedInstallation": detected}
 
-            if check_only:
-                installed_vers = [
-                    v for v in (*(detected.get("toolSourcesVersions") or {}).values(), detected.get("wheelVersion"))
-                    if v is not None
-                ]
-                if any(compare_versions(v, target_ver) < 0 for v in installed_vers) or cmp < 0:
-                    status = "update_available"
-                elif cmp == 0 and all(compare_versions(v, target_ver) == 0 for v in installed_vers):
-                    status = "up_to_date"
-                else:
-                    status = "downgrade"
-                return {
-                    "status": status,
-                    "source": "local_file",
-                    "artifact": str(local_path),
-                    "artifactKind": artifact_kind,
-                    "currentVersion": current_ver,
-                    "targetVersion": target_ver,
-                    "tag": target_tag,
-                    "checksum": checksum_info,
-                    "detectedInstallation": detected,
-                }
+    plan["mode"] = eff_mode
+    if not writes:
+        return {
+            "status": "up_to_date", **plan,
+            "message": f"Selected targets are already at harness-mux {target_ver}; pass --force to reinstall",
+        }
 
-            eff_mode, eff_targets, eff_wheel_py = _resolve_mode_and_targets(
-                mode, target, detected, artifact_kind=artifact_kind
-            )
-            all_up_to_date, ts_to_install, should_upgrade_wheel = _evaluate_target_versions(
-                target_ver,
-                mode=eff_mode,
-                targets=eff_targets,
-                detected=detected,
-                force=force,
-            )
+    if dry_run:
+        plan.update(targets=ts_to_install, installPython=install_python if ts_to_install else None,
+                    wheelPython=eff_wheel_py if should_upgrade_wheel else None, skipDeps=bool(skip_deps))
+        if from_file is not None:
+            plan["wheelArtifact"] = str(local_wheel or local_path) if should_upgrade_wheel else None
+        else:
+            selected = _select_release_assets(release, need_bundle=bool(ts_to_install), need_wheel=should_upgrade_wheel)
+            plan["assetsToDownload"] = {k: v["name"] for k, v in selected.items()}
+        return {"status": "dry_run", **plan}
 
-            if all_up_to_date and not force:
-                return {
-                    "status": "up_to_date",
-                    "source": "local_file",
-                    "currentVersion": current_ver,
-                    "targetVersion": target_ver,
-                    "tag": target_tag,
-                    "mode": eff_mode,
-                    "message": f"Selected targets are already at harness-mux {target_ver}; pass --force to reinstall",
-                }
-
-            plan = {
-                "source": "local_file",
-                "artifact": str(local_path),
-                "artifactKind": artifact_kind,
-                "currentVersion": current_ver,
-                "targetVersion": target_ver,
-                "tag": target_tag,
-                "mode": eff_mode,
-                "targets": ts_to_install if eff_mode in {"tool-sources", "both"} else [],
-                "installPython": install_python if ts_to_install else None,
-                "wheelPython": eff_wheel_py if should_upgrade_wheel else None,
-                "wheelArtifact": str(local_wheel or extracted_root) if should_upgrade_wheel else None,
-                "checksum": checksum_info,
-                "skipDeps": bool(skip_deps),
-            }
-            if dry_run:
-                return {"status": "dry_run", **plan}
-
+    if from_file is not None:
+        with tempfile.TemporaryDirectory(prefix="hmux-upgrade-") as tmp:
+            tmp_dir = Path(tmp)
+            extracted_root = local_path
+            if artifact_kind == "bundle":
+                staged = _stage_artifact(local_path, tmp_dir, checksum_info["sha256"], target_ver)
+                extracted_root = safe_extract_archive(staged, tmp_dir / "extracted")
+                if compare_versions(_read_pyproject_identity(extracted_root)[1], target_ver) != 0:
+                    raise UpgradeError("Bundle version mismatch after extraction")
+            if local_wheel is not None:
+                assert wheel_sha is not None
+                local_wheel = _stage_artifact(local_wheel, tmp_dir, wheel_sha, target_ver)
             if should_upgrade_wheel:
                 assert eff_wheel_py is not None
                 _check_windows_wheel_exe_lock(eff_wheel_py)
@@ -1145,20 +1326,18 @@ def run_local_upgrade(
             ts_result = None
             wheel_result = None
             if ts_to_install:
-                assert extracted_root is not None
                 ts_result = _run_tool_sources_install(
                     extracted_root,
                     ts_to_install,
                     python_exe=install_python,
                     skip_deps=skip_deps,
+                    accept_breaking=accept_breaking,
                     home_overrides=home_overrides,
                 )
             if should_upgrade_wheel:
                 assert eff_wheel_py is not None
-                wheel_input = local_wheel if local_wheel is not None else extracted_root
-                assert wheel_input is not None
                 wheel_result = _run_wheel_upgrade(
-                    wheel_input,
+                    local_wheel or extracted_root,
                     wheel_python=eff_wheel_py,
                     expected_version=target_ver,
                     skip_deps=skip_deps,
@@ -1185,77 +1364,9 @@ def run_local_upgrade(
                 "notes": notes,
             }
 
-    # --- Source B: GitHub Release ---
-    release = fetch_release_metadata(repo=repo, version=version, timeout=timeout)
-    target_ver = release["version"]
-    target_tag = release["tag"]
-    cmp = compare_versions(current_ver, target_ver)
-
-    if check_only:
-        installed_vers = [
-            v for v in (*(detected.get("toolSourcesVersions") or {}).values(), detected.get("wheelVersion"))
-            if v is not None
-        ]
-        if any(compare_versions(v, target_ver) < 0 for v in installed_vers) or cmp < 0:
-            status = "update_available"
-        elif cmp == 0 and all(compare_versions(v, target_ver) == 0 for v in installed_vers):
-            status = "up_to_date"
-        else:
-            status = "ahead"
-        return {
-            "status": status,
-            "source": "github_release",
-            "repo": release["repo"],
-            "currentVersion": current_ver,
-            "latestVersion": target_ver,
-            "targetVersion": target_ver,
-            "tag": target_tag,
-            "releaseUrl": release.get("url"),
-            "publishedAt": release.get("publishedAt"),
-            "assets": sorted(release["assets"].keys()),
-            "detectedInstallation": detected,
-        }
-
-    eff_mode, eff_targets, eff_wheel_py = _resolve_mode_and_targets(mode, target, detected)
-    all_up_to_date, ts_to_install, should_upgrade_wheel = _evaluate_target_versions(
-        target_ver,
-        mode=eff_mode,
-        targets=eff_targets,
-        detected=detected,
-        force=force,
-    )
-    if all_up_to_date and not force:
-        return {
-            "status": "up_to_date",
-            "source": "github_release",
-            "repo": release["repo"],
-            "currentVersion": current_ver,
-            "targetVersion": target_ver,
-            "tag": target_tag,
-            "mode": eff_mode,
-            "message": f"Selected targets are already at harness-mux {target_ver}; pass --force to reinstall",
-        }
-
     need_bundle = bool(ts_to_install)
     need_wheel = bool(should_upgrade_wheel)
     selected = _select_release_assets(release, need_bundle=need_bundle, need_wheel=need_wheel)
-
-    if dry_run:
-        return {
-            "status": "dry_run",
-            "source": "github_release",
-            "repo": release["repo"],
-            "currentVersion": current_ver,
-            "targetVersion": target_ver,
-            "tag": target_tag,
-            "releaseUrl": release.get("url"),
-            "mode": eff_mode,
-            "targets": ts_to_install if need_bundle else [],
-            "installPython": install_python if need_bundle else None,
-            "wheelPython": eff_wheel_py if need_wheel else None,
-            "assetsToDownload": {k: v["name"] for k, v in selected.items()},
-            "skipDeps": bool(skip_deps),
-        }
 
     sums_text = download_bytes(selected["checksums"]["url"], timeout=timeout).decode("utf-8", errors="replace")
     sums = parse_sha256sums(sums_text)
@@ -1310,6 +1421,7 @@ def run_local_upgrade(
                 ts_to_install,
                 python_exe=install_python,
                 skip_deps=skip_deps,
+                accept_breaking=accept_breaking,
                 home_overrides=home_overrides,
             )
         if need_wheel:
@@ -1433,6 +1545,7 @@ with tempfile.TemporaryDirectory(prefix="hmux-remote-upgrade-") as tmp:
             dry_run=bool(payload.get("dryRun", False)),
             home_overrides=overrides or None,
             extra_shim_paths=payload.get("extraShimPaths") or None,
+            **({"accept_breaking": True} if payload.get("acceptBreaking") else {}),
         )
         print(json.dumps({"ok": True, "result": res}, ensure_ascii=True))
     except Exception as exc:
@@ -1544,163 +1657,154 @@ async def run_remote_push_upgrade(
     python_exe: str | None = None,
     skip_deps: bool = False,
     force: bool = False,
+    accept_breaking: bool = False,
     dry_run: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Check or push-upgrade a remote registered SSH node using locally verified artifacts."""
-    from .rpc import SshTransport, build_ssh_argv
+    from dataclasses import replace
+
+    from .rpc import RemoteRpcError, SshTransport, build_ssh_argv
 
     if from_file is not None and version is not None:
         raise UpgradeUsageError("Specify either --version or --from-file, not both")
     if expected_sha256 is not None and from_file is None:
         raise UpgradeUsageError("--sha256 is only valid together with --from-file")
 
-    transport = SshTransport(spec)
-    ping_res = await transport.call("ping", {}, timeout=min(timeout, 30.0))
-    remote_ver = str(ping_res.get("version") or "0.0.0")
+    wheel_path = None
+    wheel_sha = None
+    release_url = None
+    if from_file is not None:
+        source_kind = "local_file"
+        local_path = Path(from_file).expanduser().resolve()
+        if not local_path.is_file():
+            raise UpgradeError(f"Remote push --from-file requires a bundle archive file: {local_path}")
+        if local_path.name.lower().endswith(".whl"):
+            raise UpgradeUsageError("Remote push upgrade requires a bundle archive (.tar.gz or .zip), not a bare .whl")
+        local_checksum = _verify_local_file_checksum(local_path, expected_sha256)
+        target_ver = _bundle_version(local_path)
+        wheel_path, wheel_sha = _sibling_wheel(local_path, target_ver)
+    else:
+        source_kind = "github_release"
+        release = fetch_release_metadata(repo=repo, version=version, timeout=timeout)
+        target_ver = release["version"]
+        release_url = release.get("url")
+
+    _, target_tag = normalize_version(target_ver)
+    major = parse_semver(target_ver)[0]
+    # RPC silently retries missing hmux via cpr. Pin the launcher for 1.x pushes:
+    # the staging bootstrap cannot infer a matching Python from a hidden fallback.
+    pin_launcher = major >= 1 and spec.remote_command is None and not (check_only or dry_run)
+    transport = SshTransport(replace(spec, remote_command="hmux") if pin_launcher else spec)
+    launcher_error = (
+        f"Cannot verify that the remote launcher and upgrade Python on '{spec.name}' match. "
+        "Do not rely on cpr fallback. Verify the installation and upgrade locally on the target node."
+    )
+    try:
+        ping_res = await transport.call("ping", {}, timeout=min(timeout, 30.0))
+    except RemoteRpcError as error:
+        if pin_launcher:
+            raise UpgradeUsageError(f"{launcher_error} hmux ping failed: {error}") from error
+        raise
+    try:
+        remote_ver = normalize_version(str(ping_res.get("version") or ""))[0]
+    except UpgradeUsageError:
+        remote_ver = None
     remote_os = "windows" if str(ping_res.get("os") or "").lower().startswith("win") or spec.remote_os == "windows" else "posix"
     remote_node_id = str(ping_res.get("node") or spec.name)
+    cmp = compare_versions(remote_ver, target_ver) if remote_ver else -1
+    report = _breaking_report(
+        {"remote": remote_ver}, target_ver, accepted=accept_breaking, preview=check_only or dry_run,
+        node=spec.name, from_file=from_file, expected_sha256=expected_sha256, repo=repo, mode=mode, target=target,
+        python_exe=python_exe, skip_deps=skip_deps, force=force, timeout=timeout,
+    )
+    if report["breaking"]["required"]:
+        tokens = _parse_remote_command_tokens(spec, remote_os)
+        if any(PureWindowsPath(token).stem.lower() == "cpr" for token in tokens):
+            if not (check_only or dry_run):
+                raise UpgradeUsageError(launcher_error)
+            report["notes"].append(launcher_error)
+        if not (accept_breaking or check_only or dry_run):
+            raise UpgradeUsageError(" ".join(report["notes"]))
+
+    plan = {
+        "node": spec.name, "remoteNodeId": remote_node_id, "remoteOs": remote_os,
+        "source": source_kind, "currentVersion": remote_ver, "targetVersion": target_ver, "tag": target_tag,
+        **report,
+    }
+    if check_only:
+        status = "update_available" if cmp < 0 else ("up_to_date" if cmp == 0 else "ahead")
+        return {"status": status, **plan, "latestVersion": target_ver, "releaseUrl": release_url}
+    if cmp == 0 and not force:
+        return {
+            "status": "up_to_date", **plan,
+            "message": f"Remote node '{spec.name}' is already running harness-mux {remote_ver}; pass --force to reinstall",
+        }
+    if cmp > 0 and not force:
+        raise UpgradeUsageError(
+            f"Refusing to downgrade remote node '{spec.name}' from {remote_ver} to {target_ver}; pass --force to downgrade"
+        )
+    if dry_run:
+        return {"status": "dry_run", **plan, "mode": mode, "target": target, "skipDeps": bool(skip_deps)}
 
     with tempfile.TemporaryDirectory(prefix="hmux-push-upgrade-") as tmp:
         tmp_dir = Path(tmp)
-        bundle_path: Path | None = None
-        bundle_sha: str | None = None
-        wheel_path: Path | None = None
-        wheel_sha: str | None = None
-        source_kind: str
-        release_url: str | None = None
-
-        local_checksum: dict[str, Any] = {"verified": True, "source": "github_sha256sums"}
-
         if from_file is not None:
-            source_kind = "local_file"
-            local_path = Path(from_file).expanduser().resolve()
-            if not local_path.is_file():
-                raise UpgradeError(f"Remote push --from-file requires a bundle archive file: {local_path}")
-            if local_path.name.lower().endswith(".whl"):
-                raise UpgradeUsageError("Remote push upgrade requires a bundle archive (.tar.gz or .zip), not a bare .whl")
-            staged_bundle = tmp_dir / local_path.name
-            shutil.copy2(local_path, staged_bundle)
-            ck = _verify_local_file_checksum(staged_bundle, expected_sha256, sums_dir=local_path.parent)
-            local_checksum = ck
-            extracted = safe_extract_archive(staged_bundle, tmp_dir / "inspect")
-            _, target_ver = _read_pyproject_identity(extracted)
-            if not check_only and not dry_run and not (extracted / "src" / "harness_mux" / "upgrade.py").is_file():
+            bundle_sha = local_checksum["sha256"]
+            bundle_path = _stage_artifact(local_path, tmp_dir, bundle_sha, target_ver)
+            extracted = safe_extract_archive(bundle_path, tmp_dir / "inspect")
+            if compare_versions(_read_pyproject_identity(extracted)[1], target_ver) != 0:
+                raise UpgradeError("Bundle version mismatch after extraction")
+            if not (extracted / "src" / "harness_mux" / "upgrade.py").is_file():
                 raise UpgradeError(
                     f"Remote push upgrade requires a harness-mux >= 0.8.1 bundle (got {target_ver}); "
                     "to install an older bundle on a remote node, run scripts/install.py on that node."
                 )
-            bundle_path = staged_bundle
-            bundle_sha = ck["sha256"]
-            sibling_whl = local_path.parent / f"harness_mux-{target_ver}-py3-none-any.whl"
-            sibling_sums = local_path.parent / "SHA256SUMS.txt"
-            if sibling_whl.is_file() and sibling_sums.is_file():
-                staged_whl = tmp_dir / sibling_whl.name
-                shutil.copy2(sibling_whl, staged_whl)
-                wck = _verify_local_file_checksum(staged_whl, None, require_verified=True, sums_dir=local_path.parent)
-                _, whl_ver = _read_wheel_identity(staged_whl)
+            if wheel_path is not None:
+                assert wheel_sha is not None
+                wheel_path = _stage_artifact(wheel_path, tmp_dir, wheel_sha, target_ver)
+        else:
+            selected = _select_release_assets(release, need_bundle=True, need_wheel=False)
+            # Also grab wheel if published so remote venv/wheel installations stay in sync.
+            try:
+                w_sel = _select_release_assets(release, need_bundle=False, need_wheel=True)
+                selected["wheel"] = w_sel["wheel"]
+            except UpgradeError:
+                pass
+            sums_text = download_bytes(selected["checksums"]["url"], timeout=timeout).decode("utf-8", errors="replace")
+            sums = parse_sha256sums(sums_text)
+
+            b_asset = selected["bundle"]
+            b_exp = sums.get(b_asset["name"])
+            if not b_exp:
+                raise UpgradeError(f"SHA256SUMS.txt missing entry for '{b_asset['name']}'")
+            bundle_path = tmp_dir / b_asset["name"]
+            bundle_sha = download_and_verify(b_asset["url"], b_exp, bundle_path, timeout=timeout)
+            local_checksum = {"verified": True, "source": "github_sha256sums", "sha256": bundle_sha}
+            extracted = safe_extract_archive(bundle_path, tmp_dir / "verify_bundle")
+            _, pkg_ver = _read_pyproject_identity(extracted)
+            if compare_versions(pkg_ver, target_ver) != 0:
+                raise UpgradeError(
+                    f"Bundle version mismatch: release tag is {target_ver}, bundle pyproject.toml has {pkg_ver}"
+                )
+            if not (extracted / "src" / "harness_mux" / "upgrade.py").is_file():
+                raise UpgradeError(
+                    f"Remote push upgrade requires a harness-mux >= 0.8.1 bundle (got {pkg_ver}); "
+                    "to install an older bundle on a remote node, run scripts/install.py on that node."
+                )
+
+            if "wheel" in selected:
+                w_asset = selected["wheel"]
+                w_exp = sums.get(w_asset["name"])
+                if not w_exp:
+                    raise UpgradeError(f"SHA256SUMS.txt missing entry for '{w_asset['name']}'")
+                wheel_path = tmp_dir / w_asset["name"]
+                wheel_sha = download_and_verify(w_asset["url"], w_exp, wheel_path, timeout=timeout)
+                _, whl_ver = _read_wheel_identity(wheel_path)
                 if compare_versions(whl_ver, target_ver) != 0:
                     raise UpgradeError(
-                        f"Sibling wheel version mismatch: bundle is {target_ver}, wheel metadata has {whl_ver}"
+                        f"Wheel version mismatch: release tag is {target_ver}, wheel metadata has {whl_ver}"
                     )
-                wheel_path = staged_whl
-                wheel_sha = wck["sha256"]
-        else:
-            source_kind = "github_release"
-            release = fetch_release_metadata(repo=repo, version=version, timeout=timeout)
-            target_ver = release["version"]
-            release_url = release.get("url")
-            if not check_only and not dry_run:
-                selected = _select_release_assets(release, need_bundle=True, need_wheel=False)
-                # Also grab wheel if published so remote venv/wheel installations stay in sync.
-                try:
-                    w_sel = _select_release_assets(release, need_bundle=False, need_wheel=True)
-                    selected["wheel"] = w_sel["wheel"]
-                except UpgradeError:
-                    pass
-                sums_text = download_bytes(selected["checksums"]["url"], timeout=timeout).decode("utf-8", errors="replace")
-                sums = parse_sha256sums(sums_text)
-
-                b_asset = selected["bundle"]
-                b_exp = sums.get(b_asset["name"])
-                if not b_exp:
-                    raise UpgradeError(f"SHA256SUMS.txt missing entry for '{b_asset['name']}'")
-                bundle_path = tmp_dir / b_asset["name"]
-                bundle_sha = download_and_verify(b_asset["url"], b_exp, bundle_path, timeout=timeout)
-                local_checksum = {"verified": True, "source": "github_sha256sums", "sha256": bundle_sha}
-                extracted = safe_extract_archive(bundle_path, tmp_dir / "verify_bundle")
-                _, pkg_ver = _read_pyproject_identity(extracted)
-                if compare_versions(pkg_ver, target_ver) != 0:
-                    raise UpgradeError(
-                        f"Bundle version mismatch: release tag is {target_ver}, bundle pyproject.toml has {pkg_ver}"
-                    )
-                if not (extracted / "src" / "harness_mux" / "upgrade.py").is_file():
-                    raise UpgradeError(
-                        f"Remote push upgrade requires a harness-mux >= 0.8.1 bundle (got {pkg_ver}); "
-                        "to install an older bundle on a remote node, run scripts/install.py on that node."
-                    )
-
-                if "wheel" in selected:
-                    w_asset = selected["wheel"]
-                    w_exp = sums.get(w_asset["name"])
-                    if not w_exp:
-                        raise UpgradeError(f"SHA256SUMS.txt missing entry for '{w_asset['name']}'")
-                    wheel_path = tmp_dir / w_asset["name"]
-                    wheel_sha = download_and_verify(w_asset["url"], w_exp, wheel_path, timeout=timeout)
-                    _, whl_ver = _read_wheel_identity(wheel_path)
-                    if compare_versions(whl_ver, target_ver) != 0:
-                        raise UpgradeError(
-                            f"Wheel version mismatch: release tag is {target_ver}, wheel metadata has {whl_ver}"
-                        )
-
-        _, target_tag = normalize_version(target_ver)
-        cmp = compare_versions(remote_ver, target_ver)
-
-        if check_only:
-            status = "update_available" if cmp < 0 else ("up_to_date" if cmp == 0 else "ahead")
-            return {
-                "status": status,
-                "node": spec.name,
-                "remoteNodeId": remote_node_id,
-                "remoteOs": remote_os,
-                "source": source_kind,
-                "currentVersion": remote_ver,
-                "latestVersion": target_ver,
-                "targetVersion": target_ver,
-                "tag": target_tag,
-                "releaseUrl": release_url,
-            }
-
-        if cmp == 0 and not force:
-            return {
-                "status": "up_to_date",
-                "node": spec.name,
-                "remoteNodeId": remote_node_id,
-                "remoteOs": remote_os,
-                "currentVersion": remote_ver,
-                "targetVersion": target_ver,
-                "tag": target_tag,
-                "message": f"Remote node '{spec.name}' is already running harness-mux {remote_ver}; pass --force to reinstall",
-            }
-        if cmp > 0 and not force:
-            raise UpgradeUsageError(
-                f"Refusing to downgrade remote node '{spec.name}' from {remote_ver} to {target_ver}; pass --force to downgrade"
-            )
-
-        if dry_run:
-            return {
-                "status": "dry_run",
-                "node": spec.name,
-                "remoteNodeId": remote_node_id,
-                "remoteOs": remote_os,
-                "source": source_kind,
-                "currentVersion": remote_ver,
-                "targetVersion": target_ver,
-                "tag": target_tag,
-                "mode": mode,
-                "target": target,
-                "skipDeps": bool(skip_deps),
-            }
 
         assert bundle_path is not None and bundle_sha is not None
         remote_cmd, extra_shims = _infer_remote_python_command(spec, remote_os)
@@ -1722,6 +1826,8 @@ async def run_remote_push_upgrade(
             "homeOverrides": home_overrides,
             "extraShimPaths": extra_shims,
         }
+        if major >= 1 and accept_breaking:
+            wire_payload["acceptBreaking"] = True
         if wheel_path is not None and wheel_sha is not None:
             wire_payload["wheel"] = {
                 "name": wheel_path.name,
@@ -1860,6 +1966,7 @@ def add_upgrade_arguments(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--python", help="Explicit Python interpreter for install.py")
     subparser.add_argument("--skip-deps", action="store_true", help="Skip pip dependency installation (offline/tests)")
     subparser.add_argument("--force", action="store_true", help="Allow reinstalling same version or downgrading")
+    subparser.add_argument("--accept-breaking", action="store_true", help="Confirm a major version upgrade")
     subparser.add_argument("--dry-run", action="store_true", help="Preview upgrade plan without modifying files")
     subparser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Network/SSH timeout in seconds")
     subparser.add_argument("--format", choices=("json", "text"), default="json")
@@ -1889,6 +1996,7 @@ def main(argv: list[str] | None = None, *, home_override: str | None = None) -> 
             python_exe=args.python,
             skip_deps=args.skip_deps,
             force=args.force,
+            accept_breaking=args.accept_breaking,
             dry_run=args.dry_run,
             timeout=args.timeout,
             home_overrides=home_overrides,

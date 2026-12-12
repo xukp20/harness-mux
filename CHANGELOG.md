@@ -4,6 +4,10 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.10.3] - 2026-12-12
+
+- Local and remote major upgrades now require `--accept-breaking`, even with `--force`. Run `hmux upgrade --check` or `--dry-run` locally to review legacy configuration, `CPR_*` variable names, `cpr` launchers and pending external receipts before upgrading.
+
 ## [0.10.2] - 2026-12-12
 
 - `hmux ui` batches repeated navigation keys and redraws lines without clearing the screen. Added page, first-row and last-row shortcuts.

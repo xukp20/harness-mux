@@ -1925,6 +1925,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                     python_exe=args.python,
                     skip_deps=args.skip_deps,
                     force=args.force,
+                    accept_breaking=args.accept_breaking,
                     dry_run=args.dry_run,
                     timeout=args.timeout,
                 )
@@ -1939,6 +1940,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             python_exe=args.python,
             skip_deps=args.skip_deps,
             force=args.force,
+            accept_breaking=args.accept_breaking,
             dry_run=args.dry_run,
             timeout=args.timeout,
             home_overrides={"codex": Path(args.home)} if args.home else None,

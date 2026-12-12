@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -149,8 +150,8 @@ class TestSafeExtraction:
 
 class TestOfflineAndGitHubUpgrade:
     def test_offline_bundle_check_dry_run_apply_and_backup(self, tmp_path, monkeypatch):
-        src = _make_fake_bundle_source(tmp_path / "build", version="9.9.9")
-        bundle = tmp_path / "harness-mux-v9.9.9-bundle.tar.gz"
+        src = _make_fake_bundle_source(tmp_path / "build", version="0.10.9")
+        bundle = tmp_path / "harness-mux-v0.10.9-bundle.tar.gz"
         digest = _pack_tar_gz(src, bundle)
         (tmp_path / "SHA256SUMS.txt").write_text(f"{digest}  {bundle.name}\n", encoding="utf-8")
 
@@ -172,7 +173,7 @@ class TestOfflineAndGitHubUpgrade:
         # 1. --check
         chk = upg.run_local_upgrade(check_only=True, from_file=bundle, home_overrides=homes)
         assert chk["status"] == "update_available"
-        assert chk["targetVersion"] == "9.9.9"
+        assert chk["targetVersion"] == "0.10.9"
         assert chk["checksum"]["verified"] is True
         assert chk["detectedInstallation"]["toolSourcesTargets"] == ["codex", "gemini"]
 
@@ -186,7 +187,7 @@ class TestOfflineAndGitHubUpgrade:
         # 3. Apply upgrade
         res = upg.run_local_upgrade(from_file=bundle, skip_deps=True, home_overrides=homes)
         assert res["status"] == "upgraded"
-        assert res["newVersion"] == "9.9.9"
+        assert res["newVersion"] == "0.10.9"
         assert res["mode"] == "tool-sources"
         installed = res["toolSources"]["installed"]
         assert len(installed) == 2
@@ -194,7 +195,7 @@ class TestOfflineAndGitHubUpgrade:
             assert item["backup"] is not None
             assert Path(item["backup"]).is_dir()
             meta = json.loads((Path(item["path"]) / "BUILD_META.json").read_text(encoding="utf-8"))
-            assert meta["version"] == "9.9.9"
+            assert meta["version"] == "0.10.9"
         # Uninstalled homes were not created!
         assert not (homes["claude"] / "tool-sources" / "harness-mux").exists()
         assert not (homes["pi"] / "tool-sources" / "harness-mux").exists()
@@ -232,19 +233,19 @@ class TestOfflineAndGitHubUpgrade:
             upg.run_local_upgrade(from_file=same_src, expected_sha256="a" * 64, home_overrides=homes, skip_deps=True)
 
     def test_github_release_both_mode_verifies_sha256_and_upgrades_both(self, tmp_path, monkeypatch):
-        src = _make_fake_bundle_source(tmp_path / "build", version="9.9.9")
-        bundle = tmp_path / "harness-mux-v9.9.9-bundle.tar.gz"
+        src = _make_fake_bundle_source(tmp_path / "build", version="0.10.9")
+        bundle = tmp_path / "harness-mux-v0.10.9-bundle.tar.gz"
         b_sha = _pack_tar_gz(src, bundle)
-        wheel = tmp_path / "harness_mux-9.9.9-py3-none-any.whl"
-        w_sha = _make_fake_wheel(wheel, version="9.9.9")
+        wheel = tmp_path / "harness_mux-0.10.9-py3-none-any.whl"
+        w_sha = _make_fake_wheel(wheel, version="0.10.9")
         sums_bytes = f"{b_sha}  {bundle.name}\n{w_sha}  {wheel.name}\n".encode("utf-8")
 
         fake_release = {
             "repo": "xukp20/harness-mux",
-            "tag": "v9.9.9",
-            "version": "9.9.9",
-            "name": "v9.9.9",
-            "url": "https://github.com/xukp20/harness-mux/releases/tag/v9.9.9",
+            "tag": "v0.10.9",
+            "version": "0.10.9",
+            "name": "v0.10.9",
+            "url": "https://github.com/xukp20/harness-mux/releases/tag/v0.10.9",
             "publishedAt": "2026-12-09T00:00:00Z",
             "prerelease": False,
             "assets": {
@@ -296,7 +297,7 @@ class TestOfflineAndGitHubUpgrade:
         assert res["verifiedSha256"][bundle.name] == b_sha
         assert res["verifiedSha256"][wheel.name] == w_sha
         assert len(res["toolSources"]["installed"]) == 2
-        assert wheel_calls == [(wheel.name, "/fake/venv/bin/python", "9.9.9", True, False)]
+        assert wheel_calls == [(wheel.name, "/fake/venv/bin/python", "0.10.9", True, False)]
 
     def test_run_py_fast_path_skips_psutil_import(self, tmp_path):
         """Windows DLL-lock guard: `scripts/run.py upgrade` must not import psutil."""
@@ -350,12 +351,13 @@ class TestRemotePushUpgrade:
                     return fake_proc
 
                 monkeypatch.setattr(upg.subprocess, "run", _fake_run)
-                pushed = await upg.run_remote_push_upgrade(spec, from_file=bundle, skip_deps=True)
+                pushed = await upg.run_remote_push_upgrade(spec, from_file=bundle, skip_deps=True, accept_breaking=True)
                 assert pushed["status"] == "upgraded"
                 assert pushed["node"] == "mac-local"
                 assert pushed["bundleSha256"] == b_sha
                 assert captured["wire"]["bundle"]["sha256"] == b_sha
                 assert captured["wire"]["skipDeps"] is True
+                assert captured["wire"]["acceptBreaking"] is True
 
         asyncio.run(_run())
 
@@ -547,7 +549,7 @@ class TestAuditRegressions:
         async def _check_mismatch():
             with patch("harness_mux.rpc.SshTransport.call", new=AsyncMock(return_value=fake_ping)):
                 with pytest.raises(upg.UpgradeError, match="Bundle version mismatch"):
-                    await upg.run_remote_push_upgrade(spec)
+                    await upg.run_remote_push_upgrade(spec, accept_breaking=True)
 
         asyncio.run(_check_mismatch())
 
@@ -564,7 +566,7 @@ class TestAuditRegressions:
         async def _check_timeout():
             with patch("harness_mux.rpc.SshTransport.call", new=AsyncMock(return_value=fake_ping)):
                 with pytest.raises(upg.UpgradeError, match="outcome is unknown"):
-                    await upg.run_remote_push_upgrade(spec, from_file=good_bundle)
+                    await upg.run_remote_push_upgrade(spec, from_file=good_bundle, accept_breaking=True)
 
         asyncio.run(_check_timeout())
 
@@ -642,7 +644,7 @@ class TestAuditRegressions:
 
         async def _check_unverified():
             with patch("harness_mux.rpc.SshTransport.call", new=AsyncMock(return_value=fake_ping)):
-                res = await upg.run_remote_push_upgrade(spec, from_file=new_bundle, skip_deps=True)
+                res = await upg.run_remote_push_upgrade(spec, from_file=new_bundle, skip_deps=True, accept_breaking=True)
                 assert res["checksum"]["verified"] is False
                 assert res["transferSha256"]["bundle"] == res["bundleSha256"]
                 assert any("without external SHA-256 verification" in n for n in res["notes"])
@@ -698,3 +700,264 @@ class TestAuditRegressions:
         assert (claude_home / "skills" / "hmux-sessions" / "SKILL.md").is_file()
         assert not (codex_home / "skills" / "codex-provider-external").exists()
         assert not (claude_home / "skills" / "codex-provider-tasks").exists()
+
+
+@pytest.fixture
+def upgrade_env(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith(("HMUX_", "CPR_")):
+            monkeypatch.delenv(key)
+    for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "XDG_STATE_HOME", "LOCALAPPDATA", "PATH"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(upg, "_detect_shim_wheel_python", lambda extra_shim_paths=None: (None, None))
+    monkeypatch.setattr(upg, "_probe_wheel_python", lambda py: (False, None))
+    dest = tmp_path / "codex/tool-sources/harness-mux"
+    dest.mkdir(parents=True)
+    (dest / "BUILD_META.json").write_text('{"version":"0.10.2"}', encoding="utf-8")
+    return dest
+
+
+def _source(tmp_path, version="1.0.0"):
+    src = tmp_path / "offline source"
+    (src / "scripts").mkdir(parents=True)
+    (src / "scripts/install.py").touch()
+    (src / "pyproject.toml").write_text(f'[project]\nname="harness-mux"\nversion="{version}"\n', encoding="utf-8")
+    return src
+
+
+class TestBreakingUpgrade:
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("accept", [False, True])
+    def test_force_and_accept_are_independent(self, upgrade_env, tmp_path, monkeypatch, force, accept):
+        src = _source(tmp_path, "v1.0.0rc1")
+        kwargs = dict(from_file=src, mode="tool-sources", target="codex", force=force, accept_breaking=accept)
+        with patch.object(upg.subprocess, "run", return_value=MagicMock(returncode=0, stdout="{}")) as run:
+            if not accept:
+                with pytest.raises(upg.UpgradeUsageError, match="--accept-breaking"):
+                    upg.run_local_upgrade(**kwargs)
+                run.assert_not_called()
+            else:
+                assert upg.run_local_upgrade(**kwargs)["status"] == "upgraded"
+                assert "--accept-breaking" in run.call_args.args[0]
+            run.reset_mock()
+            monkeypatch.setattr(upg, "__version__", "1.0.0rc1")
+            (upgrade_env / "BUILD_META.json").write_text('{"version":"1.0.0rc1"}', encoding="utf-8")
+            assert upg.run_local_upgrade(**kwargs)["status"] == ("upgraded" if force else "up_to_date")
+            assert run.call_count == int(force)
+            (upgrade_env / "BUILD_META.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+            if force:
+                assert upg.run_local_upgrade(**kwargs)["status"] == "upgraded"
+            else:
+                with pytest.raises(upg.UpgradeUsageError, match="--force"):
+                    upg.run_local_upgrade(**kwargs)
+
+    @pytest.mark.parametrize("accept", [False, True])
+    def test_same_major_installer(self, upgrade_env, tmp_path, accept):
+        with patch.object(upg.subprocess, "run", return_value=MagicMock(returncode=0, stdout="{}")) as run:
+            result = upg.run_local_upgrade(from_file=_source(tmp_path, "0.10.3"), target="codex",
+                                           mode="tool-sources", accept_breaking=accept)
+        assert result["status"] == "upgraded"
+        assert "--accept-breaking" not in run.call_args.args[0]
+
+    @pytest.mark.parametrize("main, prefix", [(cli_main, ["upgrade"]), (upg.main, [])])
+    def test_local_entry_points(self, upgrade_env, tmp_path, main, prefix, capsys):
+        argv = [*prefix, "--from-file", str(_source(tmp_path)), "--mode", "tool-sources", "--target", "codex"]
+        assert main(argv) == 2
+        assert "--accept-breaking" in json.loads(capsys.readouterr().err)["error"]
+        for flag in ("--dry-run", "--check"):
+            assert main([*argv, flag, "--accept-breaking"]) == 0
+            assert json.loads(capsys.readouterr().out)["breaking"]["accepted"] is True
+
+    def test_empty_findings_block_before_download_or_install(self, upgrade_env, monkeypatch):
+        release = {"repo": "example/hmux", "version": "1.0.0", "tag": "v1.0.0", "assets": {}}
+        monkeypatch.setattr(upg, "fetch_release_metadata", lambda **kw: release)
+        kwargs = dict(repo=release["repo"], mode="both", target="codex", skip_deps=True, force=True)
+        with patch.object(upg, "download_bytes") as sums, patch.object(upg, "download_and_verify") as download, \
+                patch.object(upg, "_run_tool_sources_install") as install, patch.object(upg, "_run_wheel_upgrade") as pip:
+            chk = upg.run_local_upgrade(check_only=True, **kwargs)
+            assert chk["breaking"] == {
+                "required": True, "accepted": False, "findings": [], "inFlightExternalReceipts": 0,
+                "targets": {"launcher": upg.__version__, "tool-sources:codex": "0.10.2"},
+            }
+            with pytest.raises(upg.UpgradeUsageError) as error:
+                upg.run_local_upgrade(**kwargs)
+            assert ("hmux upgrade --version 1.0.0 --repo example/hmux --mode both --target codex "
+                    "--skip-deps --force --accept-breaking") in str(error.value)
+            for mock in (sums, download, install, pip):
+                mock.assert_not_called()
+
+    def test_local_findings_read_only(self, upgrade_env, tmp_path, monkeypatch):
+        monkeypatch.setenv("CPR_SECRET", "never-echo-this")
+        (tmp_path / "cpr").mkdir()
+        (tmp_path / "cpr/config.json").write_text("{}", encoding="utf-8")
+        (tmp_path / "hmux").mkdir()
+        (tmp_path / "hmux/config.json").write_text(json.dumps({
+            "nodes": {"mac": {"remoteCpr": "never-echo-this"}}, "stateDir": str(tmp_path / "state"),
+        }), encoding="utf-8")
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/cpr").write_text("#!/bin/sh", encoding="utf-8")
+        if os.name != "nt":
+            (tmp_path / ".local/bin").mkdir(parents=True)
+            (tmp_path / ".local/bin/cpr").symlink_to(tmp_path / "bin/cpr")
+        receipts = tmp_path / "state/receipts"
+        receipts.mkdir(parents=True)
+        for i, (state, external) in enumerate([("pending", True), ("uncertain", True), ("succeeded", True),
+                                               ("failed", True), ("pending", False), ("uncertain", None)]):
+            record = {"state": state}
+            if external is not None:
+                record["external"] = external
+            (receipts / f"{i}.json").write_text(json.dumps(record), encoding="utf-8")
+        src = _source(tmp_path)
+        kwargs = dict(from_file=src, target="codex", mode="tool-sources")
+        before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+        for option in ("check_only", "dry_run"):
+            result = upg.run_local_upgrade(**kwargs, **{option: True})
+            report = result["breaking"]
+            assert report["required"] and not report["accepted"]
+            assert report["inFlightExternalReceipts"] == 2
+            assert "never-echo-this" not in json.dumps(result)
+            assert "CPR_SECRET" in report["findings"]
+            assert "nodes.mac.remoteCpr" in report["findings"]
+            assert "cpr script" in report["findings"]
+            if os.name != "nt":
+                assert "cpr symlink" in report["findings"]
+            assert "without external attribution" in str(result["notes"])
+        with pytest.raises(upg.UpgradeUsageError) as error:
+            upg.run_local_upgrade(**kwargs)
+        for phrase in ("cpr/config.json", "remoteCpr", "CPR_SECRET", "--external receipts: 2", "--accept-breaking"):
+            assert phrase in str(error.value)
+        assert "never-echo-this" not in str(error.value)
+        assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
+
+    @pytest.mark.parametrize("ext", [".tar.gz", ".zip", ".whl"])
+    def test_offline_version_comes_from_metadata_before_staging(self, upgrade_env, tmp_path, ext):
+        artifact = tmp_path / ("harness_mux-0.10.3" + ext)
+        if ext == ".whl":
+            _make_fake_wheel(artifact, version="1.0.0rc1")
+        else:
+            (_pack_zip if ext == ".zip" else _pack_tar_gz)(_source(tmp_path, "1.0.0rc1"), artifact)
+        with patch.object(upg, "safe_extract_archive") as extract, patch.object(upg.tempfile, "TemporaryDirectory") as tmp:
+            with pytest.raises(upg.UpgradeUsageError, match="1.0.0rc1"):
+                upg.run_local_upgrade(from_file=artifact, target="codex")
+            assert upg.run_local_upgrade(from_file=artifact, check_only=True)["breaking"]["required"]
+            extract.assert_not_called()
+            tmp.assert_not_called()
+
+    def test_mismatched_sibling_metadata(self, upgrade_env, tmp_path):
+        bundle = tmp_path / "bundle.zip"
+        wheel = tmp_path / "harness_mux-0.10.3-py3-none-any.whl"
+        b_sha = _pack_zip(_source(tmp_path, "0.10.3"), bundle)
+        w_sha = _make_fake_wheel(wheel, "1.0.0")
+        (tmp_path / "SHA256SUMS.txt").write_text(f"{b_sha}  {bundle.name}\n{w_sha}  {wheel.name}\n", encoding="utf-8")
+        with pytest.raises(upg.UpgradeError, match="Sibling wheel version mismatch"):
+            upg.run_local_upgrade(from_file=bundle, mode="both")
+
+    def test_wheel_without_path_shim_and_pip_flags(self, upgrade_env, tmp_path, monkeypatch):
+        monkeypatch.setattr(upg, "__version__", "1.0.0")
+        wheel = tmp_path / "harness_mux-1.0.0-py3-none-any.whl"
+        _make_fake_wheel(wheel, "1.0.0")
+        with patch.object(upg, "_probe_wheel_python", return_value=(True, "0.10.2")), \
+                patch.object(upg, "_run_wheel_upgrade") as pip:
+            with pytest.raises(upg.UpgradeUsageError, match="wheel"):
+                upg.run_local_upgrade(from_file=wheel)
+            pip.assert_not_called()
+            upg.run_local_upgrade(from_file=wheel, accept_breaking=True)
+            assert "accept_breaking" not in pip.call_args.kwargs
+            assert pip.call_args.kwargs["force"] is False
+
+    def test_selected_targets_and_unknown_versions(self, upgrade_env, tmp_path, monkeypatch):
+        monkeypatch.setattr(upg, "__version__", "1.0.0")
+        monkeypatch.setattr(upg, "_detect_shim_wheel_python", lambda **kw: ("hmux", "/venv/python"))
+        monkeypatch.setattr(upg, "_probe_wheel_python", lambda py: (True, None))
+        kwargs = dict(from_file=_source(tmp_path, "1.0.1"), dry_run=True, target="codex")
+
+        def affected(mode):
+            return upg.run_local_upgrade(**kwargs, mode=mode)["breaking"]["targets"]
+
+        assert affected("both") == {"tool-sources:codex": "0.10.2", "wheel": None}
+        assert affected("wheel") == {"wheel": None}
+        meta = upgrade_env / "BUILD_META.json"
+        meta.write_text("invalid", encoding="utf-8")
+        assert affected("tool-sources") == {"tool-sources:codex": None}
+        meta.unlink()
+        assert not affected("tool-sources")
+        upgrade_env.rmdir()
+        assert not affected("tool-sources")
+
+
+class TestRemoteBreakingUpgrade:
+    @pytest.mark.parametrize("remote_version", ["v0.10.3", None, "invalid"])
+    async def test_ping_only_before_confirmation(self, remote_version):
+        spec = NodeSpec(name="mac", target="mac")
+        release = {"version": "1.0.0rc1"}
+        with patch("harness_mux.rpc.SshTransport.call", return_value={"version": remote_version}) as ping, \
+                patch.object(upg, "fetch_release_metadata", return_value=release), \
+                patch.object(upg, "download_bytes") as sums, patch.object(upg, "download_and_verify") as download, \
+                patch.object(upg.subprocess, "run") as ssh, patch.object(upg, "_local_findings") as scan:
+            for flag in ("check_only", "dry_run"):
+                plan = await upg.run_remote_push_upgrade(spec, **{flag: True})
+                assert plan["breaking"]["required"]
+                assert plan["breaking"]["inFlightExternalReceipts"] is None
+                assert "Check configuration" in str(plan["notes"])
+            with pytest.raises(upg.UpgradeUsageError, match="hmux --node mac upgrade --version 1.0.0rc1 --force --accept-breaking"):
+                await upg.run_remote_push_upgrade(spec, force=True)
+            assert ping.await_count == 3
+            assert all(call.args == ("ping", {}) for call in ping.await_args_list)
+            for mock in (sums, download, ssh, scan):
+                mock.assert_not_called()
+
+    @pytest.mark.parametrize("command", ["cpr", ["/old/bin/cpr"], r"C:\old\cpr.exe", None])
+    async def test_legacy_launcher_cannot_push_even_with_confirmation(self, command):
+        from harness_mux.rpc import RemoteRpcError
+
+        spec = NodeSpec(name="legacy", target="legacy", remote_command=command,
+                        remote_os="windows" if command == r"C:\old\cpr.exe" else "posix")
+
+        async def ping(transport, op, args, **kwargs):
+            assert op == "ping"
+            if command is None:
+                assert transport.spec.remote_command == "hmux"
+                raise RemoteRpcError("hmux: command not found")
+            return {"version": "0.10.3"}
+
+        with patch("harness_mux.rpc.SshTransport.call", ping), \
+                patch.object(upg, "fetch_release_metadata", return_value={"version": "1.0.0"}), \
+                patch.object(upg, "download_and_verify") as download, patch.object(upg.subprocess, "run") as ssh:
+            with pytest.raises(upg.UpgradeUsageError, match="upgrade locally"):
+                await upg.run_remote_push_upgrade(spec, accept_breaking=True)
+            download.assert_not_called()
+            ssh.assert_not_called()
+
+    @pytest.mark.parametrize("version", ["0.10.9", "1.0.0"])
+    def test_cli_to_bundle_bootstrap(self, tmp_path, version, capsys):
+        src = _source(tmp_path, version)
+        package = src / "src/harness_mux"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "upgrade.py").write_text(
+            "def run_local_upgrade(**kwargs):\n"
+            "    return {'received': kwargs.get('accept_breaking'), 'force': kwargs['force']}\n",
+            encoding="utf-8",
+        )
+        bundle = tmp_path / "bundle.zip"
+        _pack_zip(src, bundle)
+        spec = NodeSpec(name="mac", target="mac", ssh_multiplex=False)
+        run = subprocess.run
+
+        def local_bootstrap(argv, **kwargs):
+            return run([sys.executable, "-I", "-B", "-c", upg._REMOTE_BOOTSTRAP_PY], **kwargs)
+
+        with patch("harness_mux.cli.NodeRegistry.load") as load, \
+                patch("harness_mux.rpc.SshTransport.call", return_value={"version": "0.10.2"}), \
+                patch.object(upg.subprocess, "run", side_effect=local_bootstrap) as ssh:
+            load.return_value.resolve_layer1.return_value = spec
+            args = ["--node", "mac", "upgrade", "--from-file", str(bundle)]
+            if version == "1.0.0":
+                assert cli_main(args) == 2
+                assert "--accept-breaking" in capsys.readouterr().err
+                ssh.assert_not_called()
+            assert cli_main([*args, "--accept-breaking"]) == 0
+            assert json.loads(capsys.readouterr().out)["remote"] == {
+                "received": True if version == "1.0.0" else None, "force": False,
+            }

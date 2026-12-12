@@ -4,6 +4,10 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.10.3] - 2026-12-12
+
+- 本机与远端跨主版本升级须显式传入 `--accept-breaking`，`--force` 不能替代确认。升级前可在目标机运行 `hmux upgrade --check` 或 `--dry-run`，检查旧配置、`CPR_*` 变量名、`cpr` 入口和未决外部回执。
+
 ## [0.10.2] - 2026-12-12
 
 - `hmux ui` 合并连续导航按键，逐行覆盖画面，减少长按后的延迟与清屏闪烁。新增翻页和首尾跳转快捷键。
