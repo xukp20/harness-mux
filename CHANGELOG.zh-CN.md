@@ -4,6 +4,11 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.10.2] - 2026-12-12
+
+- `hmux ui` 合并连续导航按键，逐行覆盖画面，减少长按后的延迟与清屏闪烁。新增翻页和首尾跳转快捷键。
+- 交互式 `ui` 默认隐藏 `notLoaded` 会话，可按状态、Harness、节点和关键词实时筛选缓存。`snapshot` 与 `ui` 均支持 `--state all|loaded|active`，快照和管道输出仍默认保留全部状态。
+
 ## [0.10.1] - 2026-12-12
 
 - 修复 POSIX 上只读端点发现（`snapshot`、`ui`、`search`、`queue`）误拒官方 Codex `app-server-control.sock` 符号链接的问题：当控制目录与解析后的目标守护目录均归当前用户私有（`0700`）且目标为当前用户的 Unix Socket 时允许接入，仍拒绝任何非私有目录或非 Socket 目标。

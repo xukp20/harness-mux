@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from contextlib import aclosing, contextmanager, suppress
+from dataclasses import dataclass
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import unicodedata
@@ -19,12 +22,17 @@ from .snapshot_watch import clean
 from .state import key
 
 
+STATES = ("all", "loaded", "active")
+
+
 def add_parser(commands):
     for name, help_text in (("snapshot", "Read existing sessions and bus metadata"),
                             ("ui", "Browse sessions without consuming them")):
         parser = commands.add_parser(name, help=help_text)
         parser.add_argument("--harness", default="all")
         parser.add_argument("--provider")
+        parser.add_argument("--state", choices=STATES, default=None,
+                            help="Filter sessions (default: loaded for interactive ui, all otherwise)")
         parser.add_argument("--limit", type=int, default=50)
         parser.add_argument("--timeout", type=float, default=4)
         if name == "snapshot":
@@ -47,9 +55,86 @@ def fit(text, width):
     return "".join(result)
 
 
+def _address(frame, row):
+    return f"{frame['routeNode']}:{row['harness']}:{row['sessionId']}"
+
+
 def _rows(frames):
-    return {f"{frame['routeNode']}:{row['harness']}:{row['sessionId']}": row
-            for frame in frames for row in frame.get("sessions", [])}
+    return {_address(frame, row): row for frame in frames for row in frame.get("sessions", [])}
+
+
+def _status(frame, row):
+    status = row.get("attention") or row.get("turnStatus") or row.get("nativeStatus") or "unknown"
+    return status + (" (stale)" if row["harness"] in frame.get("failedSources", []) else "")
+
+
+def _matches_state(row, state):
+    if state == "loaded":
+        return "notLoaded" not in (row.get("nativeStatus"), row.get("turnStatus"))
+    if state == "active":
+        running = ("inProgress", "running", "active")
+        return (row.get("attention") in ("approval", "needs_input")
+                or row.get("turnStatus") in running or row.get("nativeStatus") in running)
+    return True
+
+
+def _cycle(current, choices):
+    return choices[(choices.index(current) + 1) % len(choices)] if current in choices else "all"
+
+
+@dataclass
+class Filters:
+    state: str
+    harness: str = "all"
+    node: str = "all"
+    query: str = ""
+    editing: bool = False
+
+    def apply(self, frames):
+        return [self.filter_frame(frame) for frame in frames if self.node in ("all", frame["routeNode"])]
+
+    def filter_frame(self, frame):
+        if "sessions" not in frame or (self.state == self.harness == "all" and not self.query):
+            return frame
+        needle = self.query.casefold()
+        sessions = []
+        for row in frame["sessions"]:
+            if self.harness not in ("all", row["harness"]) or not _matches_state(row, self.state):
+                continue
+            if needle and not any(needle in value.casefold() for value in (
+                    _address(frame, row), row.get("provider") or "", _status(frame, row))):
+                continue
+            sessions.append(row)
+        return dict(frame, sessions=sessions)
+
+    def handle(self, char, frames, routes, default):
+        if self.editing:
+            if char in ("\r", "\n", "\x1b"):
+                self.editing = False
+                if char == "\x1b":
+                    self.query = ""
+            elif char in ("\b", "\x7f"):
+                self.query = self.query[:-1]
+            elif len(char) == 1 and char.isprintable():
+                self.query += char
+        elif char == "/":
+            self.editing = True
+        elif char == "f":
+            self.state = _cycle(self.state, STATES)
+        elif char == "h":
+            names = {row["harness"] for frame in frames for row in frame.get("sessions", [])}
+            self.harness = _cycle(self.harness, ["all", *sorted(names)])
+        elif char == "n":
+            self.node = _cycle(self.node, ["all", *routes])
+        elif char == "x":
+            self.state, self.harness, self.node, self.query = default, "all", "all", ""
+        else:
+            return False
+        return True
+
+    def label(self, hidden):
+        query = f"/{self.query}{'_' if self.editing else ''}  " if self.query or self.editing else ""
+        return f"{query}filter: state={self.state} ({hidden} hidden)  harness={self.harness}  node={self.node}"
 
 
 def _select(rows, session, name):
@@ -78,9 +163,11 @@ def _wrap(value, width):
         text = text[len(line):]
 
 
-def render(frames, *, width=100, height=None, selected=None, details=()):
+def render(frames, *, width=100, height=None, selected=None, details=(), filters=None, hidden=0):
     lines = []
     focus = 0
+    if hidden and not any(frame.get("sessions") for frame in frames):
+        lines.append(f"  (0 matching; {hidden} hidden — f cycles state, x resets filters)")
     for frame in frames:
         route = frame["routeNode"]
         health = frame["health"]
@@ -92,9 +179,7 @@ def render(frames, *, width=100, height=None, selected=None, details=()):
         for addr, row in _rows([frame]).items():
             if addr == selected:
                 focus = len(lines)
-            state = row.get("attention") or row.get("turnStatus") or row.get("nativeStatus") or "unknown"
-            if row["harness"] in frame.get("failedSources", []):
-                state += " (stale)"
+            state = _status(frame, row)
             lines.append(f"{'>' if addr == selected else ' '} {state:<14} {addr}  {row.get('provider') or '-'}")
         for field in snapshot.BUS_FIELDS:
             items = frame.get(field, [])
@@ -102,9 +187,11 @@ def render(frames, *, width=100, height=None, selected=None, details=()):
                 labels = [v if isinstance(v, str) else f"{v.get('agent')}({v.get('status')})" for v in items]
                 lines.append(f"  {field}  {', '.join(labels)}")
     if height:
-        footer = ["↑↓ move  Enter expand  Esc close  c copy  o locate  q quit"]
+        footer = [filters.label(hidden)] if filters else []
+        footer.append("Enter keep  Esc clear  Backspace delete" if filters and filters.editing else
+                      "↑↓/jk move  PgUp/Dn  f state  h harness  n node  / filter  x reset  Enter expand  c copy  q quit")
         extra = [line for value in details for line in _wrap(value, width)][-max(1, height // 3):]
-        count = max(1, height - len(extra) - 1)
+        count = max(1, height - len(extra) - len(footer))
         start = max(0, min(focus - count // 2, len(lines) - count))
         lines = (lines[start:start + count] + extra + footer)[:height]
     return "\n".join(fit(line, width) for line in lines)
@@ -209,63 +296,157 @@ def _terminal():
         print("\033[?25h\033[?1049l", end="", flush=True)
 
 
-def _key():
+_WINDOWS_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}
+_ANSI_KEYS = {"A": "up", "B": "down", "H": "home", "F": "end",
+              "1~": "home", "4~": "end", "5~": "pgup", "6~": "pgdn"}
+# CSI and SS3 consist of parameters, intermediates, then one final byte.
+_SEQUENCE = re.compile(r"\x1b(?:\[|O)([0-?]*[ -/]*)([@-~]|\Z)")
+
+
+def _keys(pending=None):
+    """Drain one batch, retaining split UTF-8 and terminal sequences between reads."""
+    keys = []
     if os.name == "nt":
         import msvcrt
-        if not msvcrt.kbhit():
-            return ""
-        char = msvcrt.getwch()
-        if char in ("\0", "\xe0"):
-            return {"H": "up", "P": "down"}.get(msvcrt.getwch(), "")
-        return char
+        while msvcrt.kbhit():
+            char = msvcrt.getwch()
+            if char in ("\0", "\xe0"):
+                char = _WINDOWS_KEYS.get(msvcrt.getwch())
+            if char:
+                keys.append(char)
+        return keys
+
     import select
     fd = sys.stdin.fileno()
-    if not select.select([fd], [], [], 0)[0]:
-        return ""
-    value = os.read(fd, 1)
-    if value == b"\x1b" and select.select([fd], [], [], .015)[0]:
-        return {b"[A": "up", b"[B": "down"}.get(os.read(fd, 2), "")
-    return value.decode("ascii", "ignore") if value else "q"
+    data = bytearray(pending or b"")
+    eof = False
+    while select.select([fd], [], [], 0)[0]:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            eof = True
+            break
+        data.extend(chunk)
+    text, used = codecs.utf_8_decode(data, "ignore")
+    # Give a lone Esc one short tick to become a sequence without blocking the loop.
+    if pending is not None and text.endswith("\x1b") and pending != b"\x1b":
+        text = text[:-1]
+        used -= 1
+    start = 0
+    for match in _SEQUENCE.finditer(text):
+        keys.extend(text[start:match.start()])
+        start = match.end()
+        params, final = match.groups()
+        if not final:
+            used -= len(match[0])
+            break
+        name = _ANSI_KEYS.get(params + final)
+        if name:
+            keys.append(name)
+    keys.extend(text[start:])
+    if pending is not None:
+        pending[:] = data[used:]
+    if eof:
+        keys.append("eof")
+    return keys
 
 
-async def _interactive(cache, registry, fetch, *, initial=None, routes=()):
+@contextmanager
+def _input_wakeup(wake):
+    if os.name == "nt":
+        yield .016
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        fd = sys.stdin.fileno()
+        loop.add_reader(fd, wake.set)
+    except (NotImplementedError, OSError):
+        yield .02
+        return
+    try:
+        yield .2
+    finally:
+        loop.remove_reader(fd)
+
+
+async def _interactive(cache, registry, fetch, *, initial=None, routes=(), state=None, wake=None):
     panel = Panel(fetch)
+    wake = wake or asyncio.Event()
+    default = state or "loaded"
+    filters = Filters(default)
+    pending = bytearray()
     last = None
-    with _terminal():
+    with _terminal(), _input_wakeup(wake) as timeout:
         try:
             while True:
-                frames = snapshot.deduplicate_bus([cache.view(k) for k in cache.frames], registry)
-                rows = _rows(frames)
+                wake.clear()
+                frames = [cache.view(k) for k in cache.frames]
+                selected = panel.selected
                 if initial and len(frames) == len(routes) and all(f["health"] != "pending" for f in frames):
-                    await panel.select(_select(rows, *initial))
+                    candidates = _rows(Filters(state or "all").apply(frames))
+                    selected = _select(candidates, *initial)
+                    if state is None and not _matches_state(candidates[selected], "loaded"):
+                        filters.state = "all"
                     initial = None
-                if not initial and panel.selected not in rows:
-                    await panel.select(next(iter(rows), None))
-                char = _key()
-                if char in ("q", "\x03"):
-                    return 130 if char == "\x03" else 0
-                if char == "\x1b":
-                    await panel.collapse()
-                if panel.selected:
-                    addr = panel.selected
-                    if char in ("up", "down"):
-                        keys = list(rows)
-                        await panel.select(keys[(keys.index(addr) + (1 if char == "down" else -1)) % len(keys)])
-                    elif char in ("\r", "\n"):
-                        await panel.expand(rows[addr])
-                    elif char == "c":
-                        panel.note = "copied" if await _copy(addr) else addr
-                    elif char == "o":
-                        node, session = addr.split(":", 1)
-                        native = rows[addr].get("nativeSessionId") or "-"
-                        panel.note = f"Native {native} · ordinary read: hmux --node {node} read --session {session}"
+
                 width, height = shutil.get_terminal_size()
+                steps = {"up": -1, "k": -1, "down": 1, "j": 1}
+                pages = {"pgup": -1, "\x15": -1, "pgdn": 1, "\x04": 1}
+                delta = page_delta = 0
+                visible = None
+                keys = _keys(pending)
+                if "\x03" in keys:
+                    return 130
+                # The final sentinel flushes pending motion and applies any filter edits once.
+                for char in [*keys, None]:
+                    if char == "eof" or (char == "q" and not filters.editing):
+                        return 0
+                    if (delta or page_delta) and char not in steps and char not in pages:
+                        if selected:
+                            addresses = list(rows)
+                            index = addresses.index(selected) + delta + page_delta * max(1, height - 2)
+                            # Page moves stop at the ends. Single-row moves wrap as before.
+                            index = min(max(0, index), len(addresses) - 1) if page_delta else index % len(addresses)
+                            selected = addresses[index]
+                        delta = page_delta = 0
+                    if char and filters.handle(char, frames, routes, default):
+                        visible = None
+                        continue
+                    if visible is None:
+                        visible = filters.apply(frames)
+                        rows = _rows(visible)
+                        if not initial and selected not in rows:
+                            selected = next(iter(rows), None)
+                    if char in steps or char in pages:
+                        delta += steps.get(char, 0)
+                        page_delta += pages.get(char, 0)
+                        continue
+                    if char in ("home", "g", "end", "G") and selected:
+                        selected = next(iter(rows)) if char in ("home", "g") else next(reversed(rows))
+                        continue
+                    if selected != panel.selected:
+                        await panel.select(selected)
+                    if char is None:
+                        break
+                    if char == "\x1b":
+                        await panel.collapse()
+                    elif selected:
+                        if char in ("\r", "\n"):
+                            await panel.expand(rows[selected])
+                        elif char == "c":
+                            panel.note = "copied" if await _copy(selected) else selected
+                        elif char == "o":
+                            node, session = selected.split(":", 1)
+                            native = rows[selected].get("nativeSessionId") or "-"
+                            panel.note = f"Native {native} · ordinary read: hmux --node {node} read --session {session}"
+                hidden = sum(len(frame.get("sessions", [])) for frame in frames) - len(rows)
                 details = [*list(panel.text.values())[-3:], panel.note]
-                screen = render(frames, width=width - 1, height=height, selected=panel.selected, details=details)
+                screen = render(snapshot.deduplicate_bus(visible, registry), width=width - 1, height=height,
+                                selected=panel.selected, details=details, filters=filters, hidden=hidden)
                 if screen != last:
-                    print("\033[H\033[2J" + screen, end="", flush=True)
+                    print("\033[H" + screen.replace("\n", "\033[K\n") + "\033[K\033[J", end="", flush=True)
                     last = screen
-                await asyncio.sleep(.08)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), .02 if pending == b"\x1b" else timeout)
         finally:
             await panel.collapse()
 
@@ -297,8 +478,11 @@ async def run(args, *, node_arg=None):
     ui = args.command == "ui"
     events = getattr(args, "events", False)
     fmt = getattr(args, "format", "text")
+    state = getattr(args, "state", None)
     if events and fmt != "jsonl":
         raise ConfigUsageError("--events requires --format jsonl")
+    if events and state not in (None, "all"):
+        raise ConfigUsageError("--events only supports --state all")
     query = snapshot.validate("snapshot.get", {"harness": args.harness, "provider": args.provider,
                                                "limit": args.limit})
     local = {k: getattr(args, attr, None) for k, attr in (
@@ -331,6 +515,8 @@ async def run(args, *, node_arg=None):
            and (os.name != "nt" or os.getenv("WT_SESSION") or os.getenv("TERM")))
     cache = snapshot.SnapshotCache()
     stream = EventStream() if events else None
+    wake = asyncio.Event() if tty else None
+    filters = Filters(state or "all")
 
     async def fetch(route, op, params):
         async with asyncio.timeout(args.timeout):
@@ -353,18 +539,21 @@ async def run(args, *, node_arg=None):
                 frame = cache.update(sample)
                 if frame is None:
                     continue
-                if stream:
+                if wake:
+                    wake.set()
+                elif stream:
                     stream.feed(frame)
                 elif fmt == "jsonl":
-                    _emit(frame)
+                    _emit(filters.filter_frame(frame))
 
     try:
         if stream:
             return await _live(produce(), _events(stream))
         if tty:
-            return await _live(produce(), _interactive(cache, registry, fetch, initial=initial, routes=routes))
+            return await _live(produce(), _interactive(cache, registry, fetch, initial=initial, routes=routes,
+                                                       state=state, wake=wake))
         await produce()
-        frames = snapshot.deduplicate_bus([cache.view(k) for k in routes], registry)
+        frames = filters.apply(snapshot.deduplicate_bus([cache.view(k) for k in routes], registry))
         if fmt == "json":
             _emit({"schemaVersion": 1, "nodes": frames, "partial": any(f.get("partial") for f in frames)})
         elif fmt == "text":

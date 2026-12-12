@@ -189,14 +189,13 @@ async def test_bad_cli_before_registry(options):
 async def test_tty_copy_and_quit_only_local_controls(registry, monkeypatch):
     cache = snapshot.SnapshotCache()
     cache.frames["local"] = dict(frame(1, "running"), routeNode="local")
-    keys = iter(["c", "o", "q"])
     copied = []
 
     async def copy(address):
         copied.append(address)
         return False
 
-    monkeypatch.setattr(ui, "_key", lambda: next(keys))
+    monkeypatch.setattr(ui, "_keys", lambda pending: ["c", "o", "q"])
     monkeypatch.setattr(ui, "_terminal", nullcontext)
     monkeypatch.setattr(ui, "_copy", copy)
     assert await ui._interactive(cache, registry, lambda *args: pytest.fail("unexpected RPC")) == 0
@@ -242,3 +241,137 @@ async def test_notified_terminal_stays_silent_after_cooldown(kind):
     assert not stream.pending
     stream.feed(frame(5, kind, turnId="another"))
     assert list(stream.pending) == [("lab", "pi", "long-session-SECRET")]
+
+
+@pytest.fixture
+def tty(monkeypatch, registry, capsys):
+    sessions = {
+        "local": [
+            dict(harness="pi", sessionId="idle", nativeStatus="idle", provider="Cloud"),
+            dict(harness="codex", sessionId="cold", nativeStatus="notLoaded", nameKey=ui.key("历史")),
+        ],
+        "lab": [dict(harness="codex", sessionId="busy", nativeStatus="active")],
+    }
+
+    async def samples(routes, fetch, **kwargs):
+        assert kwargs["repeat"]
+        for route in routes:
+            yield dict(routeNode=route, refresh=1, health="ok", receivedMono=1, receivedAt=1, startedAt=1,
+                       rttMs=0, result=dict(schemaVersion=1, sampledAt=1, sessions=sessions[route]))
+        await asyncio.Future()
+
+    def unexpected(*args):
+        pytest.fail("filtering attempted an RPC or clipboard operation")
+
+    monkeypatch.setattr(observe, "iter_node_results", samples)
+    monkeypatch.setattr(snapshot, "handle_rpc", unexpected)
+    monkeypatch.setattr(observe, "remote", unexpected)
+    monkeypatch.setattr(ui, "_copy", unexpected)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(ui, "_terminal", nullcontext)
+    monkeypatch.setattr(ui, "_input_wakeup", lambda wake: nullcontext(0))
+    monkeypatch.setattr(ui.shutil, "get_terminal_size", lambda: ui.os.terminal_size((120, 12)))
+
+    async def play(batches, *options, code=0):
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        events = iter([*batches, ["q"]])
+        monkeypatch.setattr(ui, "_keys", lambda pending: next(events))
+        assert await ui.run(parse("ui", *options)) == code
+        output = capsys.readouterr().out
+        assert "\033[2J" not in output
+        screens = output.split("\033[H")[1:]
+        for screen in screens:
+            assert screen.endswith("\033[K\033[J")
+            assert all(line.endswith("\033[K") for line in screen.splitlines()[:-1])
+        return screens
+
+    return play
+
+
+async def test_tty_default_and_initial_selection(tty):
+    default, = await tty([[]])
+    assert "state=loaded (1 hidden)" in default and "codex:cold" not in default
+    assert "local:pi:idle" in default and "lab:codex:busy" in default
+    for option, value in (("--session", "local:codex:cold"), ("--name", "历史")):
+        screen, = await tty([[]], option, value)
+        assert "state=all (0 hidden)" in screen and "> notLoaded" in screen and "local:codex:cold" in screen
+    with pytest.raises(ConfigUsageError, match="exactly one"):
+        await tty([[]], "--session", "cold", "--state", "loaded")
+    active, = await tty([[]], "--state", "active")
+    assert "state=active (2 hidden)" in active and "> active" in active and "local:pi:idle" not in active
+
+
+async def test_tty_filter_cycles_and_reset(tty):
+    active, full, loaded, codex, pi, both, local, lab, all_nodes, narrowed, reset = await tty(
+        ["f", "f", "f", "h", "h", "h", "n", "n", "n", "fhn/xyz\r", "x"], "--state", "loaded")
+    assert "state=active (2 hidden)" in active and "local:pi:idle" not in active
+    assert "state=all (0 hidden)" in full and "local:codex:cold" in full
+    assert "state=loaded (1 hidden)" in loaded and "codex:cold" not in loaded
+    assert "harness=codex" in codex and "pi:idle" not in codex
+    assert "harness=pi" in pi and "codex:busy" not in pi
+    assert "harness=all" in both
+    assert "node=local" in local and "[lab]" not in local
+    assert "node=lab" in lab and "[local]" not in lab
+    assert "node=all" in all_nodes
+    assert "0 matching" in narrowed and "/xyz " in narrowed
+    assert "state=loaded (1 hidden)  harness=all  node=all" in reset and "xyz" not in reset
+    reset, = await tty(["fhhn/miss\rx"], "--state", "all")
+    assert "state=all (0 hidden)  harness=all  node=all" in reset
+
+
+async def test_tty_query_mode(tty):
+    typing, edited, kept, cleared, provider, route, status, address = await tty(
+        ["/qfhnjkcox", "\b\x7f", "\r", "/\x1b", "/CloUD\r", "/\x1b/LAB\r",
+         "/\x1b/AcTiVe\r", "/\x1b/pi:ID\r"])
+    assert "/qfhnjkcox_" in typing and "0 matching; 3 hidden" in typing
+    assert "state=loaded (3 hidden)  harness=all  node=all" in typing
+    assert "/qfhnjkc_" in edited and "/qfhnjkc " in kept and "0 matching" in kept
+    assert "qfhn" not in cleared and "state=loaded (1 hidden)" in cleared
+    for screen in (provider, address):
+        assert "local:pi:idle" in screen and "lab:codex:busy" not in screen
+    for screen in (route, status):
+        assert "lab:codex:busy" in screen and "local:pi:idle" not in screen
+    await tty(["/qf\x03"], code=130)
+
+
+async def test_tty_coalesces_navigation_once_per_batch(tty, monkeypatch):
+    selections = []
+    select = ui.Panel.select
+
+    async def record(self, address):
+        selections.append(address)
+        await select(self, address)
+
+    monkeypatch.setattr(ui.Panel, "select", record)
+    burst = ["down"] * 500 + ["up", "j", "k", "pgdn", "pgup", "\x04", "\x15"]
+    screens = await tty([burst, ["end"], ["home"], "G", "g", ["pgdn"], ["\x15"]], "--state", "all")
+    assert len(screens) == 7
+    assert selections == ["local:codex:cold", "lab:codex:busy", "local:pi:idle", "lab:codex:busy",
+                          "local:pi:idle", "lab:codex:busy", "local:pi:idle"]
+
+
+async def test_page_equal_to_session_count_stops_at_ends(tty, monkeypatch):
+    monkeypatch.setattr(ui.shutil, "get_terminal_size", lambda: ui.os.terminal_size((120, 5)))
+    last, first = await tty([["\x04"], ["pgup"]], "--state", "all")
+    assert "> active" in last and "> idle" in first
+
+
+async def test_cache_update_wakes_waiting_ui(tty, monkeypatch):
+    ready = asyncio.Event()
+
+    async def samples(routes, fetch, **kwargs):
+        yield dict(routeNode="local", refresh=0, health="pending")
+        await ready.wait()
+        yield dict(routeNode="local", refresh=1, health="ok", receivedMono=1, receivedAt=1, startedAt=1,
+                   rttMs=0, result=dict(schemaVersion=1, sampledAt=1, sessions=[]))
+        await asyncio.Future()
+
+    def wait_for_cache(wake):
+        ready.set()
+        return nullcontext(60)
+
+    monkeypatch.setattr(observe, "iter_node_results", samples)
+    monkeypatch.setattr(ui, "_input_wakeup", wait_for_cache)
+    pending, = await asyncio.wait_for(tty([[]]), 2)
+    assert "[local] pending" in pending

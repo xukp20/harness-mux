@@ -4,9 +4,10 @@ These examples describe the v0.10 commands after CLI and RPC registration. The
 observation modules also work directly with a local fixture.
 
 ```sh
-hmux snapshot --format text
+hmux snapshot --state active --format text
 hmux --node all snapshot --harness all --limit 30 --format jsonl
 hmux ui
+hmux ui --state all
 hmux --node lab-a ui --session codex:t-123
 hmux --node all snapshot --events --format jsonl
 ```
@@ -23,6 +24,12 @@ A successful empty source clears its rows. A failed source retains prior rows
 and reports their age. Check `partial`, `warnings` and `failedSources` before
 interpreting missing rows. An entirely unavailable query exits nonzero.
 
+Both commands accept `--state all|loaded|active`. Interactive `ui` defaults to
+`loaded`, which hides sessions whose native or turn status is `notLoaded`.
+`active` shows running sessions and those waiting for approval or input.
+`snapshot` and non-interactive `ui` default to `all`. Filtering applies after
+each node's limit. The event stream accepts only `--state all` or no state option.
+
 The UI keeps selection by full `routeNode:harness:sessionId`. Use
 `--session last`, a unique ID prefix, a qualified address or `--name` with
 an exact title to select within the first visible page. Ties fail. Cross-node
@@ -30,9 +37,20 @@ ordering by update time is approximate. Snapshots include full identifiers and
 a deterministic title digest for matching. Treat them as private metadata.
 Short or predictable titles can be guessed from the digest.
 
+If `--session` or `--name` selects a `notLoaded` session, interactive `ui` opens
+in `all` unless you supplied `--state`. The filter bar counts hidden sessions.
+Changing filters uses only the cached page and makes no extra RPCs.
+
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ | Move and close the old observation |
+| ↑ / ↓ or k / j | Move and close the old observation |
+| PgUp / PgDn or Ctrl+u / Ctrl+d | Move by a page |
+| Home / End or g / G | Jump to the first or last session |
+| f | Cycle through `loaded`, `active` and `all` |
+| h / n | Cycle through cached harnesses / configured routes and back to all |
+| / | Filter as you type by address (including node and harness), provider or displayed status, ignoring case |
+| Backspace / Enter / Esc while typing | Delete a character / keep the filter / clear the keyword |
+| x | Restore the startup state option or default and clear the other filters |
 | Enter / Esc | Expand the selection / collapse it |
 | c | Copy the full address through a local clipboard utility or display it |
 | o | Show the native ID and an ordinary read command for manual use |

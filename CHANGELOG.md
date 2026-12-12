@@ -4,6 +4,11 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.10.2] - 2026-12-12
+
+- `hmux ui` batches repeated navigation keys and redraws lines without clearing the screen. Added page, first-row and last-row shortcuts.
+- Interactive `ui` hides `notLoaded` sessions by default. Filter cached sessions by state, harness, node or keyword. Both `snapshot` and `ui` accept `--state all|loaded|active`. Snapshots and piped output still include all states by default.
+
 ## [0.10.1] - 2026-12-12
 
 - Fixed read-only endpoint discovery (`snapshot`, `ui`, `search`, `queue`) rejecting official Codex `app-server-control.sock` symlinks on POSIX when both the control directory and resolved daemon directory are private to the current user (`0700`).

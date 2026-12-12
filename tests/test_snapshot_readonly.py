@@ -1,13 +1,16 @@
+import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from harness_mux import observe, runtime, snapshot, socket_acl, state
+from harness_mux import observe, runtime, snapshot, socket_acl, state, ui
 from harness_mux.config import ConfigUsageError
 from harness_mux.drivers import runner
 from harness_mux.drivers.store import SessionOverlayStore
@@ -315,8 +318,6 @@ async def test_latest_turn_budget_and_no_cold_scan(monkeypatch, args):
 
 
 async def test_live_event_tracks_active_to_unloaded_idle(monkeypatch, args):
-    from harness_mux import ui
-
     client = NativeThread()
     native_endpoints(monkeypatch, client)
     events = []
@@ -432,3 +433,115 @@ def test_discover_missing_managed_runtime_dir_has_no_spurious_unsafe_warning(tmp
     endpoints = observe._discover({"codexHome": home, "effectiveStateDir": state_dir}, None, warnings)
     assert endpoints == []
     assert "unsafeEndpoint" not in warnings
+
+
+@pytest.mark.parametrize("field,values", [
+    ("attention", ("approval", "needs_input")),
+    ("nativeStatus", ("active", "running", "inProgress")),
+    ("turnStatus", ("active", "running", "inProgress")),
+])
+def test_state_filters(field, values):
+    for value in values:
+        assert ui._matches_state({field: value}, "active")
+    assert not ui._matches_state({field: "completed"}, "active")
+    assert ui._matches_state({field: "idle"}, "loaded")
+    if field != "attention":
+        assert not ui._matches_state({field: "notLoaded"}, "loaded")
+
+
+@pytest.mark.parametrize("mode,expected", [
+    (None, ["cold", "idle", "busy", "waiting"]),
+    ("all", ["cold", "idle", "busy", "waiting"]),
+    ("loaded", ["idle", "busy", "waiting"]),
+    ("active", ["busy", "waiting"]),
+])
+async def test_snapshot_and_piped_ui_state(mode, expected, monkeypatch, args, capsys):
+    parser = argparse.ArgumentParser()
+    ui.add_parser(parser.add_subparsers(dest="command"))
+    sessions = [
+        dict(harness="codex", sessionId="cold", nativeStatus="notLoaded"),
+        dict(harness="pi", sessionId="idle", nativeStatus="idle"),
+        dict(harness="pi", sessionId="busy", nativeStatus="running"),
+        dict(harness="codex", sessionId="waiting", activeFlags=["waitingOnUserInput"]),
+    ]
+
+    async def fetch(op, params):
+        assert op == "snapshot.get" and "state" not in params
+        return dict(schemaVersion=1, sampledAt=1, sessions=sessions, inboxChannels=["demo"])
+
+    monkeypatch.setattr(snapshot, "handle_rpc", fetch)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    for command in (["snapshot"], ["snapshot", "--format", "jsonl"], ["snapshot", "--format", "text"], ["ui"]):
+        options = parser.parse_args(command + (["--state", mode] if mode else []))
+        assert options.state == mode
+        options.home, options.config_file = args["home"], args["configFile"]
+        assert await ui.run(options, node_arg="local") == 0
+        output = capsys.readouterr().out
+        assert "demo" in output and "filter:" not in output
+        if getattr(options, "format", "text") == "text":
+            assert [r["sessionId"] for r in sessions if ":" + r["sessionId"] in output] == expected
+        else:
+            if options.format == "jsonl":
+                pending, frame = map(json.loads, output.splitlines())
+                assert pending["health"] == "pending" and "sessions" not in pending
+            else:
+                frame, = json.loads(output)["nodes"]
+            assert [r["sessionId"] for r in frame["sessions"]] == expected
+
+
+@pytest.mark.parametrize("mode", ["loaded", "active"])
+async def test_event_stream_rejects_filtered_state(mode):
+    with pytest.raises(ConfigUsageError, match="--state all"):
+        await ui.run(SimpleNamespace(command="snapshot", events=True, format="jsonl", state=mode, timeout=1))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX stdin")
+def test_keys_drain_and_decode_split_sequences(monkeypatch):
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stdin, os.fdopen(writer, "wb", buffering=0) as send:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        pending = bytearray()
+        send.write(b"\x1b[A\x1b[B\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[1~\x1b[4~")
+        send.write(b"\x1bOA\x1bOB\x1bOH\x1bOF\x1b[?25h\x1b[?3H\x1b[1;9q\x1b[15~\x1bOPjk")
+        assert ui._keys(pending) == ["up", "down", "pgup", "pgdn", "home", "end", "home", "end",
+                                     "up", "down", "home", "end", "j", "k"]
+        assert ui._keys(pending) == []
+        send.write(b"\x1b")
+        assert ui._keys(pending) == []
+        send.write(b"[12;")
+        assert ui._keys(pending) == []
+        send.write(b"34fj\xe4")
+        assert ui._keys(pending) == ["j"]
+        send.write(b"\xb8\xad\x1b")
+        assert ui._keys(pending) == ["中"]
+        assert ui._keys(pending) == ["\x1b"]
+
+
+def test_windows_drain_extended_keys(monkeypatch):
+    chars = list("\xe0H\0P\xe0I\0Q\xe0G\0O\0Kx")
+    monkeypatch.setattr(ui, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(kbhit=lambda: bool(chars), getwch=lambda: chars.pop(0)))
+    assert ui._keys() == ["up", "down", "pgup", "pgdn", "home", "end", "x"]
+    assert not chars
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX stdin")
+async def test_input_wakeup_and_fallback(monkeypatch):
+    wake = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stdin, os.fdopen(writer, "wb", buffering=0) as send:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        with ui._input_wakeup(wake) as timeout:
+            assert timeout == .2
+            send.write(b"j" * 4096)
+            await asyncio.wait_for(wake.wait(), 1)
+            assert ui._keys() == ["j"] * 4096
+        assert not loop.remove_reader(reader)
+
+        def unsupported(*args):
+            raise PermissionError
+
+        monkeypatch.setattr(loop, "add_reader", unsupported)
+        with ui._input_wakeup(wake) as timeout:
+            assert timeout == .02
