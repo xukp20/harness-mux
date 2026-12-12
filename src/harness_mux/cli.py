@@ -1934,7 +1934,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         return run_local_upgrade(
             config_file=args.config_file,
             state_dir=args.state_dir,
-            explicit_local_node=args.node is not None and node_arg == "local",
+            explicit_local_node=args.node is not None,
             check_only=args.check,
             version=args.version,
             from_file=args.from_file,

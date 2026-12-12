@@ -1561,11 +1561,17 @@ with tempfile.TemporaryDirectory(prefix="hmux-remote-upgrade-") as tmp:
             if "prefer_launcher_python" in inspect.signature(mod.run_local_upgrade).parameters:
                 launcher["prefer_launcher_python"] = True
             else:
-                # Older bundles only accept shim hints. Verify the sibling shim before trusting it.
+                # Older bundles only accept shim hints. Verify the sibling shim before trusting it,
+                # while still allowing pure tool-sources nodes in auto mode.
                 shim = pathlib.Path(sys.executable).with_name("hmux.exe" if os.name == "nt" else "hmux")
-                if not shim.is_file() or mod._inspect_shim_file(shim)[1] != sys.executable:
+                if shim.is_file() and mod._inspect_shim_file(shim)[1] == sys.executable:
+                    payload["extraShimPaths"] = [str(shim)]
+                elif payload.get("mode", "auto") == "auto" and not shim.is_file():
+                    detected_old = mod.detect_local_installation(home_overrides=overrides or None)
+                    if detected_old.get("mode") != "tool-sources":
+                        raise ValueError("Cannot verify the configured Python's hmux launcher. Upgrade locally on the target node.")
+                else:
                     raise ValueError("Cannot verify the configured Python's hmux launcher. Upgrade locally on the target node.")
-                payload["extraShimPaths"] = [str(shim)]
         res = mod.run_local_upgrade(
             from_file=bundle_path,
             wheel_file=wheel_path,
@@ -2020,11 +2026,21 @@ def build_standalone_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None, *, home_override: str | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    home_override: str | None = None,
+    config_file: str | None = None,
+    state_dir: str | None = None,
+    explicit_local_node: bool = False,
+) -> int:
     args = build_standalone_parser().parse_args(argv)
     home_overrides = {"codex": Path(home_override)} if home_override else None
     try:
         result = run_local_upgrade(
+            config_file=config_file,
+            state_dir=state_dir,
+            explicit_local_node=explicit_local_node,
             check_only=args.check,
             version=args.version,
             from_file=args.from_file,
