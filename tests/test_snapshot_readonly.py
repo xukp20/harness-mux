@@ -86,7 +86,7 @@ async def test_read_only_projection_and_no_repair(args, tmp_path, monkeypatch):
 
 class Native:
     def __init__(self, indexed=True):
-        self.indexed = indexed
+        self.server_user_agent = "codex_cli_rs/0.178.0" if indexed else None
         self.calls = []
 
     async def request(self, method, params):
@@ -94,7 +94,7 @@ class Native:
         row = {"id": "tid", "sessionId": "wrong", "modelProvider": "p", "preview": "SECRET",
                "status": {"type": "active", "activeFlags": ["waitingOnApproval", "SECRET"]}}
         if method == "thread/list":
-            assert self.indexed and params["useStateDbOnly"] is True
+            assert self.server_user_agent and params["useStateDbOnly"] is True
             return {"data": [row], "nextCursor": "more"}
         if method == "thread/loaded/list":
             return {"data": ["tid"]}
@@ -124,20 +124,6 @@ async def test_verified_index_loaded_and_ambiguity(count, indexed, monkeypatch, 
         assert ("indexUnsupported" in result["warnings"]) != indexed
 
 
-@pytest.mark.parametrize("agent,expected", [
-    ("codex_cli_rs/0.177.3 (Linux)", True), ("old/0.1 client/0.177.3", False),
-    ("codex/0.177.30", False), ("", False), (None, False),
-])
-async def test_handshake_only_uses_actual_server(monkeypatch, agent, expected):
-    async def initialize(*a):
-        return {"userAgent": agent}
-
-    monkeypatch.setattr(observe.Rpc, "request", initialize)
-    conn = observe._ExistingRpc("fake", "")
-    await conn.request("initialize", {})
-    assert conn.indexed is expected
-
-
 @pytest.mark.parametrize("op,fields", [
     ("snapshot.get", {"node": "all"}), ("snapshot.get", {"limit": True}),
     ("snapshot.get", {"limit": 201}), ("snapshot.get", {"cursor": "a" * 4097}),
@@ -157,7 +143,7 @@ async def test_invalid_rpc_before_any_io(op, fields, monkeypatch):
 
 async def test_unsafe_app_path_not_opened(args, monkeypatch):
     Path(args["appSocket"]).write_bytes(b"not a socket")
-    monkeypatch.setattr(observe, "_ExistingRpc", lambda *a: pytest.fail("connected"))
+    monkeypatch.setattr(observe, "Rpc", lambda *a: pytest.fail("connected"))
     result = await snapshot.handle_rpc("snapshot.get", args)
     assert set(result["warnings"]) & {"unsafeEndpoint", "proxyUnsupported"}
 
@@ -192,7 +178,7 @@ async def test_managed_path_process_and_server_identity_must_agree(tmp_path, arg
             assert method == "config/read" and not params["includeLayers"]
             return {"config": {"model_provider": provider[0]}}
 
-    monkeypatch.setattr(observe, "_ExistingRpc", Connection)
+    monkeypatch.setattr(observe, "Rpc", Connection)
     guard(monkeypatch)
     for actual in ("p", "wrong"):
         provider[0] = actual

@@ -170,6 +170,7 @@ class Rpc:
         self.socket_path = str(socket_path)
         self.binary = binary
         self.timeout = timeout
+        self.server_user_agent: str | None = None
         self.notifications: asyncio.Queue[dict] = asyncio.Queue()
         self.pending_requests: dict[Any, dict] = {}
         self._waiting: dict[Any, asyncio.Future] = {}
@@ -205,10 +206,13 @@ class Rpc:
                     close_timeout=1, max_size=None,
                 )
             self._reader = asyncio.create_task(self._read(), name="native-rpc-reader")
-            await self.request("initialize", {
+            initialized = await self.request("initialize", {
                 "clientInfo": {"name": "harness_mux", "title": "Harness Mux", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             })
+            user_agent = initialized.get("userAgent")
+            if isinstance(user_agent, str):
+                self.server_user_agent = user_agent
             await self._send({"method": "initialized", "params": {}})
             return self
         except BaseException as error:

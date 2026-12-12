@@ -64,6 +64,8 @@ STRICT_LOGICAL_OPS = frozenset({"send", "fork", "driver.create", "driver.send", 
 
 def ping_capabilities() -> dict[str, Any]:
     """Static protocol support, independent of installed adapters or running services."""
+    from .snapshot import CAPABILITIES
+
     return {
         "driverOps": list(DRIVER_RPC_OPS),
         "tunnelOps": list(TUNNEL_RPC_OPS),
@@ -77,6 +79,7 @@ def ping_capabilities() -> dict[str, Any]:
         "codexUnarchive": True,
         "codexCompact": True,
         **dict.fromkeys(acp_v1.FEATURES, True),
+        **CAPABILITIES,
     }
 
 
@@ -189,7 +192,8 @@ def _control_path_for(spec: NodeSpec) -> str:
     return str(Path(directory) / f"cm-{key(identity)[:12]}.sock")
 
 
-def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None) -> list[str]:
+def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None,
+                   read_only: bool = False) -> list[str]:
     """Build a safe OpenSSH argv list (no shell=True, no insecure host-key bypass)."""
     argv = ["ssh"]
     if spec.ssh_config_file:
@@ -203,7 +207,13 @@ def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool
     use_mux = (sys.platform != "win32") if multiplex is None else (multiplex and sys.platform != "win32")
     if spec.ssh_multiplex is not None:
         use_mux = bool(spec.ssh_multiplex) and sys.platform != "win32"
-    if use_mux:
+    if read_only:
+        # OpenSSH takes the first value. Never compute a ControlPath in this mode.
+        for option in ("ControlMaster=no", "ControlPath=none", "ControlPersist=no",
+                       "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ClearAllForwardings=yes",
+                       "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RequestTTY=no"):
+            argv.extend(["-o", option])
+    elif use_mux:
         argv.extend([
             "-o", "ControlMaster=auto",
             "-o", "ControlPersist=60s",
@@ -835,6 +845,9 @@ async def dispatch_rpc_request(
     acp_fields = acp_v1.ACP_FIELDS.intersection(args)
     if acp_fields and op not in {"driver.create", "driver.send"}:
         raise ConfigUsageError("ACP options require driver.create or driver.send")
+    if op in {"snapshot.get", "snapshot.tail"}:
+        from . import snapshot
+        return await snapshot.handle_rpc(op, args, cancel_event=cancel_event)
     if op in {"driver.create", "driver.send"}:
         target = normalize_harness_name(args["harness"]) if args.get("harness") else None
         if target == "acp" or acp_fields or (target is None and acp_v1.required_features(args)):

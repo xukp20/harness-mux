@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from . import __version__
+from . import __version__, ui
 from .compat import REMOTE_COMMAND_FLAGS, env_get, external_message, main_cpr_compat
 from .config import (
     ConfigError,
@@ -134,6 +134,7 @@ def parser():
     p.add_argument("--as", dest="as_agent", help="Symmetric agent identity (or set HMUX_AGENT)")
     p.add_argument("--sender", help="Backward-compatible alias for --as")
     commands = p.add_subparsers(dest="command", required=True)
+    ui.add_parser(commands)
 
     def target(q):
         group = q.add_mutually_exclusive_group(required=True)
@@ -1892,6 +1893,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             raise UsageFailure("Conflicting --node values for models")
         args.node = args.models_node
     actor, explicit_actor = _resolve_actor(args)
+    if command in {"snapshot", "ui"}:
+        return await ui.run(args, node_arg=_resolve_node_arg(args))
     mutating = (
         command in {"create", "fork", "resume", "send", "reply", "interrupt"} or command in THREAD_OPERATIONS
         or (command == "server" and args.server_command != "status")
@@ -2574,6 +2577,8 @@ def main(argv=None):
     delivery_checks = []
     try:
         result = asyncio.run(run(args, commit_callbacks=commit_callbacks, delivery_checks=delivery_checks))
+        if args.command in {"snapshot", "ui"}:
+            return result
         if args.command == "watch":
             return status_code(result)
         output = _render_output(args, result)
@@ -2623,7 +2628,7 @@ def main(argv=None):
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        if args.command == "watch":
+        if args.command in {"watch", "snapshot", "ui"}:
             return 130
         print(json.dumps({"error": "Client interrupted; native task may still be running. Read before resending."}), file=sys.stderr)
         return 130

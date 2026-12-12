@@ -54,7 +54,7 @@ the underlying turn running.
 * Only existing private Unix sockets are considered. Managed records must match
   their path, process and provider. Windows and forced proxy mode show local
   metadata with Codex unavailable. The indexed list requires a recognized
-  0.177.3 server handshake and `useStateDbOnly`. Unknown builds can still expose
+  server handshake at version 0.177.0 or later and `useStateDbOnly`. Unknown builds can still expose
   loaded metadata. Duplicate loaded ownership blocks observation of that thread.
   Connections can affect server telemetry, operating-system access times and
   logs. SSH uses strict host keys without updates, forwarding or control sockets.

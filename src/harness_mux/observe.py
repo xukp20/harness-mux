@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import replace
 from itertools import islice
 import json
 import os
 from pathlib import Path
 import random
-import re
 import stat
 import sys
 import threading
@@ -64,21 +62,6 @@ async def on_disk(fn, *args):
         _slots.release()
         raise
     return await result
-
-
-class _ExistingRpc(Rpc):
-    """Capture only the version evidence normally discarded by Rpc.__aenter__."""
-
-    indexed = False
-
-    async def request(self, method, params, timeout=None):
-        reply = await super().request(method, params, timeout)
-        if method == "initialize":
-            agent = reply.get("userAgent")
-            self.indexed = isinstance(agent, str) and bool(
-                re.fullmatch(r"(?:codex_cli_rs|codex|codex-app-server)/0\.177\.3", agent.partition(" ")[0])
-            )
-        return reply
 
 
 def _trusted_socket(path):
@@ -141,7 +124,7 @@ async def open_existing(resolved, *, app_socket=None, warnings=None):
         connections = []
         for ep in candidates:
             try:
-                conn = await stack.enter_async_context(_ExistingRpc(ep.socket, "", timeout=1))
+                conn = await stack.enter_async_context(Rpc(ep.socket, "", timeout=1))
                 cfg = (await conn.request("config/read", {"includeLayers": False}))["config"]
                 provider = cfg.get("model_provider") or "openai"
                 if not isinstance(provider, str) or (ep.owned and provider != ep.provider):
@@ -156,12 +139,7 @@ async def open_existing(resolved, *, app_socket=None, warnings=None):
 
 
 def ssh_argv(spec: NodeSpec):
-    # build_ssh_argv applies the spec override before it computes a ControlPath.
-    argv = build_ssh_argv(replace(spec, ssh_multiplex=False), multiplex=False, connect_timeout=4)
-    policy = ["ControlMaster=no", "ControlPath=none", "ControlPersist=no",
-              "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ClearAllForwardings=yes",
-              "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RequestTTY=no"]
-    return [argv[0], *(arg for opt in policy for arg in ("-o", opt)), *argv[1:]]
+    return build_ssh_argv(spec, connect_timeout=4, read_only=True)
 
 
 async def _exchange(spec, envelope):

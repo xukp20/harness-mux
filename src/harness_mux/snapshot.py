@@ -13,6 +13,7 @@ from .drivers.runner import pid_matches_alive
 from .drivers.store import SessionOverlayStore, validate_session_id
 from .inbox import InboxStore
 from .mail import MailStore
+from .native_features import supports_use_state_db_only
 from .presence import PresenceStore
 from .state import key, read_json
 from .tasks import SOURCE_KINDS
@@ -164,7 +165,7 @@ def _metadata(resolved, args, out):
                     out["warnings"].append("invalidRecord")
                     continue
                 if not args.get("provider") or row.get("provider") == args["provider"]:
-                    rows.append(_overlay(row, harness))
+                    rows.append(_overlay(store.public_session(row), harness))
             out["sessions"].extend(rows)
         except (ValueError, TypeError, KeyError, OSError):
             out["failedSources"].append(harness)
@@ -201,7 +202,7 @@ async def _codex(resolved, args, out):
     indexed = None
     async with observe.open_existing(resolved, app_socket=args.get("appSocket"), warnings=warnings) as pairs:
         for ep, conn in pairs:
-            if indexed is None and getattr(conn, "indexed", False) is True:
+            if indexed is None and supports_use_state_db_only(conn.server_user_agent):
                 try:
                     page = await conn.request("thread/list", {
                         "useStateDbOnly": True, "archived": False, "sourceKinds": SOURCE_KINDS,
