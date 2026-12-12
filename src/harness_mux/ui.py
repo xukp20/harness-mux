@@ -183,8 +183,9 @@ class Panel:
                     if len(self.text) > 12:
                         self.text.pop(next(iter(self.text)))
                 args["position"] = result["nextPosition"]
-            except observe.Unsupported:
-                self.note = "tail unsupported · check original client"
+            except observe.Unsupported as error:
+                reason = str(error) if str(error) in ("doubleLoaded", "incompleteCoverage") else "tail unsupported"
+                self.note = f"{reason} · check original client"
                 return
             except Exception:
                 self.note = "disconnected · retrying"
@@ -339,7 +340,13 @@ async def run(args, *, node_arg=None):
                                         external=getattr(args, "external", False))
 
     async def produce():
-        samples = observe.iter_node_results(routes, lambda r: fetch(r, "snapshot.get", query),
+        async def get(route):
+            previous = [row["sessionId"] for row in cache.frames.get(route, {}).get("sessions", [])
+                        if row["harness"] == "codex" and row["nativeStatus"] == "active"]
+            params = {**query, "previousActive": previous} if previous else query
+            return await fetch(route, "snapshot.get", params)
+
+        samples = observe.iter_node_results(routes, get,
                                             repeat=bool(tty or events), timeout=args.timeout)
         async with aclosing(samples):
             async for sample in samples:

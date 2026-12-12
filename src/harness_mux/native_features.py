@@ -8,6 +8,7 @@ _MIN_VERSION = (0, 177, 0)
 _ORIGIN = r"(?:codex_cli_rs|codex|codex-app-server|codex_app_server)"
 _NUMBER = r"(0|[1-9][0-9]{0,8})"
 _SERVER = re.compile(rf"{_ORIGIN}/{_NUMBER}\.{_NUMBER}\.{_NUMBER}")
+_MARKER = re.compile(r"codex[_a-z0-9-]*/([0-9]+\.[0-9]+\.[0-9]+)", re.I | re.ASCII)
 
 
 def parse_codex_server_version(user_agent: object) -> tuple[int, int, int] | None:
@@ -16,7 +17,10 @@ def parse_codex_server_version(user_agent: object) -> tuple[int, int, int] | Non
         return None
     first, _, suffix = user_agent.partition(" ")
     match = _SERVER.fullmatch(first)
-    if not match or re.search(rf"(?:^|\s){_ORIGIN}/", suffix):
+    if not match:
+        return None
+    version = first.split("/")[1]
+    if any(marker[1] != version for marker in _MARKER.finditer(suffix)):
         return None
     return tuple(map(int, match.groups()))
 

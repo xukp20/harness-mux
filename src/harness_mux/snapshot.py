@@ -46,14 +46,14 @@ def number(value):
 def validate(op, args):
     fields = {"harness", "provider", "limit", "home", "binary", "stateDir", "busDir", "configFile", "appSocket"}
     if op == "snapshot.get":
-        fields.add("cursor")
+        fields.update(("cursor", "previousActive"))
     elif op == "snapshot.tail":
         fields.update(("sessionId", "position", "waitSeconds"))
     else:
         raise ConfigUsageError("Unknown snapshot operation")
     if not isinstance(args, dict) or args.keys() - fields:
         raise ConfigUsageError("Invalid snapshot arguments")
-    for name in fields - {"limit", "waitSeconds"}:
+    for name in fields - {"limit", "waitSeconds", "previousActive"}:
         value = args.get(name)
         if value is not None and (not isinstance(value, str) or not value.strip()
                                   or len(value) > (32768 if name == "position" else 4096)):
@@ -68,6 +68,9 @@ def validate(op, args):
     if type(limit) is not int or not 1 <= limit <= (50 if tail else 200):
         raise ConfigUsageError("Invalid snapshot limit")
     result["limit"] = limit
+    previous = args.get("previousActive", [])
+    if not isinstance(previous, list) or len(previous) > limit or not all(identifier(sid) for sid in previous):
+        raise ConfigUsageError("Invalid previousActive")
     if tail:
         sid = identifier(args.get("sessionId"))
         if not sid or sid == "last" or harness == "all":
@@ -195,58 +198,98 @@ def _initial(state, limit):
     return rows
 
 
+async def loaded_owners(pairs):
+    """Establish ownership independently of the catalog page and provider filter."""
+    owners, ambiguous = {}, set()
+    for ep, conn in pairs:
+        cursor = None
+        seen = []
+        for _ in range(3):
+            try:
+                page = await conn.request("thread/loaded/list", {"limit": 100, "cursor": cursor})
+                ids = page["data"]
+                if not isinstance(ids, list) or len(ids) > 100 or not all(identifier(sid) for sid in ids):
+                    raise ValueError
+                seen.extend(ids)
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            except Exception:
+                raise observe.Unsupported("incompleteCoverage") from None
+        else:
+            raise observe.Unsupported("incompleteCoverage")
+        for sid in dict.fromkeys(seen):
+            if sid in owners:
+                ambiguous.add(sid)
+            else:
+                owners[sid] = (ep, conn)
+    return owners, ambiguous
+
+
+async def _latest_turn(conn, sid, row):
+    page = await conn.request("thread/turns/list", {
+        "threadId": sid, "limit": 1, "cursor": None, "sortDirection": "desc"})
+    turns = page["data"]
+    if not turns:
+        return
+    turn, = turns
+    tid, status = identifier(turn.get("id")), turn.get("status")
+    if not tid or status not in TURNS:
+        raise ValueError
+    # A still-active thread can expose the preceding terminal turn during startup.
+    if row["nativeStatus"] == "active" and status in ("completed", "failed", "interrupted"):
+        return
+    row.update(turnId=tid, turnStatus=status)
+
+
 async def _codex(resolved, args, out):
     warnings = out["warnings"]
     provider, limit = args.get("provider"), args["limit"]
-    rows, loaded, ambiguous, from_initial = {}, {}, set(), set()
+    rows, from_initial = {}, set()
     indexed = None
     async with observe.open_existing(resolved, app_socket=args.get("appSocket"), warnings=warnings) as pairs:
+        try:
+            owners, ambiguous = await loaded_owners(pairs)
+        except observe.Unsupported:
+            warnings.append("incompleteCoverage")
+            if len(pairs) > 1:
+                out["failedSources"].append("codex")
+                return
+            owners, ambiguous = {}, set()
+        if ambiguous:
+            warnings.append("doubleLoaded")
         for ep, conn in pairs:
-            if indexed is None and supports_use_state_db_only(conn.server_user_agent):
+            if supports_use_state_db_only(getattr(conn, "server_user_agent", None)):
                 try:
                     page = await conn.request("thread/list", {
                         "useStateDbOnly": True, "archived": False, "sourceKinds": SOURCE_KINDS,
                         "modelProviders": [provider] if provider else [], "sortKey": "updated_at",
                         "limit": limit, "cursor": args.get("cursor")})
                     for row in page["data"][:limit]:
-                        if not row.get("archived") and (not provider or row.get("modelProvider") == provider):
+                        if (row["id"] not in ambiguous and not row.get("archived")
+                                and (not provider or row.get("modelProvider") == provider)):
                             rows[row["id"]] = _native(row)
                     out["nextCursor"] = page.get("nextCursor")
                     indexed = conn
+                    break
                 except Exception:
                     warnings.append("endpointUnavailable")
-            if args.get("cursor") or (provider and ep.provider != provider):
-                continue
-            try:
-                page = await conn.request("thread/loaded/list", {"limit": limit, "cursor": None})
-                if page.get("nextCursor"):
-                    warnings.append("truncated")
-                for sid in page["data"][:limit]:
-                    if sid in loaded:
-                        ambiguous.add(sid)
-                    elif identifier(sid):
-                        loaded[sid] = conn
-            except Exception:
-                warnings.append("incompleteCoverage")
         if indexed is None:
             warnings.append("indexUnsupported")
-        if ambiguous:
-            warnings.append("doubleLoaded")
-            for sid in ambiguous:
-                rows.pop(sid, None)
+        loaded = {sid: conn for sid, (ep, conn) in owners.items()
+                  if sid not in ambiguous and (not provider or ep.provider == provider)
+                  and (not args.get("cursor") or sid in rows)}
         if indexed and not args.get("cursor"):
             initial = await observe.on_disk(_initial, resolved["effectiveStateDir"], limit + 1)
             if len(initial) > limit:
                 warnings.append("truncated")
             for sid in initial:
-                if sid not in rows and sid not in loaded:
+                if sid not in rows and sid not in owners:
                     loaded[sid] = indexed
                     from_initial.add(sid)
         if len(loaded) > limit:
             warnings.append("truncated")
         for sid, conn in islice(loaded.items(), limit):
-            if sid in ambiguous:
-                continue
             try:
                 row = (await conn.request("thread/read", {"threadId": sid, "includeTurns": False}))["thread"]
                 path = row.get("path")
@@ -256,6 +299,20 @@ async def _codex(resolved, args, out):
                         or (provider and row.get("modelProvider") != provider)):
                     continue
                 rows[sid] = _native(row)
+            except Exception:
+                warnings.append("incompleteCoverage")
+        previous = set(args.get("previousActive", []))
+        targets = [sid for sid, row in rows.items()
+                   if (sid in loaded and sid not in from_initial)
+                   or (sid in previous and sid not in owners and row["nativeStatus"] == "idle")]
+        targets.sort(key=lambda sid: (sid in previous, rows[sid]["nativeStatus"] == "active",
+                                      rows[sid]["updatedAt"] or 0), reverse=True)
+        budget = min(16, limit)
+        if len(targets) > budget:
+            warnings.append("incompleteCoverage")
+        for sid in targets[:budget]:
+            try:
+                await _latest_turn(loaded.get(sid, indexed), sid, rows[sid])
             except Exception:
                 warnings.append("incompleteCoverage")
     if not indexed and not rows:

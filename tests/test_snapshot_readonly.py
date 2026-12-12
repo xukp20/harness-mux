@@ -98,6 +98,8 @@ class Native:
             return {"data": [row], "nextCursor": "more"}
         if method == "thread/loaded/list":
             return {"data": ["tid"]}
+        if method == "thread/turns/list":
+            return {"data": []}
         if method == "thread/read":
             assert params == {"threadId": "tid", "includeTurns": False}
             return {"thread": row}
@@ -192,3 +194,149 @@ async def test_proxy_mode_fails_closed(monkeypatch, args):
     guard(monkeypatch)
     result = await snapshot.handle_rpc("snapshot.get", args)
     assert "proxyUnsupported" in result["warnings"]
+
+
+class NativeThread:
+    """Native metadata has a thread status but no turn ID or turn status."""
+
+    server_user_agent = "codex_cli_rs/0.177.3"
+
+    def __init__(self, provider="p"):
+        self.provider = provider
+        self.status = "active"
+        self.turn_status = "inProgress"
+        self.loaded = ["T"]
+        self.calls = []
+
+    async def request(self, method, params):
+        self.calls.append((method, params))
+        row = {"id": "T", "modelProvider": self.provider, "status": {"type": self.status}}
+        if method == "thread/loaded/list":
+            return {"data": self.loaded}
+        if method == "thread/list":
+            return {"data": [row]}
+        if method == "thread/read":
+            assert params == {"threadId": "T", "includeTurns": False}
+            return {"thread": row}
+        if method == "thread/turns/list":
+            assert params["threadId"] == "T" and params["limit"] == 1
+            assert not params.get("cursor") and params["sortDirection"] == "desc"
+            turn = {"id": "U", "status": self.turn_status, "items": [{"text": "SECRET"}]}
+            return {"data": [turn] if self.turn_status else [], "nextCursor": "never-follow"}
+        pytest.fail(method)
+
+
+def native_endpoints(monkeypatch, *clients):
+    @asynccontextmanager
+    async def opened(*args, **kwargs):
+        yield [(SimpleNamespace(provider=c.provider), c) for c in clients]
+
+    monkeypatch.setattr(observe, "open_existing", opened)
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", None])
+@pytest.mark.parametrize("still_loaded", [True, False])
+async def test_native_turn_transition(monkeypatch, args, terminal, still_loaded):
+    from harness_mux.snapshot_events import diff
+
+    client = NativeThread()
+    native_endpoints(monkeypatch, client)
+    query = dict(args, harness="codex")
+    old = dict(await snapshot.handle_rpc("snapshot.get", query), routeNode="lab")
+    assert old["sessions"][0]["turnStatus"] == "inProgress"
+    client.status, client.turn_status = "idle", terminal
+    if not still_loaded:
+        client.loaded = []
+        query["previousActive"] = ["T"]
+    current = dict(await snapshot.handle_rpc("snapshot.get", query), routeNode="lab")
+    assert [e["kind"] for e in diff(old, current)] == ([terminal] if terminal else [])
+    assert not diff(current, current) and "SECRET" not in json.dumps(current)
+    assert sum(m == "thread/turns/list" for m, _ in client.calls) == 2
+
+
+@pytest.mark.parametrize("cursor", [None, "next"])
+@pytest.mark.parametrize("provider", [None, "p"])
+async def test_double_loaded_precedes_filters(monkeypatch, args, provider, cursor):
+    clients = NativeThread(), NativeThread("other")
+    native_endpoints(monkeypatch, *clients)
+    query = dict(args, harness="codex", provider=provider)
+    result = await snapshot.handle_rpc("snapshot.get", dict(query, cursor=cursor))
+    assert result["sessions"] == [] and "doubleLoaded" in result["warnings"]
+    with pytest.raises(observe.Unsupported, match="doubleLoaded"):
+        await snapshot.handle_rpc("snapshot.tail", dict(query, sessionId="T"))
+    for client in clients:
+        assert sum(m == "thread/loaded/list" for m, _ in client.calls) == 2
+        assert not any(m in ("thread/read", "thread/turns/list") for m, _ in client.calls)
+
+
+@pytest.mark.parametrize("exhausted", [True, False])
+async def test_loaded_ownership_checks_later_pages_or_fails_closed(monkeypatch, args, exhausted):
+    class Paged(NativeThread):
+        async def request(self, method, params):
+            if method == "thread/loaded/list" and (exhausted or not params["cursor"]):
+                self.calls.append((method, params))
+                return {"data": ["other-id"], "nextCursor": "page-2"}
+            return await super().request(method, params)
+
+    first, second = NativeThread(), Paged("second")
+    native_endpoints(monkeypatch, first, second)
+    query = dict(args, harness="codex", provider="p")
+    result = await snapshot.handle_rpc("snapshot.get", dict(query, cursor="catalog-page"))
+    reason = "incompleteCoverage" if exhausted else "doubleLoaded"
+    assert not result["sessions"] and reason in result["warnings"]
+    with pytest.raises(observe.Unsupported, match=reason):
+        await snapshot.handle_rpc("snapshot.tail", dict(query, sessionId="T"))
+    assert 4 <= len(second.calls) <= 6
+    assert not any(m in ("thread/read", "thread/turns/list") for m, _ in first.calls + second.calls)
+
+
+async def test_latest_turn_budget_and_no_cold_scan(monkeypatch, args):
+    class Many(NativeThread):
+        async def request(self, method, params):
+            self.calls.append((method, params))
+            if method == "thread/loaded/list":
+                return {"data": [str(i) for i in range(50)]}
+            if method == "thread/list":
+                return {"data": [{"id": "cold", "status": {"type": "idle"}}]}
+            if method == "thread/read":
+                assert not params["includeTurns"]
+                return {"thread": {"id": params["threadId"], "status": {"type": "idle"}}}
+            if method == "thread/turns/list":
+                assert params["threadId"] != "cold" and params["limit"] == 1
+                return {"data": [{"id": "U", "status": "completed"}], "nextCursor": "older"}
+            pytest.fail(method)
+
+    client = Many()
+    native_endpoints(monkeypatch, client)
+    result = await snapshot.handle_rpc("snapshot.get", dict(args, harness="codex", limit=51, previousActive=["49"]))
+    requested = [params["threadId"] for method, params in client.calls if method == "thread/turns/list"]
+    assert len(requested) == 16 and requested[0] == "49"
+    assert "incompleteCoverage" in result["warnings"]
+
+
+async def test_live_event_tracks_active_to_unloaded_idle(monkeypatch, args):
+    from harness_mux import ui
+
+    client = NativeThread()
+    native_endpoints(monkeypatch, client)
+    events = []
+
+    async def samples(routes, fetch, **kwargs):
+        for i in (1, 2):
+            result = await fetch("local")
+            yield {"routeNode": "local", "refresh": i, "health": "ok", "result": result,
+                   "receivedMono": i, "startedAt": i, "receivedAt": i, "rttMs": 0}
+            client.loaded, client.status, client.turn_status = [], "idle", "completed"
+        await asyncio.Future()
+
+    def emit(event):
+        events.append(event)
+        raise BrokenPipeError
+
+    monkeypatch.setattr(observe, "iter_node_results", samples)
+    monkeypatch.setattr(ui, "_emit", emit)
+    options = SimpleNamespace(command="snapshot", format="jsonl", events=True, timeout=2, harness="codex",
+                              provider=None, limit=10, home=args["home"], config_file=args["configFile"],
+                              state_dir=args["stateDir"], bus_dir=args["busDir"])
+    assert await asyncio.wait_for(ui.run(options, node_arg="local"), 2) == 0
+    assert [event["kind"] for event in events] == ["completed"]

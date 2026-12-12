@@ -12,7 +12,7 @@ import unicodedata
 from . import observe
 from .config import ConfigUsageError
 from .drivers.store import SessionOverlayStore, decode_event_cursor, encode_event_cursor
-from .snapshot import TURNS, identifier
+from .snapshot import TURNS, identifier, loaded_owners
 from .state import key
 
 
@@ -153,19 +153,13 @@ def _overlay(store, args, position):
 
 
 async def _owner(pairs, sid, provider):
-    candidates, owners = [], []
-    for ep, conn in pairs:
-        if provider and ep.provider != provider:
-            continue
-        candidates.append(conn)
-        page = await conn.request("thread/loaded/list", {"limit": 100, "cursor": None})
-        if sid in page["data"]:
-            owners.append(conn)
-        elif page.get("nextCursor"):
-            raise observe.Unsupported
-    if len(owners) > 1 or not candidates:
+    owners, ambiguous = await loaded_owners(pairs)
+    if sid in ambiguous:
+        raise observe.Unsupported("doubleLoaded")
+    candidates = [owners[sid]] if sid in owners else pairs
+    conn = next((c for ep, c in candidates if not provider or ep.provider == provider), None)
+    if conn is None:
         raise observe.Unsupported
-    conn = owners[0] if owners else candidates[0]
     row = (await conn.request("thread/read", {"threadId": sid, "includeTurns": False}))["thread"]
     if row.get("id") != sid or (provider and row.get("modelProvider") != provider):
         raise observe.Unsupported

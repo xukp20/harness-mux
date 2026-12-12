@@ -85,15 +85,19 @@ async def test_ping_boolean_only_and_independent_capabilities(monkeypatch, cap):
 def test_control_path_never_computed_and_policy_wins(monkeypatch):
     monkeypatch.setattr(rpc, "_control_path_for", lambda *a: pytest.fail("mkdir"))
     spec = NodeSpec("lab", target="ssh-host", ssh_multiplex=True,
-                    ssh_options=("ControlMaster=auto", "StrictHostKeyChecking=no"))
+                    ssh_options=("ControlMaster=auto", "StrictHostKeyChecking=no",
+                                 "CheckHostIP=yes", "UpdateHostKeys=yes"))
     argv = observe.ssh_argv(spec)
     assert "ControlPath=none" in argv and "ControlPersist=no" in argv
-    assert "UpdateHostKeys=no" in argv and "ClearAllForwardings=yes" in argv
+    assert "ClearAllForwardings=yes" in argv
+    assert argv.index("UpdateHostKeys=no") < argv.index("UpdateHostKeys=yes")
+    assert argv.index("CheckHostIP=no") < argv.index("CheckHostIP=yes")
     assert argv.index("StrictHostKeyChecking=yes") < argv.index("StrictHostKeyChecking=no")
     assert argv.index("ControlMaster=no") < argv.index("ControlMaster=auto")
 
 
-async def test_cancelling_exchange_kills_and_reaps(monkeypatch):
+@pytest.mark.parametrize("during_probe", [True, False])
+async def test_cancelling_exchange_kills_and_reaps(monkeypatch, during_probe):
     entered = asyncio.Event()
 
     class Process:
@@ -128,6 +132,19 @@ async def test_cancelling_exchange_kills_and_reaps(monkeypatch):
     proc = Process()
 
     async def spawn(*a, **kw):
+        if "-G" in a and not during_probe:
+            finished = Process()
+            finished.returncode = 0
+
+            async def eof():
+                return b""
+
+            async def success():
+                return 0
+
+            finished.readline = eof
+            finished.wait = success
+            return finished
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
@@ -187,3 +204,44 @@ def test_shared_bus_dedup_never_merges_sessions():
     for field in snapshot.BUS_FIELDS:
         assert [len(f[field]) for f in result] == [1, 0, 1]
     assert all(f["sessions"] for f in result)
+
+
+@pytest.mark.parametrize("jump", [None, "gateway"])
+async def test_ssh_effective_proxyjump_never_dials_direct_or_starts_unprotected_child(monkeypatch, jump):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    spec = NodeSpec("lab", target="ordinary", ssh_config_file="isolated.conf", ssh_multiplex=True)
+    monkeypatch.setattr(rpc, "_control_path_for", lambda *a: pytest.fail("control directory"))
+    calls = []
+
+    @asynccontextmanager
+    async def process(argv):
+        calls.append(argv)
+        assert argv[argv.index("-F") + 1] == "isolated.conf"
+        stdout = asyncio.StreamReader()
+        if "-G" in argv:
+            stdout.feed_data(b"hostname ordinary\n")
+            if jump:
+                stdout.feed_data(b"proxyjump gateway\n")
+        else:
+            assert not jump
+            assert {"CheckHostIP=no", "UpdateHostKeys=no", "StrictHostKeyChecking=yes", "ProxyJump=none",
+                    "ControlPath=none", "ControlPersist=no", "ClearAllForwardings=yes"} <= set(argv)
+            stdout.feed_data(b'{"ok":true,"result":{"connected":true}}\n')
+        stdout.feed_eof()
+        yield SimpleNamespace(stdout=stdout, stdin=Mock(drain=AsyncMock()), wait=AsyncMock(return_value=0))
+
+    monkeypatch.setattr(observe, "_ssh_process", process)
+    if jump:
+        with pytest.raises(observe.Unsupported, match="proxyUnsupported"):
+            await observe._exchange(spec, {})
+        assert len(calls) == 1
+    else:
+        assert await observe._exchange(spec, {}) == {"connected": True}
+        assert len(calls) == 2
+    assert "-G" in calls[0]
+    ordinary = rpc.build_ssh_argv(NodeSpec("lab", target="ordinary", ssh_options=("ProxyJump=gateway",)),
+                                  multiplex=False)
+    assert "ProxyJump=gateway" in ordinary and "ProxyJump=none" not in ordinary

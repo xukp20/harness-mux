@@ -210,7 +210,8 @@ def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool
     if read_only:
         # OpenSSH takes the first value. Never compute a ControlPath in this mode.
         for option in ("ControlMaster=no", "ControlPath=none", "ControlPersist=no",
-                       "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ClearAllForwardings=yes",
+                       "StrictHostKeyChecking=yes", "CheckHostIP=no", "UpdateHostKeys=no",
+                       "ClearAllForwardings=yes", "ProxyJump=none",
                        "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RequestTTY=no"):
             argv.extend(["-o", option])
     elif use_mux:

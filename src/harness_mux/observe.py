@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import replace
 from itertools import islice
 import json
 import os
@@ -142,22 +143,14 @@ def ssh_argv(spec: NodeSpec):
     return build_ssh_argv(spec, connect_timeout=4, read_only=True)
 
 
-async def _exchange(spec, envelope):
+@asynccontextmanager
+async def _ssh_process(argv):
     proc = await asyncio.create_subprocess_exec(
-        *ssh_argv(spec), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
     )
     try:
-        proc.stdin.write(json.dumps(envelope).encode() + b"\n")
-        await proc.stdin.drain()
-        proc.stdin.close()
-        line = await proc.stdout.readline()
-        if await proc.stdout.read(1) or await proc.wait() != 0:
-            raise ValueError
-        packet = json.loads(line)
-        if packet.get("ok") is not True or not isinstance(packet.get("result"), dict):
-            raise ValueError
-        return packet["result"]
+        yield proc
     finally:
         if proc.returncode is None:
             with suppress(ProcessLookupError):
@@ -166,6 +159,35 @@ async def _exchange(spec, envelope):
             while await proc.stdout.read(65536):
                 pass
             await proc.wait()
+
+
+async def _exchange(spec, envelope):
+    # A jump's child ssh does not inherit our -o options. Check the effective
+    # route (including Host/Include) before disabling jumps, never silently dial direct.
+    probe = build_ssh_argv(replace(spec, ssh_multiplex=False), multiplex=False, connect_timeout=4)
+    async with _ssh_process(["ssh", "-G", *probe[1:]]) as proc:
+        proc.stdin.close()
+        while line := await proc.stdout.readline():
+            parts = line.lower().split(None, 1)
+            if (parts and parts[0] in (b"proxyjump", b"proxycommand")
+                    and (len(parts) != 2 or parts[1].strip() != b"none")):
+                raise Unsupported("proxyUnsupported")
+        if await proc.wait() != 0:
+            raise Unsupported("proxyUnsupported")
+    async with _ssh_process(ssh_argv(spec)) as proc:
+        proc.stdin.write(json.dumps(envelope).encode() + b"\n")
+        await proc.stdin.drain()
+        proc.stdin.close()
+        line = await proc.stdout.readline()
+        if await proc.stdout.read(1):
+            raise ValueError
+        code = await proc.wait()
+        packet = json.loads(line)
+        if packet.get("error") in ("doubleLoaded", "incompleteCoverage"):
+            raise Unsupported(packet["error"])
+        if code != 0 or packet.get("ok") is not True or not isinstance(packet.get("result"), dict):
+            raise ValueError
+        return packet["result"]
 
 
 async def remote(spec, op, args, *, origin_node=None, external=False):
@@ -206,8 +228,9 @@ async def iter_node_results(nodes, fetch, *, repeat=False, timeout=4, interval=5
                         raise ValueError
                     frame.update(health="ok", result=data)
                     failures = 0
-                except Unsupported:
-                    frame.update(health="unsupported", reason="upgradeRequired")
+                except Unsupported as error:
+                    reason = "proxyUnsupported" if str(error) == "proxyUnsupported" else "upgradeRequired"
+                    frame.update(health="unsupported", reason=reason)
                 except TimeoutError:
                     frame.update(health="offline", reason="timeout")
                 except Exception:

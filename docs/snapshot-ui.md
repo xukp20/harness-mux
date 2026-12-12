@@ -54,10 +54,15 @@ the underlying turn running.
 * Only existing private Unix sockets are considered. Managed records must match
   their path, process and provider. Windows and forced proxy mode show local
   metadata with Codex unavailable. The indexed list requires a recognized
-  server handshake at version 0.177.0 or later and `useStateDbOnly`. Unknown builds can still expose
-  loaded metadata. Duplicate loaded ownership blocks observation of that thread.
+  server handshake at version 0.177.0 or later and `useStateDbOnly`. Conflicting
+  Codex version tokens disable index reads. Unknown builds can still expose loaded
+  metadata. Ownership is checked across providers before filtering or paging.
+  A thread loaded on multiple endpoints is excluded with `doubleLoaded`.
   Connections can affect server telemetry, operating-system access times and
   logs. SSH uses strict host keys without updates, forwarding or control sockets.
+  Observation checks the effective route with `ssh -G`. If it requires
+  `ProxyJump` or `ProxyCommand`, the observer reports `proxyUnsupported` because
+  it cannot enforce these settings on a child connection. Ordinary RPC is unchanged.
   Only configure peers with a known safe ping. Missing capabilities stop at ping.
 * Up to six nodes refresh concurrently, normally every five seconds. Failed
   probes back off with jitter up to a minute. Age uses local monotonic time.
@@ -74,6 +79,10 @@ the underlying turn running.
 ## Changes only
 
 `--events --format jsonl` runs in the foreground. Each source starts silently.
+Each refresh checks the latest turn of at most 16 loaded or newly idle Codex
+threads per node, prioritizing those active on the preceding refresh. Each
+check reads one turn and retains only its ID and status. `incompleteCoverage`
+signals that some checks could not be completed. Idle alone never implies success.
 A change emits only `v`, `eventId`, `node`, `harness`, `shortId`, `kind`,
 `observedAt` and `locatorHint`. Kinds are `needs_input`, `approval`, `failed`,
 `completed` and `gap`. The short ID is a digest. Recovery rebuilds the baseline.
