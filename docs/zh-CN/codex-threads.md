@@ -45,12 +45,16 @@ hmux create --provider PROVIDER_ID --title "Review" --cwd /abs/project \
   --model gpt-6.2-sol --effort high --context-window 100000 --auto-compact-token-limit 80000 \
   --request-id CREATE_REQ
 hmux fork --thread SOURCE_THREAD --provider TARGET_PROVIDER_ID --title "Experiment" --request-id FORK_REQ
-hmux resume --thread THREAD_ID --request-id RESUME_REQ
+hmux resume --session codex:THREAD_ID --service-tier fast --effort persistent --request-id RESUME_REQ
 ```
 
 - 不带 `--message` 的 `create`/`fork` 只建线程不启动回合；追加 `--message "..." --wait` 立即执行并等待结果。
 - 完全访问且无审批为固定任务设定；未知原生反向请求绝不自动批准，须如实报告等待中。
 - 自定义上下文窗口与首轮前模型/强度独立持久化，冷恢复自动带回；修改已加载线程的上下文上限或切换 Provider 请使用 `fork`。原生子代理继承父线程 Provider。
+- Codex 的 `create`、`fork`、`resume` 和空闲时的 `send` 支持 `--service-tier`，无需编辑 `config.toml`。用 `fast` 开启优先服务（返回 `priority`），用 `default` 将默认快速档切回标准速度。也可传 `priority`、`ultrafast`、`flex` 等，具体取决于模型支持。跨节点指定档位要求远端 harness-mux v0.9.1+。
+- 省略档位时，恢复或发送沿用线程档位。普通分叉使用目标端新线程的默认配置，不继承父线程档位。
+- `resume` 可热切换已加载线程的模型、推理强度和档位，包括 Desktop 中打开的线程。Codex 0.177.3+ 同步等待变更生效，较早版本（如 0.167.x）仅异步入队，立即读回的快照可能略有延迟。空线程暂时无法读回快照时，返回 `settingsUpdated: true` 确认已受理并省略档位。`--effort` 支持 `persistent` 及模型自定义的非空值。
+- 有活跃回合时，`resume --message` 会在修改设置前拒绝模型、推理强度或档位覆盖。
 
 ## 发送、中断与单线程 `wait`
 
@@ -67,8 +71,8 @@ hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INT_REQ
 | --- | --- |
 | `followup`（默认） | 线程活跃时 `steer` 追问，空闲时启动新回合。 |
 | `start` | 仅在空闲时启动新回合；已有活跃回合则拒绝。 |
-| `steer` | 要求存在活跃回合；追问期间不可修改模型或推理强度。 |
-| `queue` | 提交原生队列输入；不返回 `turnId`，不可配 `--wait`、`--reply-to` 或模型/强度覆盖。 |
+| `steer` | 要求存在活跃回合。不可修改模型、推理强度或档位，活跃时的 `followup` 同样受限。 |
+| `queue` | 提交原生队列输入，不返回 `turnId`。不可配 `--wait`、`--reply-to` 或模型、推理强度、档位覆盖。 |
 
 - 投递受理不等于推理完成，有限超时也不代表远端回合已停止；重试前请保留原 `--request-id` 先读状态与回执。
 - 多目标混合 `wait`（线程 + 会话 + inbox + 标记）及完整退出码表（`0`–`7`、`130`）见 [inbox-wait.md](inbox-wait.md)。

@@ -8,8 +8,62 @@ from typing import Any
 
 from ..config import ConfigUsageError
 from ..runtime import Runtime, discover_binary
-from ..tasks import Tasks
+from ..tasks import Tasks, validate_send_mode
 from .base import DriverCapabilities, HarnessNotInstalledError, UnsupportedCapabilityError
+
+
+def validate_service_tier(harness: str, service_tier: str | None) -> None:
+    if service_tier is not None and harness != "codex":
+        raise UnsupportedCapabilityError(harness, "service_tier", f"Harness '{harness}' does not support --service-tier")
+
+
+async def _send(tasks, row, message, *, mode, model, effort, service_tier, wait, timeout, request_id):
+    async def deliver():
+        return await tasks.send(row, message, mode=mode, model=model, effort=effort,
+                                service_tier=service_tier, message_id=request_id)
+
+    if request_id:
+        description = {"command": "send", "thread": row["id"], "body": message, "mode": mode,
+                       "model": model, "effort": effort}
+        if service_tier is not None:
+            description["serviceTier"] = service_tier
+        receipt = await tasks.mutate(request_id, description, deliver)
+    else:
+        receipt = await deliver()
+    if wait:
+        receipt.update(await tasks.wait(row, receipt["turnId"], timeout))
+    return receipt
+
+
+async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, service_tier,
+                         message, mode, wait, timeout, request_id, actor):
+    async def create():
+        return await tasks.create(provider=provider, source=source, title=title, cwd=cwd, model=model,
+                                  effort=effort, service_tier=service_tier, context={})
+
+    if request_id:
+        description = {
+            "op": "driver.fork" if source else "driver.create", "source": source["id"] if source else None,
+            "provider": provider, "title": title, "cwd": cwd, "model": model, "effort": effort,
+            "message": message, "actor": actor,
+        }
+        if message is not None and mode != "followup":
+            description["mode"] = mode
+        if service_tier is not None:
+            description["serviceTier"] = service_tier
+        res = await tasks.mutate(request_id, description, create)
+    else:
+        res = await create()
+    res["harness"] = "codex"
+    res["sessionId"] = res["threadId"]
+    if source is None:
+        res["nativeSessionId"] = res["threadId"]
+    if message is not None:
+        row = {"id": res["threadId"], "modelProvider": res["provider"]}
+        res.update(await _send(tasks, row, message, mode=mode, model=model, effort=effort,
+                               service_tier=service_tier, wait=wait, timeout=timeout,
+                               request_id=request_id + ":send" if request_id else None))
+    return res
 
 
 class CodexDriver:
@@ -130,9 +184,11 @@ class CodexDriver:
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        service_tier: str | None = None,
         permission_mode: str | None = None,
         ephemeral: bool = False,
         message: str | None = None,
+        mode: str = "followup",
         wait: bool = False,
         timeout: float = 3600.0,
         request_id: str | None = None,
@@ -146,29 +202,24 @@ class CodexDriver:
                 "ephemeral",
                 "Codex threads are persisted by app-server and do not support --ephemeral",
             )
-        tasks = self._ensure_tasks()
-        res = await tasks.create(
-            provider=provider, title=title, cwd=cwd, model=model, effort=effort, context={}
-        )
-        res["harness"] = "codex"
-        res["sessionId"] = res["threadId"]
-        res["nativeSessionId"] = res["threadId"]
         if message is not None:
-            row = {"id": res["threadId"], "modelProvider": res["provider"]}
-            receipt = await tasks.send(row, message, model=model, effort=effort, message_id=request_id)
-            res.update(receipt)
-            if wait:
-                res.update(await tasks.wait(row, receipt["turnId"], timeout))
-        return res
+            validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
+        return await _create_thread(
+            self._ensure_tasks(), source=None, provider=provider, title=title, cwd=cwd, model=model,
+            effort=effort, service_tier=service_tier, message=message, mode=mode, wait=wait, timeout=timeout,
+            request_id=request_id, actor=actor,
+        )
 
     async def send(
         self,
         session_id: str,
         message: str,
         *,
+        mode: str = "followup",
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        service_tier: str | None = None,
         permission_mode: str | None = None,
         wait: bool = False,
         timeout: float = 3600.0,
@@ -177,13 +228,13 @@ class CodexDriver:
     ) -> dict[str, Any]:
         if permission_mode is not None:
             raise UnsupportedCapabilityError("codex", "permission_mode")
+        validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier)
         tasks = self._ensure_tasks()
         row = await tasks.resolve(thread=session_id, provider=provider, ensure_catalog=True)
-        res = await tasks.send(row, message, model=model, effort=effort, message_id=request_id)
+        res = await _send(tasks, row, message, mode=mode, model=model, effort=effort,
+                          service_tier=service_tier, wait=wait, timeout=timeout, request_id=request_id)
         res["harness"] = "codex"
         res["sessionId"] = row["id"]
-        if wait:
-            res.update(await tasks.wait(row, res["turnId"], timeout))
         return res
 
     async def list_sessions(
@@ -258,8 +309,10 @@ class CodexDriver:
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        service_tier: str | None = None,
         permission_mode: str | None = None,
         message: str | None = None,
+        mode: str = "followup",
         wait: bool = False,
         timeout: float = 3600.0,
         request_id: str | None = None,
@@ -267,17 +320,12 @@ class CodexDriver:
     ) -> dict[str, Any]:
         if permission_mode is not None:
             raise UnsupportedCapabilityError("codex", "permission_mode")
+        if message is not None:
+            validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
         tasks = self._ensure_tasks()
         source = await tasks.resolve(thread=source_session_id, ensure_catalog=True)
-        res = await tasks.create(
-            provider=provider, source=source, title=title, cwd=cwd, model=model, effort=effort, context={}
+        return await _create_thread(
+            tasks, source=source, provider=provider, title=title, cwd=cwd, model=model,
+            effort=effort, service_tier=service_tier, message=message, mode=mode, wait=wait, timeout=timeout,
+            request_id=request_id, actor=actor,
         )
-        res["harness"] = "codex"
-        res["sessionId"] = res["threadId"]
-        if message is not None:
-            row = {"id": res["threadId"], "modelProvider": res["provider"]}
-            receipt = await tasks.send(row, message, model=model, effort=effort, message_id=request_id)
-            res.update(receipt)
-            if wait:
-                res.update(await tasks.wait(row, receipt["turnId"], timeout))
-        return res

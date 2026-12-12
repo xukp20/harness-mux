@@ -18,22 +18,25 @@ import uuid
 
 from . import __version__
 from .compat import LEGACY_REMOTE_COMMAND, RUNTIME_PREFIX, env_get, external_message, hmux_command_missing
-from .config import ConfigUsageError, resolve_state_dir
+from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir
 from .drivers import (
     DriverDeliveryUnknownError,
     DriverRegistry,
     HarnessNotInstalledError,
     SessionOverlayStore,
     UnsupportedCapabilityError,
+    resolve_driver_route,
     wait_driver_sessions,
 )
+from .drivers.codex import validate_service_tier
+from .drivers.detached import validate_detached_effort
 from .drivers.wait import session_cursor_key
 from .inbox import ConsumerBusyError, CursorStore, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
 from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
 from .state import FileLock, atomic_json, detect_network_fs, key, locked, private_dir, read_json
-from .tasks import Tasks, TERMINAL, select_name
+from .tasks import Tasks, TERMINAL, select_name, validate_send_mode
 from .transport import RpcError, TransportError
 from .tunnel import TunnelUsageError, deregister_ephemeral_tunnel, register_ephemeral_tunnel
 
@@ -577,7 +580,19 @@ async def _dispatch_driver_rpc(
         return res
 
     body = args.get("message")
+    service_tier = args.get("serviceTier")
+    codex_kwargs = {"service_tier": service_tier} if service_tier is not None else {}
     if op in {"driver.create", "driver.send", "driver.fork"}:
+        if harness:
+            harness = normalize_harness_name(harness)
+            validate_service_tier(harness, service_tier)
+            validate_detached_effort(harness, args.get("effort"))
+            if harness == "codex" and body is not None:
+                mode = args.get("mode", "followup")
+                validate_send_mode(mode, wait=args.get("wait"), model=args.get("model"),
+                                   effort=args.get("effort"), service_tier=service_tier,
+                                   allow_steer=op == "driver.send")
+                codex_kwargs["mode"] = mode
         if external and not sender:
             raise RuntimeFailure("External writes require --as or --sender attribution")
         if external and body is not None:
@@ -630,7 +645,7 @@ async def _dispatch_driver_rpc(
             create_kwargs["agent"] = args.get("agent")
         elif args.get("agent") is not None:
             raise ConfigUsageError("--agent is only supported with --harness acp")
-        res = await drv.create(**create_kwargs)
+        res = await drv.create(**create_kwargs, **codex_kwargs)
         if res.get("sessionId") and not res.get("purged"):
             await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
         res["node"] = node_id
@@ -642,6 +657,8 @@ async def _dispatch_driver_rpc(
     if harness is None or harness == "all":
         rec = registry.store.find_session(session_id=sid, name=sname)
         harness = rec["harness"]
+        validate_service_tier(harness, service_tier)
+        validate_detached_effort(harness, args.get("effort"))
         sid = rec["sessionId"]
     elif harness != "codex":
         rec = registry.store.find_session(harness=harness, session_id=sid, name=sname)
@@ -674,6 +691,7 @@ async def _dispatch_driver_rpc(
         res = await drv.send(
             str(sid),
             str(body),
+            **codex_kwargs,
             provider=args.get("provider"),
             model=args.get("model"),
             effort=args.get("effort"),
@@ -700,6 +718,7 @@ async def _dispatch_driver_rpc(
     elif op == "driver.fork":
         res = await drv.fork(
             str(sid),
+            **codex_kwargs,
             title=args.get("title"),
             cwd=args.get("cwd"),
             provider=args.get("provider"),
@@ -761,6 +780,25 @@ async def dispatch_rpc_request(
     request_id = envelope.get("requestId") or str(uuid.uuid4())
     sender = envelope.get("sender")
     external = bool(envelope.get("external"))
+
+    if op in {"create", "fork", "resume", "send", "driver.create", "driver.send", "driver.fork"}:
+        for field in ("effort", "serviceTier"):
+            value = args.get(field)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ConfigUsageError(f"{field} must be a non-empty string")
+        if args.get("serviceTier") is None:
+            args.pop("serviceTier", None)
+        if not op.startswith("driver."):
+            if args.get("harness") is not None:
+                harness = normalize_harness_name(args["harness"])
+                validate_service_tier(harness, args.get("serviceTier"))
+                route, _, _ = resolve_driver_route(op, harness)
+                if route != op:
+                    raise ConfigUsageError(f"Native RPC '{op}' is Codex-only. Use '{route}' for harness '{harness}'.")
+            if args.get("message") is not None:
+                validate_send_mode(args.get("mode", "followup"), wait=args.get("wait"), model=args.get("model"),
+                                   effort=args.get("effort"), service_tier=args.get("serviceTier"),
+                                   allow_steer=op not in {"create", "fork"})
 
     # Dispatch zero-Codex ops (`tunnel.*` and `driver.*`) BEFORE touching Codex Runtime.
     if op == "tunnel.register":
@@ -870,6 +908,7 @@ async def dispatch_rpc_request(
                 "tunnelOps": list(TUNNEL_RPC_OPS),
                 "readOnlyWatch": True,
                 "driverReadCursor": True,
+                "codexServiceTier": True,
             },
         }
 
@@ -961,6 +1000,7 @@ async def dispatch_rpc_request(
         )
 
     if op in {"create", "fork", "resume", "send"}:
+        service_tier = args.get("serviceTier")
         if external and not sender:
             raise RuntimeFailure("External writes require --as or --sender attribution")
         body = args.get("message")
@@ -989,6 +1029,7 @@ async def dispatch_rpc_request(
                     cwd=args.get("cwd"),
                     model=args.get("model"),
                     effort=args.get("effort"),
+                    service_tier=service_tier,
                     context=context,
                 ),
             )
@@ -1001,7 +1042,8 @@ async def dispatch_rpc_request(
                 result = await tasks.mutate(
                     request_id,
                     {"op": op, "thread": row["id"], "args": args, "actor": sender},
-                    lambda: tasks.resume(row, model=args.get("model"), effort=args.get("effort"), context=context),
+                    lambda: tasks.resume(row, model=args.get("model"), effort=args.get("effort"),
+                                         service_tier=service_tier, context=context, with_message=body is not None),
                 )
 
         if body is not None:
@@ -1015,6 +1057,7 @@ async def dispatch_rpc_request(
                     "mode": args.get("mode", "followup"),
                     "model": args.get("model"),
                     "effort": args.get("effort"),
+                    **({"serviceTier": service_tier} if service_tier is not None else {}),
                 },
                 lambda: tasks.send(
                     row,
@@ -1022,6 +1065,7 @@ async def dispatch_rpc_request(
                     mode=args.get("mode", "followup"),
                     model=args.get("model"),
                     effort=args.get("effort"),
+                    service_tier=service_tier,
                     message_id=send_id,
                     consumer=args.get("consumer"),
                 ),

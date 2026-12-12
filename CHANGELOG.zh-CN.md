@@ -4,6 +4,11 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.9.1] - 2026-12-12
+
+- Codex 的 `create`、`fork`、`resume` 和空闲时的 `send` 支持 `--service-tier`、`--effort persistent` 及自定义推理强度。跨节点指定档位时先检查远端能力，未指定时兼容 v0.9.0 回执。
+- 按 Codex 0.177.3 协议更新已加载线程的设置，修复 `resume --session codex:<id>` 路由。有活跃回合时，`resume --message` 在修改设置前拒绝覆盖。Codex 驱动发送时遵循 `--mode`。
+
 ## [0.9.0] - 2026-12-09
 
 ### 新功能

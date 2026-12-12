@@ -48,6 +48,59 @@ def active_turn(thread):
     return next((x for x in reversed(thread.get("turns", [])) if x.get("status") == "inProgress"), None)
 
 
+def _has_active_status(thread):
+    status = thread.get("status")
+    return isinstance(status, dict) and status.get("type") == "active"
+
+
+def _check_resume_idle(thread):
+    if _has_active_status(thread) or active_turn(thread):
+        raise RuntimeFailure("Resume with a message cannot change settings during an active turn")
+
+
+def validate_send_mode(mode, *, wait=False, model=None, effort=None, service_tier=None, allow_steer=True):
+    if mode not in ("followup", "start", "steer", "queue"):
+        raise RuntimeFailure("Unknown delivery mode")
+    if mode == "steer" and not allow_steer:
+        raise RuntimeFailure("Steer requires an active turn")
+    if mode == "queue" and wait:
+        raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
+    if mode in ("queue", "steer") and (model or effort or service_tier):
+        label = "Native queue" if mode == "queue" else "Steer"
+        raise RuntimeFailure(f"{label} cannot change model, effort or service tier")
+
+
+def _unmaterialized(error: RpcError) -> bool:
+    message = str(error).lower()
+    return "ephemeral" not in message and any(
+        token in message for token in ("not materialized", "list_turns", "no rollout found")
+    )
+
+
+async def _thread_with_turns(c, thread_id, *, metadata=None):
+    try:
+        thread = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": True}))["thread"]
+    except RpcError as error:
+        if not _unmaterialized(error):
+            raise
+        thread = {"id": thread_id, "turns": []}
+    # An empty rollout can hide an active turn. Only the thread status may be visible.
+    if not thread.get("turns") and not _has_active_status(thread):
+        if metadata is None:
+            metadata = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": False}))["thread"]
+        if _has_active_status(metadata):
+            thread = {**thread, "status": metadata["status"]}
+    return thread
+
+
+def _snapshot_fields(result, service_tier):
+    fields = {k: result[k] for k in ("serviceTier", "settingsUpdated", "warning") if k in result}
+    if service_tier not in (None, "default") and "serviceTier" in result and result["serviceTier"] is None:
+        warning = f"The model or enabled features may not support service tier {service_tier!r}."
+        fields["warning"] = (fields.get("warning", "") + " " + warning).strip()
+    return fields
+
+
 class Tasks:
     def __init__(self, runtime: Runtime):
         self.runtime = runtime
@@ -254,7 +307,12 @@ class Tasks:
         if current.get("model") is not None:
             return current
         # Before the first user turn, native storage has no model/effort record.
-        page = await c.request("thread/turns/list", {"threadId": thread_id, "limit": 1})
+        try:
+            page = await c.request("thread/turns/list", {"threadId": thread_id, "limit": 1})
+        except RpcError as error:
+            if not _unmaterialized(error):
+                raise
+            page = {}
         if not page.get("data"):
             initial = read_json(self.initial_path(thread_id), {})
             return {**current, "model": initial.get("model"), "reasoningEffort": initial.get("effort")}
@@ -264,18 +322,42 @@ class Tasks:
         if config:
             atomic_json(self.binding_path(thread), config)
 
-    async def _resume(self, c, row, *, model=None, effort=None, context=None):
+    async def _resume(self, c, row, *, model=None, effort=None, service_tier=None, context=None):
         config = self.context(row["id"])
-        loaded = await self.loaded_ids(c)
+        loaded = row["id"] in await self.loaded_ids(c)
         current = await self.settings(c, row["id"])
-        if row["id"] in loaded and not model and not effort and not context:
-            # Native resume can reset an empty loaded thread's model to defaults.
-            # An existing in-memory session already holds its launch configuration.
-            return {"thread": current, "model": current.get("model"),
-                "reasoningEffort": current.get("reasoningEffort"), "alreadyLoaded": True}
-        if context:
-            if row["id"] in loaded and any(config.get(k) != v for k,v in context.items()):
+        if loaded:
+            if context and any(config.get(k) != v for k,v in context.items()):
                 raise RuntimeFailure("A loaded thread cannot reliably change its context limit; fork with the new limit")
+            if not model and not effort and service_tier is None:
+                # Native resume can reset an empty loaded thread's model to defaults.
+                return {"thread": current, "model": current.get("model"),
+                    "reasoningEffort": current.get("reasoningEffort"), "alreadyLoaded": True}
+            overrides = {"model": model, "effort": effort, "serviceTier": service_tier}
+            update = {"threadId": row["id"], **{k: v for k, v in overrides.items() if v is not None}}
+            try:
+                await c.request("thread/settings/update", update)
+            except RpcError as error:
+                code = error.error.get("code")
+                # str(error) prefixes every server message with the requested method.
+                message = error.error.get("message", "").lower()
+                variant = message.partition("unknown variant")[2].lstrip(" :`'\"")
+                missing_method = (
+                    "method not found" in message or "unknown method" in message
+                    or variant.startswith("thread/settings/update")
+                )
+                if code != -32601 and not (code == -32600 and missing_method):
+                    raise
+            else:
+                # Update returns {}. Only a separate, override-free resume can confirm the tier.
+                try:
+                    return await c.request("thread/resume", {"threadId": row["id"], "excludeTurns": True})
+                except RpcError as error:
+                    if not _unmaterialized(error):
+                        raise
+                    return {"thread": current, "model": model or current.get("model"),
+                        "reasoningEffort": effort or current.get("reasoningEffort"), "settingsUpdated": True}
+        if context:
             config = {**config, **context}
         params = {"threadId": row["id"], "excludeTurns": True,
             "approvalPolicy": "never", "sandbox": "danger-full-access"}
@@ -283,22 +365,30 @@ class Tasks:
         effort = effort or current.get("reasoningEffort")
         if model:
             params["model"] = model
+        if service_tier is not None:
+            params["serviceTier"] = service_tier
         if effort:
             config = {**config, "model_reasoning_effort": effort}
         if config:
             params["config"] = config
         result = await c.request("thread/resume", params)
+        if loaded:
+            result["warning"] = "Server lacks thread/settings/update. Legacy thread/resume may ignore loaded thread overrides."
         self.save_context(row["id"], {k:v for k,v in config.items() if k in {"model_context_window", "model_auto_compact_token_limit"}})
         return result
 
-    async def resume(self, row, *, model=None, effort=None, context=None):
+    async def resume(self, row, *, model=None, effort=None, service_tier=None, context=None, with_message=False):
         async with self.connection(row, start=True) as (ep, c):
-            result = await self._resume(c, row, model=model, effort=effort, context=context)
+            if with_message and (model or effort or service_tier):
+                metadata = (await c.request("thread/read", {"threadId": row["id"], "includeTurns": False}))["thread"]
+                _check_resume_idle(metadata)
+                _check_resume_idle(await _thread_with_turns(c, row["id"], metadata=metadata))
+            result = await self._resume(c, row, model=model, effort=effort, service_tier=service_tier, context=context)
             return {"threadId": row["id"], "provider": ep.provider,
                 "model": result.get("model"), "effort": result.get("reasoningEffort"),
-                "context": self.context(row["id"]), "resumed": True}
+                "context": self.context(row["id"]), "resumed": True, **_snapshot_fields(result, service_tier)}
 
-    async def create(self, *, provider=None, source=None, title=None, cwd=None, model=None, effort=None, context=None):
+    async def create(self, *, provider=None, source=None, title=None, cwd=None, model=None, effort=None, service_tier=None, context=None):
         requested = provider or (source.get("modelProvider") if source else None)
         ep = await self.runtime.endpoint(requested)
         provider = ep.provider
@@ -307,6 +397,8 @@ class Tasks:
         if effort:
             config["model_reasoning_effort"] = effort
         params = {"approvalPolicy": "never", "sandbox": "danger-full-access", "modelProvider": provider}
+        if service_tier is not None:
+            params["serviceTier"] = service_tier
         if config:
             params["config"] = config
         if model:
@@ -317,8 +409,8 @@ class Tasks:
             # Fork at a completed turn boundary; do not fork a moving history.
             source_ep = await self._endpoint_for_row(source, start=False)
             async with source_ep.rpc() as sc:
-                current = (await sc.request("thread/read", {"threadId": source["id"], "includeTurns": True}))["thread"]
-                if active_turn(current):
+                current = await _thread_with_turns(sc, source["id"])
+                if _has_active_status(current) or active_turn(current):
                     raise RuntimeFailure("Fork requires a completed turn boundary; wait or interrupt first")
                 settings = await self.settings(sc, source["id"])
                 if not model and settings.get("model"):
@@ -333,16 +425,18 @@ class Tasks:
             if title:
                 await c.request("thread/name/set", {"threadId": row["id"], "name": title})
         self.save_context(row["id"], {k:v for k,v in config.items() if k in {"model_context_window", "model_auto_compact_token_limit"}})
-        atomic_json(self.initial_path(row["id"]), {"threadId": row["id"], "model": result.get("model"), "effort": result.get("reasoningEffort")})
-        return {"threadId": row["id"], "provider": ep.provider, "model": result.get("model"),
-            "effort": result.get("reasoningEffort"), "context": self.context(row["id"]), "created": True}
+        initial = {"threadId": row["id"], "model": result.get("model"),
+            "effort": result.get("reasoningEffort"), "serviceTier": result.get("serviceTier")}
+        atomic_json(self.initial_path(row["id"]), initial)
+        return {**initial, "provider": ep.provider, "context": self.context(row["id"]), "created": True,
+            **_snapshot_fields(result, service_tier)}
 
     async def _anchor_consumer_before_send(self, c, thread_id, current, *, delivery, consumer):
         if not consumer:
             return
         turns = current.get("turns", [])
-        if delivery == "steer" or (delivery == "queue" and active_turn(current)):
-            active = active_turn(current)
+        active = active_turn(current)
+        if delivery in ("steer", "queue") and active and active.get("id"):
             active_id = active["id"]
             baseline = None
             for idx, turn in enumerate(turns):
@@ -357,44 +451,37 @@ class Tasks:
                 acked_state=None, seen_item_counts={active_id: seen_count},
             )
         else:
-            prev = turns[-1] if turns else None
+            prev = next((turn for turn in reversed(turns) if turn.get("id")), None)
             baseline = prev["id"] if prev else None
             acked = {"turnId": prev["id"], "status": prev.get("status")} if prev else None
             await self.cursors.anchor_thread(
                 consumer, thread_id, baseline_turn_id=baseline, acked_state=acked,
             )
 
-    async def send(self, row, message, *, mode="followup", model=None, effort=None, message_id=None, consumer=None):
+    async def send(self, row, message, *, mode="followup", model=None, effort=None, service_tier=None, message_id=None, consumer=None):
+        validate_send_mode(mode, model=model, effort=effort, service_tier=service_tier)
         message_id = message_id or str(uuid.uuid4())
         async with self.connection(row, start=True) as (ep, c):
             await self._resume(c, row)
-            try:
-                current = (await c.request("thread/read", {"threadId": row["id"], "includeTurns": True}))["thread"]
-            except RpcError as err:
-                msg = str(err).lower()
-                if any(tok in msg for tok in ("list_turns", "not materialized", "includeturns")):
-                    current = {"id": row["id"], "turns": []}
-                else:
-                    raise
+            current = await _thread_with_turns(c, row["id"])
             active = active_turn(current)
-            delivery = "steer" if mode == "followup" and active else mode
-            if delivery == "followup":
-                delivery = "start"
-            if delivery == "queue":
-                if model or effort:
-                    raise RuntimeFailure("Native queue uses the thread model; change it in an idle start/resume first")
+            if mode == "queue":
                 await self._anchor_consumer_before_send(c, row["id"], current, delivery="queue", consumer=consumer)
-                return await self._queue(ep, row, message, model, effort)
+                return await self._queue(ep, row, message, model, effort, service_tier)
+            if (_has_active_status(current) or active) and not (active and active.get("id")):
+                raise RuntimeFailure("Thread is active but its turn ID is unavailable. Wait for idle or use queue.")
+            delivery = mode
+            if mode == "followup":
+                delivery = "steer" if active else "start"
+                validate_send_mode(delivery, model=model, effort=effort, service_tier=service_tier)
             if delivery == "steer":
                 if not active:
                     raise RuntimeFailure("Steer requires an active turn")
-                if model or effort:
-                    raise RuntimeFailure("Steer cannot change model or effort; wait for idle and start")
                 await self._anchor_consumer_before_send(c, row["id"], current, delivery="steer", consumer=consumer)
                 response = await c.request("turn/steer", {"threadId": row["id"],
                     "expectedTurnId": active["id"], "input": text_input(message), "clientUserMessageId": message_id})
                 turn_id = response["turnId"]
-            elif delivery == "start":
+            else:
                 if active:
                     raise RuntimeFailure("Start requires an idle thread; use followup, steer or queue")
                 await self._anchor_consumer_before_send(c, row["id"], current, delivery="start", consumer=consumer)
@@ -403,19 +490,18 @@ class Tasks:
                     params["model"] = model
                 if effort:
                     params["effort"] = effort
+                if service_tier is not None:
+                    params["serviceTier"] = service_tier
                 response = await c.request("turn/start", params)
                 turn_id = response["turn"]["id"]
-            else:
-                raise RuntimeFailure("Unknown delivery mode")
             result = {"threadId": row["id"], "provider": ep.provider, "turnId": turn_id,
                 "delivery": delivery, "clientUserMessageId": message_id, "accepted": True}
             if consumer:
                 result["consumerAnchored"] = consumer
             return result
 
-    async def _queue(self, ep, row, message, model, effort):
-        if model or effort:
-            raise RuntimeFailure("Native queue uses the thread model; change it in an idle start/resume first")
+    async def _queue(self, ep, row, message, model, effort, service_tier=None):
+        validate_send_mode("queue", model=model, effort=effort, service_tier=service_tier)
         command = [ep.binary, "queue", "--remote", "unix://"+ep.socket, "--thread", row["id"], "--message", message]
         spawn_kwargs = {}
         if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):

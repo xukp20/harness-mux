@@ -15,6 +15,7 @@ Invoke `hmux` from the owning wheel environment or `PATH`; for tool-sources inst
 ## Fast-Path Commands
 
 ```bash
+# create/fork/resume or idle send support --service-tier fast|default and --effort persistent
 hmux doctor --format text  # inspect Codex providers & servers
 hmux find --name "Task title"  # resolve thread ID (never guess ambiguous titles)
 hmux create --provider PROVIDER_ID --title "Review" --cwd /abs/repo --model MODEL --effort high --context-window 100000 --request-id REQ1

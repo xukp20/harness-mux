@@ -45,12 +45,16 @@ hmux create --provider PROVIDER_ID --title "Review" --cwd /abs/project \
   --model gpt-6.2-sol --effort high --context-window 100000 --auto-compact-token-limit 80000 \
   --request-id CREATE_REQ
 hmux fork --thread SOURCE_THREAD --provider TARGET_PROVIDER_ID --title "Experiment" --request-id FORK_REQ
-hmux resume --thread THREAD_ID --request-id RESUME_REQ
+hmux resume --session codex:THREAD_ID --service-tier fast --effort persistent --request-id RESUME_REQ
 ```
 
 - `create` and `fork` without `--message` create a thread without starting a turn; add `--message "..." --wait` to execute immediately.
 - Full access and no approvals are fixed task settings. Unknown native server-to-client requests are never auto-approved and must be reported as waiting.
 - Custom context limits (and pre-first-turn model/effort) are persisted separately so cold resumes preserve them; changing a loaded thread's context window or provider requires `fork`. Native subagents inherit their parent's provider.
+- Codex `create`, `fork`, `resume` and idle `send` accept `--service-tier` without editing `config.toml`. Use `fast` (reported as `priority`) for priority service or `default` for standard speed even when configured for fast service. Other values include `priority`, `ultrafast` and `flex`, subject to model support. Remote overrides require harness-mux v0.9.1+.
+- Omit the tier to leave it unchanged on resume or send. A plain fork uses the target's new-thread default, independent of the parent's tier.
+- `resume` updates model, effort and tier on loaded threads, including those open in Desktop. Codex 0.177.3+ waits for changes to take effect, while earlier versions such as 0.167.x queue them asynchronously, so an immediate snapshot may lag. If an empty thread has no readable snapshot, `settingsUpdated: true` confirms acceptance and the tier is omitted. `--effort` accepts `persistent` and non-empty model-specific values.
+- `resume --message` rejects model, effort or tier changes before applying them if a turn is active.
 
 ## Send, Interrupt & Single-Thread `wait`
 
@@ -67,8 +71,8 @@ hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INT_REQ
 | --- | --- |
 | `followup` (default) | Steer an active turn, or start a new turn when idle. |
 | `start` | Start only when idle; refuse an active turn. |
-| `steer` | Require an active turn; model and effort cannot change during steering. |
-| `queue` | Submit native queued input; returns no `turnId` and cannot use `--wait`, `--reply-to`, or model/effort overrides. |
+| `steer` | Requires an active turn. Model, effort and tier overrides are rejected, including during active `followup`. |
+| `queue` | Queues input without a `turnId`. Rejects `--wait`, `--reply-to` and model, effort or tier overrides. |
 
 - Inspect both exit code and returned `delivery` / `turnId` / `status`: acceptance does not prove inference completed, and a finite `--timeout` does not stop a running turn. Retain `--request-id` and read thread/receipt state before retrying.
 - For multi-target `wait` (combining threads, sessions, inboxes, `--consumer`, `--wake-on-marker`) and the canonical exit-code table (`0`–`7`, `130`), see [inbox-wait.md](inbox-wait.md).

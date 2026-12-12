@@ -30,6 +30,13 @@ from .runner import (
 from .store import SessionOverlayStore, decode_event_cursor, encode_event_cursor
 
 
+def validate_detached_effort(harness: str, effort: str | None) -> None:
+    allowed = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    if harness in ("pi", "agy", "__session_auto__") and effort is not None and effort not in allowed:
+        target = "non-Codex sessions" if harness == "__session_auto__" else harness
+        raise ConfigUsageError(f"Invalid --effort {effort!r} for {target}. Expected one of {', '.join(allowed)}")
+
+
 class DetachedCliDriver:
     """Common lifecycle implementation for detached single-turn CLI harnesses."""
 
@@ -189,6 +196,7 @@ class DetachedCliDriver:
                 "effort",
                 f"Harness '{self.name}' does not support --effort",
             )
+        validate_detached_effort(self.name, effort)
         effective_perm = permission_mode or self.driver_config.get("permissionMode")
         if permission_mode is not None:
             if not self.capabilities.supports_permission_mode:

@@ -38,6 +38,8 @@ from .drivers import (
     run_driver_worker,
     wait_driver_sessions,
 )
+from .drivers.codex import validate_service_tier
+from .drivers.detached import validate_detached_effort
 from .drivers.wait import session_cursor_key
 from .drivers.watch import (
     extract_quiet_text,
@@ -139,7 +141,8 @@ def parser():
 
     def config(q, context=True):
         q.add_argument("--model")
-        q.add_argument("--effort", choices=["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+        q.add_argument("--effort", help="none | minimal | low | medium | high | xhigh | max | ultra | persistent or a custom Codex effort")
+        q.add_argument("--service-tier", help="Codex service tier (e.g. fast, priority, ultrafast, flex, default)")
         if context:
             q.add_argument("--context-window", type=int)
             q.add_argument("--auto-compact-token-limit", type=int)
@@ -1001,6 +1004,10 @@ async def _run_local_driver_command(
 
     # Validate route through single source of truth
     rpc_op, _, canonical = resolve_driver_route(command, effective_harness)
+    service_tier = getattr(args, "service_tier", None)
+    validate_service_tier(canonical, service_tier)
+    validate_detached_effort(canonical, getattr(args, "effort", None))
+    tier_kwargs = {"service_tier": service_tier} if service_tier is not None else {}
 
     if command == "list":
         return await drv_registry.list_all_sessions(
@@ -1063,7 +1070,7 @@ async def _run_local_driver_command(
         }
         if canonical == "acp":
             create_kwargs["agent"] = getattr(args, "agent", None)
-        res = await driver.create(**create_kwargs)
+        res = await driver.create(**create_kwargs, **tier_kwargs)
         if res.get("sessionId") and not res.get("purged"):
             # Initialize missing anchor at 0 so consumer sees turn 1 events even with --wait,
             # while idempotent request-id replays never reset already-consumed progress.
@@ -1102,6 +1109,8 @@ async def _run_local_driver_command(
         res = await driver.send(
             str(resolved_sid),
             body,
+            **({"mode": send_mode} if canonical == "codex" else {}),
+            **tier_kwargs,
             provider=getattr(args, "provider", None),
             model=getattr(args, "model", None),
             effort=getattr(args, "effort", None),
@@ -1130,6 +1139,7 @@ async def _run_local_driver_command(
     if command == "fork":
         res = await driver.fork(
             str(resolved_sid),
+            **tier_kwargs,
             title=getattr(args, "title", None),
             cwd=getattr(args, "cwd", None),
             provider=getattr(args, "provider", None),
@@ -1170,6 +1180,24 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     )
 
     eff_harness = _infer_effective_harness(args)
+    if command == "resume" and eff_harness == "__session_auto__":
+        raise UsageFailure(
+            "Remote resume requires an explicit Codex target. Use --thread, --name, "
+            "--session codex:<id> or --harness codex with --session."
+        )
+    service_tier = getattr(args, "service_tier", None)
+    if eff_harness not in (None, "__session_auto__"):
+        validate_service_tier(eff_harness, service_tier)
+    if eff_harness is not None:
+        # Bare sessions resolve through the remote non-Codex overlay, even on older nodes.
+        validate_detached_effort(eff_harness, getattr(args, "effort", None))
+    if service_tier is not None:
+        ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=30.0)
+        if not (ping.get("capabilities") or {}).get("codexServiceTier"):
+            raise RemoteRpcError(
+                f"Remote node '{spec.name}' does not support --service-tier. Upgrade remote harness-mux to v0.9.1+.",
+                exit_code=2, error_type="UnsupportedRemoteCapability", node=spec.name,
+            )
     if command in {"create", "fork", "send", "read", "status", "interrupt", "list"} and (
         command == "status"
         or eff_harness == "__session_auto__"
@@ -1198,6 +1226,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         if remote_drv_consumer and not registry.is_same_bus(spec):
             remote_drv_consumer = registry.qualify_sender(remote_drv_consumer)
         drv_args: dict = {
+            **({"serviceTier": service_tier} if service_tier is not None else {}),
             "harness": canonical_harness,
             "agent": getattr(args, "agent", None),
             "ephemeral": bool(getattr(args, "ephemeral", False)),
@@ -1287,6 +1316,7 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
                 "use cross-node `wait` or have the remote task write to its own/shared bus"
             )
         rpc_args: dict = {
+            **({"serviceTier": service_tier} if service_tier is not None else {}),
             "provider": getattr(args, "provider", None),
             "thread": getattr(args, "thread", None) or getattr(args, "session", None),
             "name": getattr(args, "name", None),
@@ -1755,6 +1785,10 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         raise UsageFailure("Idle timeout must be nonnegative")
     if command in {"list", "read"} and getattr(args, "limit", None) is not None and args.limit < 0:
         raise UsageFailure("--limit must be nonnegative")
+    for field in ("effort", "service_tier"):
+        value = getattr(args, field, None)
+        if value is not None and not value.strip():
+            raise UsageFailure(f"--{field.replace('_', '-')} must not be empty or whitespace")
     for field in ["context_window", "auto_compact_token_limit"]:
         value = getattr(args, field, None)
         if value is not None and value <= 0:
@@ -1791,7 +1825,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
 
     # Fast check whether multi-node or qualified-target resolution is needed at all.
     single_session_has_colon = (
-        command in {"status", "send", "read", "interrupt", "fork"}
+        command in {"status", "send", "read", "interrupt", "fork", "resume"}
         and isinstance(getattr(args, "session", None), str)
         and ":" in str(args.session)
     )
@@ -1833,8 +1867,13 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         node_arg = q_node
         patched_vars = {**vars(args), "session": q_bare}
         if q_harness:
+            if args.harness is not None and normalize_harness_name(args.harness) != normalize_harness_name(q_harness):
+                raise UsageFailure(f"Conflicting harness targets: --harness '{args.harness}' vs --session '{raw_sess}'")
             patched_vars["harness"] = q_harness
         args = argparse.Namespace(**patched_vars)
+
+    if command == "resume" and args.harness:
+        resolve_driver_route(command, args.harness)
 
     if command == "watch":
         return await _run_watch_command(args, registry=registry, node_arg=node_arg)
@@ -2108,6 +2147,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         description.pop("harness", None)
     if description.get("permission_mode") is None:
         description.pop("permission_mode", None)
+    if description.get("service_tier") is None:
+        description.pop("service_tier", None)
     if description.get("agent") is None:
         description.pop("agent", None)
     if not description.get("ephemeral"):
@@ -2336,6 +2377,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 cwd=args.cwd,
                 model=args.model,
                 effort=args.effort,
+                service_tier=args.service_tier,
                 context=context,
             ),
         )
@@ -2344,7 +2386,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         result = await tasks.mutate(
             request_id,
             description,
-            lambda: tasks.resume(row, model=args.model, effort=args.effort, context=context),
+            lambda: tasks.resume(row, model=args.model, effort=args.effort, service_tier=args.service_tier,
+                                 context=context, with_message=body is not None),
         )
     elif command == "read":
         if getattr(args, "cursor", None) is not None:
@@ -2377,6 +2420,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 "mode": getattr(args, "mode", "followup"),
                 "model": args.model,
                 "effort": args.effort,
+                **({"service_tier": args.service_tier} if args.service_tier is not None else {}),
             },
             lambda: tasks.send(
                 row,
@@ -2384,6 +2428,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 mode=getattr(args, "mode", "followup"),
                 model=args.model,
                 effort=args.effort,
+                service_tier=args.service_tier,
                 message_id=send_id,
                 consumer=consumer,
             ),

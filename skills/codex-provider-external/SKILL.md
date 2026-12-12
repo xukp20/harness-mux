@@ -14,6 +14,7 @@ Invoke `hmux --external` from the owning wheel environment or `PATH`; for tool-s
 ## Fast-Path Commands
 
 ```bash
+# create/fork/resume or idle send support --service-tier fast|default and --effort persistent
 hmux --external doctor --format text  # verify Codex providers & reachability
 hmux --external find --name "Task title"  # resolve title before writing
 hmux --external read --thread THREAD_ID  # read-only thread inspection

@@ -4,6 +4,11 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.9.1] - 2026-12-12
+
+- Codex `create`, `fork`, `resume` and idle `send` accept `--service-tier`, `--effort persistent` and custom effort values. Remote tier overrides check support before delivery. Omitting the tier preserves v0.9.0 receipts.
+- Aligned loaded thread updates with Codex 0.177.3 and fixed `resume --session codex:<id>`. Active `resume --message` now rejects overrides before changing settings. Codex driver sends honor `--mode`.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
