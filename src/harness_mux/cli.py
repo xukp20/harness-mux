@@ -5,6 +5,9 @@ import argparse
 import asyncio
 from dataclasses import asdict
 import json
+import os
+import shlex
+import subprocess
 from pathlib import Path
 import sys
 import uuid
@@ -38,13 +41,16 @@ from .drivers import (
     run_driver_worker,
     wait_driver_sessions,
 )
-from .drivers.codex import validate_service_tier
-from .drivers.detached import validate_detached_effort
+from .drivers.base import decorate_fork_result
+from .drivers.codex import validate_permission_mode, validate_service_tier
+from .drivers.detached import select_last_turn, validate_detached_effort
 from .drivers.wait import session_cursor_key
 from .drivers.watch import (
     extract_quiet_text,
     format_doctor_text,
     format_list_text,
+    format_models_text,
+    quiet_warnings,
     format_read_text,
     format_status_text,
     format_turn_result_text,
@@ -74,7 +80,7 @@ from .rpc import (
 )
 from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
 from .state import private_dir, read_json
-from .tasks import Tasks, TERMINAL, run_watcher, select_name
+from .tasks import Tasks, TERMINAL, THREAD_OPERATIONS, run_watcher, select_name, validate_native_command
 from .transport import RpcError, TransportError
 from .tunnel import (
     TunnelUsageError,
@@ -173,8 +179,22 @@ def parser():
         if name == "list":
             q.add_argument("--limit", type=int, help="Limit returned rows (newest first)")
             q.add_argument("--format", choices=["json", "text"], default="json")
+    q = commands.add_parser("models", help="List models from the reachable Codex catalog")
+    q.add_argument("--provider")
+    q.add_argument("--node", dest="models_node")
+    q.add_argument("--format", choices=["json", "text"], default="json")
+    for name in THREAD_OPERATIONS:
+        description = ("Request compaction of one idle, loaded Codex thread. May incur model charges. "
+                       "Success confirms acceptance only, completion is unknown." if name == "compact"
+                       else f"{name.capitalize()} one Codex thread.")
+        q = commands.add_parser(name, help=description, description=description)
+        target(q)
+        mutation(q)
     for name in ["create", "fork"]:
-        q = commands.add_parser(name)
+        guidance = ("Without a message, Codex only creates a branch. Claude and Pi automatically send "
+                    "'Continue from forked context.' as the first turn, which may incur charges."
+                    if name == "fork" else None)
+        q = commands.add_parser(name, description=guidance, help=guidance)
         if name == "fork":
             target(q)
         else:
@@ -206,7 +226,8 @@ def parser():
         q = commands.add_parser(name)
         target(q)
         if name == "read":
-            q.add_argument("--limit", type=int)
+            q.add_argument("--limit", type=int, help="Recent Codex turns (0: metadata only) or driver events (0: unlimited)")
+            q.add_argument("--last", action="store_true", help="Only the latest turn, including all available driver events")
             q.add_argument("--cursor", help="Read events incrementally after an opaque cursor")
             q.add_argument("--format", choices=["json", "text", "quiet"], default="json")
         if name == "status":
@@ -617,12 +638,32 @@ def _read_text_input(inline_text: str | None, file_path: str | None) -> str | No
     return file_text
 
 
+def _mail_result(args, result, node="local"):
+    if args.mail_command in {"check", "list", "ack"}:
+        return {**result, "effectiveReader": result.get("reader") or "unknown", "mailNode": node}
+    if args.mail_command != "send":
+        return result
+    address = (result.get("message") or {}).get("from")
+    scope = result.get("scope")
+    command = None
+    if address and scope:
+        argv = ["hmux", "--node", node, "mail", "check", "--scope", scope, "--as", address]
+        command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+    out = {**result, "replyAddress": address or "unknown", "replyNode": node, "checkCommand": command}
+    if (args.home or args.config_file or args.bus_dir or args.state_dir
+            or any(env_get(k) for k in ("HMUX_CONFIG_FILE", "HMUX_BUS_DIR", "HMUX_STATE_DIR"))):
+        out["checkHint"] = "Reuse the same environment and global home, config, state and bus path options."
+    return out
+
+
 def _render_output(args, result) -> str:
     fmt = getattr(args, "format", "json")
     if fmt == "json":
         return json.dumps(result, ensure_ascii=True, indent=2)
     if fmt == "quiet":
-        return extract_quiet_text(result)
+        return extract_quiet_text(result, last=getattr(args, "last", False))
+    if args.command == "models":
+        return format_models_text(result, endpoint_default=args.provider is None)
     if args.command == "list":
         return format_list_text(result)
     if args.command == "read":
@@ -1005,6 +1046,7 @@ async def _run_local_driver_command(
     # Validate route through single source of truth
     rpc_op, _, canonical = resolve_driver_route(command, effective_harness)
     service_tier = getattr(args, "service_tier", None)
+    validate_permission_mode(canonical, getattr(args, "permission_mode", None))
     validate_service_tier(canonical, service_tier)
     validate_detached_effort(canonical, getattr(args, "effort", None))
     tier_kwargs = {"service_tier": service_tier} if service_tier is not None else {}
@@ -1154,13 +1196,14 @@ async def _run_local_driver_command(
         )
         if res.get("sessionId"):
             await _maybe_anchor_driver_consumer(str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
-        return res
+        return decorate_fork_result(res, canonical, body)
     if command == "read":
-        return await driver.read(
+        res = await driver.read(
             str(resolved_sid),
-            limit=getattr(args, "limit", None),
-            cursor=getattr(args, "cursor", None),
+            limit=1 if canonical == "codex" and args.last else args.limit,
+            cursor=args.cursor,
         )
+        return select_last_turn(res) if args.last and canonical != "codex" else res
     if command == "status":
         return await driver.status(str(resolved_sid))
     if command == "interrupt":
@@ -1168,18 +1211,39 @@ async def _run_local_driver_command(
     raise UsageFailure(f"Unsupported driver command: {command}")
 
 
+def _validate_target_options(args, harness, actor):
+    command = args.command
+    if command in {"create", "fork", "send"}:
+        validate_permission_mode(harness or "codex", args.permission_mode)
+    if command == "read":
+        if args.last and (args.limit is not None or args.cursor is not None):
+            raise UsageFailure("--last cannot be combined with --limit or --cursor")
+        if harness in (None, "codex") and args.cursor is not None:
+            raise UnsupportedCapabilityError("codex", "cursor", "Codex threads do not support --cursor incremental reads")
+    if command == "models":
+        validate_native_command(command, provider=args.provider)
+    if command in THREAD_OPERATIONS:
+        if args.session is not None and harness in (None, "__session_auto__"):
+            raise UsageFailure("Use --session codex:ID or --harness codex --session ID")
+        resolve_driver_route(command, normalize_harness_name(args.harness))
+        validate_native_command(command, thread=args.thread if args.thread is not None else args.session,
+                                name=args.name, provider=args.provider, request_id=args.request_id,
+                                actor=actor, external=args.external)
+
+
 async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor: str | None, explicit_actor: str | None, body: str | None, request_id: str) -> dict:
     command = args.command
+    eff_harness = _infer_effective_harness(args)
+    _validate_target_options(args, eff_harness, explicit_actor if args.external else actor)
     transport = SshTransport(spec)
     qualified_sender = registry.qualify_sender(explicit_actor if args.external else actor)
     mutating = (
-        command in {"create", "fork", "resume", "send", "interrupt"}
+        command in {"create", "fork", "resume", "send", "interrupt"} or command in THREAD_OPERATIONS
         or (command == "server" and args.server_command != "status")
         or (command == "inbox" and args.inbox_command == "push")
         or (command == "mail" and args.mail_command in {"send", "ack"})
     )
 
-    eff_harness = _infer_effective_harness(args)
     if command == "resume" and eff_harness == "__session_auto__":
         raise UsageFailure(
             "Remote resume requires an explicit Codex target. Use --thread, --name, "
@@ -1191,6 +1255,36 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
     if eff_harness is not None:
         # Bare sessions resolve through the remote non-Codex overlay, even on older nodes.
         validate_detached_effort(eff_harness, getattr(args, "effort", None))
+    capability = {"models": "codexModels", "archive": "codexArchive",
+                  "unarchive": "codexUnarchive", "compact": "codexCompact"}.get(command)
+    if command == "read":
+        if eff_harness in (None, "codex"):
+            if args.last or args.limit is not None:
+                capability = "codexReadLimit"
+        elif args.last:
+            capability = "driverReadLast"
+    if capability:
+        ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=30.0)
+        caps = ping.get("capabilities")
+        if not isinstance(caps, dict) or caps.get(capability) is not True:
+            hint = " Omit --last/--limit only to explicitly read all history." if command == "read" else ""
+            raise RemoteRpcError(
+                f"Remote node '{spec.name}' lacks {capability} for {command}. "
+                f"Upgrade both harness-mux clients to v0.9.2+.{hint}",
+                exit_code=2, error_type="UnsupportedRemoteCapability", node=spec.name,
+            )
+    if command == "models" or command in THREAD_OPERATIONS:
+        params = {"provider": args.provider} if args.provider is not None else {}
+        if command == "models":
+            return await transport.call(command, params, origin_node=registry.local_node_id, mutating=False, timeout=45.0)
+        if args.name is not None:
+            params["name"] = args.name
+        else:
+            params["thread"] = args.thread or args.session
+        return await transport.call(
+            command, params, request_id=request_id, sender=qualified_sender,
+            origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=60.0,
+        )
     if service_tier is not None:
         ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=30.0)
         if not (ping.get("capabilities") or {}).get("codexServiceTier"):
@@ -1249,10 +1343,12 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
             "turn": getattr(args, "turn", None),
         }
         call_timeout = 60.0
+        if command == "read" and args.last:
+            drv_args["last"] = True
         if drv_args.get("wait"):
             call_timeout = drv_args["timeout"] + 30.0 if drv_args["timeout"] else None
         try:
-            return await transport.call(
+            result = await transport.call(
                 rpc_op,
                 drv_args,
                 request_id=request_id,
@@ -1262,6 +1358,9 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
                 mutating=mutating,
                 timeout=call_timeout,
             )
+            if command == "fork":
+                return decorate_fork_result(result, canonical_harness or result.get("harness"), body)
+            return result
         except RemoteRpcError as err:
             if "Unsupported RPC op: driver." in str(err):
                 raise RemoteRpcError(
@@ -1293,13 +1392,9 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         return await transport.call(command, rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
     if command == "read":
-        if getattr(args, "cursor", None) is not None:
-            raise UnsupportedCapabilityError(
-                "codex",
-                "cursor",
-                "Codex threads do not support --cursor incremental reads; omit --cursor",
-            )
         rpc_args = {"thread": args.thread or getattr(args, "session", None), "name": args.name, "provider": args.provider}
+        if args.last or args.limit is not None:
+            rpc_args["limit"] = 1 if args.last else args.limit
         return await transport.call("read", rpc_args, origin_node=registry.local_node_id, timeout=45.0)
 
     if command == "interrupt":
@@ -1335,10 +1430,11 @@ async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor:
         call_timeout = 60.0
         if rpc_args["wait"]:
             call_timeout = rpc_args["timeout"] + 30.0 if rpc_args["timeout"] else None
-        return await transport.call(
+        result = await transport.call(
             command, rpc_args, request_id=request_id, sender=qualified_sender,
             origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
         )
+        return decorate_fork_result(result, "codex", body) if command == "fork" else result
 
     if command == "commit":
         return await transport.call("commit", {"token": args.token}, origin_node=registry.local_node_id, timeout=30.0)
@@ -1770,9 +1866,13 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             home_overrides={"codex": Path(args.home)} if args.home else None,
         )
 
+    if command == "models" and args.models_node is not None:
+        if args.node is not None and args.node.strip() != args.models_node.strip():
+            raise UsageFailure("Conflicting --node values for models")
+        args.node = args.models_node
     actor, explicit_actor = _resolve_actor(args)
     mutating = (
-        command in {"create", "fork", "resume", "send", "reply", "interrupt"}
+        command in {"create", "fork", "resume", "send", "reply", "interrupt"} or command in THREAD_OPERATIONS
         or (command == "server" and args.server_command != "status")
         or (command == "inbox" and args.inbox_command == "push")
         or (command == "mail" and args.mail_command in {"send", "ack"})
@@ -1793,39 +1893,13 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         value = getattr(args, field, None)
         if value is not None and value <= 0:
             raise RuntimeFailure("Context limits must be positive")
-    body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
-    if command == "send" and body is None:
-        raise UsageFailure("send requires --message or --message-file")
-    raw_body = body
-    if args.external and body is not None:
-        body = external_message(explicit_actor, body)
-    if command == "create":
-        eff_h_check = _infer_effective_harness(args)
-        if getattr(args, "agent", None) is not None and eff_h_check != "acp":
-            raise UsageFailure("--agent is only supported with --harness acp")
-        if getattr(args, "ephemeral", False):
-            if body is None:
-                raise UsageFailure("--ephemeral requires --message or --message-file")
-            if eff_h_check in (None, "codex"):
-                raise UnsupportedCapabilityError(
-                    "codex",
-                    "ephemeral",
-                    "Codex threads are persisted by app-server and do not support --ephemeral",
-                )
-    if command in {"create", "send"} and getattr(args, "format", "json") == "quiet" and not getattr(args, "wait", False):
-        raise UsageFailure("--format quiet requires --wait on create/send")
-    if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
-        raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
-    if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
-        raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
-
     node_arg = _resolve_node_arg(args)
     if node_arg == "all" and command not in {"list", "find", "doctor"}:
         raise UsageFailure("--node all is only supported for read-only discovery commands: list, find, doctor, node inventory")
 
     # Fast check whether multi-node or qualified-target resolution is needed at all.
     single_session_has_colon = (
-        command in {"status", "send", "read", "interrupt", "fork", "resume"}
+        (command in {"status", "send", "read", "interrupt", "fork", "resume"} or command in THREAD_OPERATIONS)
         and isinstance(getattr(args, "session", None), str)
         and ":" in str(args.session)
     )
@@ -1872,6 +1946,35 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             patched_vars["harness"] = q_harness
         args = argparse.Namespace(**patched_vars)
 
+    if command in THREAD_OPERATIONS or command in {"create", "fork", "send", "read", "models"}:
+        _validate_target_options(args, _infer_effective_harness(args), explicit_actor if args.external else actor)
+
+    body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
+    if command == "send" and body is None:
+        raise UsageFailure("send requires --message or --message-file")
+    raw_body = body
+    if args.external and body is not None:
+        body = external_message(explicit_actor, body)
+    if command == "create":
+        eff_h_check = _infer_effective_harness(args)
+        if getattr(args, "agent", None) is not None and eff_h_check != "acp":
+            raise UsageFailure("--agent is only supported with --harness acp")
+        if getattr(args, "ephemeral", False):
+            if body is None:
+                raise UsageFailure("--ephemeral requires --message or --message-file")
+            if eff_h_check in (None, "codex"):
+                raise UnsupportedCapabilityError(
+                    "codex",
+                    "ephemeral",
+                    "Codex threads are persisted by app-server and do not support --ephemeral",
+                )
+    if command in {"create", "send"} and getattr(args, "format", "json") == "quiet" and not getattr(args, "wait", False):
+        raise UsageFailure("--format quiet requires --wait on create/send")
+    if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
+        raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
+    if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
+        raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
+
     if command == "resume" and args.harness:
         resolve_driver_route(command, args.harness)
 
@@ -1896,7 +1999,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 res = await _dispatch_remote_command(
                     args, registry, spec, actor=actor, explicit_actor=explicit_actor, body=raw_body, request_id=request_id
                 )
-                return {"node": spec.name, "ok": True, **res}
+                return {"node": spec.name, "ok": True, **res, "requestedNode": spec.name}
             except Exception as error:
                 return {"node": spec.name, "ok": False, "error": str(error)}
 
@@ -1927,9 +2030,10 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         is_layer2 = command in {"mail", "inbox"}
         remote_spec = registry.resolve_layer2(node_arg) if is_layer2 else registry.resolve_layer1(node_arg)
         if remote_spec is not None:
-            return await _dispatch_remote_command(
+            result = await _dispatch_remote_command(
                 args, registry, remote_spec, actor=actor, explicit_actor=explicit_actor, body=raw_body, request_id=request_id
             )
+            return _mail_result(args, result, remote_spec.name) if command == "mail" else result
 
     # Local Layer 1 SessionDriver dispatch (zero Codex dependency for claude/pi/agy/dsh and `list --harness all`)
     eff_harness = _infer_effective_harness(args)
@@ -2196,7 +2300,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 raise UsageFailure("mail send requires an identity via --as, --sender, or HMUX_AGENT")
             tasks.presence.touch(actor, armed=False)
             mail_body = _read_text_input(args.body, args.body_file)
-            return await tasks.mail.send(
+            result = await tasks.mail.send(
                 scope=scope,
                 sender=actor,
                 to=args.to or None,
@@ -2212,18 +2316,19 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 notify_inbox=args.notify_inbox,
                 inbox_store=tasks.inboxes if args.notify_inbox else None,
             )
+            return _mail_result(args, result)
         if args.mail_command == "check":
             if not actor:
                 raise UsageFailure("mail check requires a reader identity via --as, --sender, or HMUX_AGENT")
             if args.limit < 0:
                 raise UsageFailure("--limit must be nonnegative")
             tasks.presence.touch(actor, armed=False)
-            return await tasks.mail.check(scope=scope, reader=actor, limit=args.limit)
+            return _mail_result(args, await tasks.mail.check(scope=scope, reader=actor, limit=args.limit))
         if args.mail_command == "list":
             if not actor:
                 raise UsageFailure("mail list requires a reader identity via --as, --sender, or HMUX_AGENT")
             tasks.presence.touch(actor, armed=False)
-            return await tasks.mail.list_mail(
+            result = await tasks.mail.list_mail(
                 scope=scope,
                 reader=actor,
                 state=args.mail_state,
@@ -2231,12 +2336,13 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                 broadcast_only=args.broadcast_only,
                 limit=args.limit,
             )
+            return _mail_result(args, result)
         if args.mail_command == "read":
             return tasks.mail.read_mail(scope=scope, mail_id=args.mail_id)
         if not actor:
             raise UsageFailure("mail ack requires a reader identity via --as, --sender, or HMUX_AGENT")
         tasks.presence.touch(actor, armed=False)
-        return await tasks.mail.ack(
+        result = await tasks.mail.ack(
             scope=scope,
             reader=actor,
             mail_id=args.mail_id,
@@ -2244,6 +2350,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             broadcast_only=args.broadcast_only,
             note=args.note,
         )
+        return _mail_result(args, result)
 
     if command == "inbox":
         if args.inbox_command == "push":
@@ -2316,14 +2423,16 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
 
         return await tasks.mutate(request_id, description, server_operation)
     if command in {"list", "find"}:
-        rows = await tasks.list(args.provider, args.archived)
         if command == "find":
-            return {"thread": select_name(rows, args.name)}
-        if args.name:
-            rows = [r for r in rows if args.name.casefold() in (r.get("name") or "").casefold()]
-        if getattr(args, "limit", None) is not None:
-            rows = rows[: args.limit]
-        return {"threads": rows}
+            return {"thread": select_name(await tasks.list(args.provider, args.archived), args.name)}
+        filters = {k: v for k, v in (("name", args.name), ("limit", args.limit)) if v is not None}
+        return {"threads": await tasks.list(args.provider, args.archived, **filters)}
+    if command == "models":
+        return await tasks.models(args.provider)
+    if command in THREAD_OPERATIONS:
+        return await tasks.manage_thread(command, thread=args.thread or args.session, name=args.name,
+                                         provider=args.provider, request_id=request_id,
+                                         actor=explicit_actor if args.external else actor, external=args.external)
     if command == "wait":
         if not is_multi_wait:
             row = await tasks.resolve(local_threads[0] if local_threads else None, local_names[0] if local_names else None, args.provider)
@@ -2390,13 +2499,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
                                  context=context, with_message=body is not None),
         )
     elif command == "read":
-        if getattr(args, "cursor", None) is not None:
-            raise UnsupportedCapabilityError(
-                "codex",
-                "cursor",
-                "Codex threads do not support --cursor incremental reads; omit --cursor",
-            )
-        return {"thread": await tasks.read(row)}
+        limit = 1 if args.last else args.limit
+        return {"thread": await tasks.read(row, limit=limit) if limit is not None else await tasks.read(row)}
     elif command == "interrupt":
         return await tasks.mutate(request_id, description, lambda: tasks.interrupt(row, args.turn))
     elif command == "reply":
@@ -2438,7 +2542,7 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
             result.update(tasks.launch_watcher(row, receipt["turnId"], destination, send_id, timeout=0))
         if args.wait:
             result.update(await tasks.wait(row, receipt["turnId"], args.timeout))
-    return result
+    return decorate_fork_result(result, "codex", body) if command == "fork" else result
 
 
 def main(argv=None):
@@ -2454,7 +2558,13 @@ def main(argv=None):
             check()
         # ASCII JSON survives Windows legacy console encodings; JSON decoders
         # recover the original Unicode titles, messages and paths exactly.
-        print(output, flush=True)
+        if getattr(args, "format", None) == "quiet":
+            if output:
+                print(output, end="" if output.endswith("\n") else "\n", flush=True)
+            for warning in quiet_warnings(result, last=getattr(args, "last", False)):
+                print(warning, file=sys.stderr)
+        else:
+            print(output, flush=True)
         for callback in commit_callbacks:
             callback()
         return status_code(result)

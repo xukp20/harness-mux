@@ -101,6 +101,14 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.method, 'bad/method')
             self.assertEqual(caught.exception.error, error)
 
+    async def test_missing_result_is_not_a_compact_ack(self):
+        async with self.rpc() as rpc:
+            request = asyncio.create_task(rpc.request('thread/compact/start', {'threadId': 't'}))
+            message = await self.incoming.get()
+            await self.send({'id': message['id']})
+            with self.assertRaises(TransportError):
+                await request
+
     async def test_timeout_and_late_reply_do_not_misroute_next_response(self):
         async with self.rpc() as rpc:
             request = asyncio.create_task(rpc.request('slow', {}, timeout=.03))

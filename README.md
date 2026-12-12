@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.9.0-blue?style=flat-square" alt="Version 0.9.0" />
+  <img src="https://img.shields.io/badge/version-0.9.2-blue?style=flat-square" alt="Version 0.9.2" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
@@ -51,7 +51,7 @@
 
 | Harness | Layer 1 Driver (`--harness`) | Layer 2 Bus (`mail` / `inbox`) | Verified CLI / Profiles | Setup Guide |
 | --- | --- | --- | --- | --- |
-| **Codex** | Native `app-server` SSOT + multi-provider isolation | Full (`agent-mailbox`) | `0.162.0` – `0.174.0` (Win/Linux/macOS) | [docs/harnesses/codex.md](docs/harnesses/codex.md) |
+| **Codex** | Native `app-server` SSOT + multi-provider isolation | Full (`agent-mailbox`) | `0.162.0` – `0.174.0` (earlier Win/Linux/macOS checks)<br>`0.177.3` (local Linux schema checks and isolated tests) | [docs/harnesses/codex.md](docs/harnesses/codex.md) |
 | **Claude Code** | Native detached CLI (`stream-json`, `fork`, `--permission-mode`) | Full (`agent-mailbox`) | `2.1.337` – `2.1.339` (Win/Linux/macOS) | [docs/harnesses/claude.md](docs/harnesses/claude.md) |
 | **Gemini / AGY** | Native detached CLI (`agy` `stream-json`, `--effort`, `--permission-mode`) | Full (`agent-mailbox`) | `agy 1.5.26` (Win/Linux/macOS) | [docs/harnesses/gemini.md](docs/harnesses/gemini.md) |
 | **DSH** | Native detached CLI (`--profile headless --json`, `--permission-mode`) | Full (`agent-mailbox`) | `0.2.2-rc.5` (Win/Linux/macOS) | [docs/harnesses/dsh.md](docs/harnesses/dsh.md) |
@@ -115,7 +115,11 @@ hmux tunnel down win-laptop
 # Keep official Codex App untouched while running an isolated third-party provider thread
 hmux create --provider my-provider --title "Deep Audit" --cwd /abs/repo --model gpt-6.2-sol --effort high
 hmux send --thread <WORK_THREAD> --message "Verify edge cases" --reply-to <OFFICIAL_LEAD_THREAD>
+hmux models --provider my-provider --format text
+hmux read --thread <WORK_THREAD> --last --format quiet
 ```
+
+Codex rejects `--permission-mode` with exit `2`. Tasks use full access with no approval prompts. See [Codex threads](docs/codex-threads.md) for archive, restore and potentially billable asynchronous compaction.
 
 ---
 
@@ -123,7 +127,7 @@ hmux send --thread <WORK_THREAD> --message "Verify edge cases" --reply-to <OFFIC
 
 ### Option 1: Portable Release Bundle (Recommended, Includes Skills & Dependencies)
 
-Download `harness-mux-v0.9.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v0.9.2-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -132,7 +136,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-0.9.0-py3-none-any.whl
+python -m pip install harness_mux-0.9.2-py3-none-any.whl
 hmux doctor
 ```
 

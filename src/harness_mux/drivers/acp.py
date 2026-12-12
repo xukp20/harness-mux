@@ -57,6 +57,8 @@ from .runner import (
     _pid_create_time,
     _terminate_pid_tree,
     _update_session_if_turn_owned,
+    acp_completion_fields,
+    acp_session_patch,
     interrupt_session_process,
     merge_deferred_receipt,
     pid_matches_alive,
@@ -303,6 +305,19 @@ def _cancel_sentinel_path(store: SessionOverlayStore, session_id: str, turn_id: 
     return store.session_dir("acp", session_id) / f".cancel-{turn_id}"
 
 
+def _prompt_completion(raw: Any) -> dict[str, Any]:
+    reason = raw if isinstance(raw, str) else None
+    key = reason.strip().lower() if reason else ""
+    fields = {"stopReason": reason, "truncated": False}
+    if key in {"max_tokens", "max_turn_requests"}:
+        limit = "token" if key == "max_tokens" else "turn request"
+        fields.update(truncated=True, completionWarning=f"Reached the {limit} limit. The answer may be incomplete.")
+    elif key not in {"end_turn", "cancelled", "refusal"}:
+        problem = "Unknown" if key else "Missing or invalid"
+        fields.update(truncated=None, completionWarning=f"{problem} stop reason. Normal completion is unconfirmed.")
+    return fields
+
+
 def run_acp_worker(
     store: SessionOverlayStore,
     spec: dict[str, Any],
@@ -365,6 +380,7 @@ def run_acp_worker(
     child_pgid: int | None = None
     final_status = "failed"
     final_error: str | None = None
+    completion: dict[str, Any] = {}
     last_text_chunks: list[str] = []
     last_text_bytes = 0
     exit_code: int | None = None
@@ -376,6 +392,19 @@ def run_acp_worker(
     acp_modes: Any = initial_sess.get("acpModes")
     acp_models: Any = initial_sess.get("acpModels")
 
+    def _receipt_result() -> dict[str, Any]:
+        return {
+            "harness": harness,
+            "agent": agent_name,
+            "sessionId": session_id,
+            "nativeSessionId": native_session_id,
+            "turnId": turn_id,
+            "status": final_status,
+            "singleTurnOnly": single_turn_only,
+            "accepted": True,
+            **completion,
+        }
+
     def _finish_receipt(state: str, err: str | None = None) -> bool:
         if not request_id:
             return True
@@ -384,16 +413,7 @@ def run_acp_worker(
                 request_id,
                 state=state,
                 session_id=session_id,
-                result={
-                    "harness": harness,
-                    "agent": agent_name,
-                    "sessionId": session_id,
-                    "nativeSessionId": native_session_id,
-                    "turnId": turn_id,
-                    "status": final_status,
-                    "singleTurnOnly": single_turn_only,
-                    "accepted": True,
-                },
+                result=_receipt_result(),
                 error=err,
                 reservation_id=reservation_id,
             )
@@ -622,17 +642,20 @@ def run_acp_worker(
                         last_text_bytes = _append_bounded(
                             last_text_chunks, text, last_text_bytes, MAX_COLLECTED_TEXT_BYTES
                         )
-                        store.append_event(
-                            harness,
-                            session_id,
-                            {
-                                "kind": "assistant_delta",
-                                "severity": "info",
-                                "turnId": turn_id,
-                                "text": text[:MAX_STDOUT_LINE_BYTES],
-                                "summary": text[:200],
-                            },
-                        )
+                        # One ACP frame may exceed the per-event text limit.
+                        for offset in range(0, len(text), MAX_STDOUT_LINE_BYTES):
+                            part = text[offset:offset + MAX_STDOUT_LINE_BYTES]
+                            store.append_event(
+                                harness,
+                                session_id,
+                                {
+                                    "kind": "assistant_delta",
+                                    "severity": "info",
+                                    "turnId": turn_id,
+                                    "text": part,
+                                    "summary": part[:200],
+                                },
+                            )
                 elif utype == "agent_thought_chunk":
                     thought = _extract_content_text(update.get("content"))
                     if thought:
@@ -845,8 +868,11 @@ def run_acp_worker(
                     final_status = "failed"
                     final_error = f"ACP session/prompt error: {err.get('message') if isinstance(err, dict) else err}"
             else:
-                p_result = prompt_resp.get("result") if isinstance(prompt_resp.get("result"), dict) else {}
-                stop_reason = str(p_result.get("stopReason") or "end_turn").strip().lower()
+                p_result = prompt_resp.get("result")
+                if not isinstance(p_result, dict):
+                    raise RuntimeError("ACP session/prompt returned an invalid result")
+                completion = _prompt_completion(p_result.get("stopReason"))
+                stop_reason = (completion["stopReason"] or "").strip().lower()
                 if stop_reason == "cancelled":
                     final_status = "interrupted"
                     final_error = "Session interrupted by user"
@@ -938,7 +964,7 @@ def run_acp_worker(
             native_session_id = final_native_id
             if not already_marked_interrupted:
                 sev = (
-                    "info"
+                    ("warning" if completion.get("completionWarning") else "info")
                     if final_status == "completed"
                     else ("warning" if final_status in {"interrupted", "waitingForInput", "permission_denied"} else "error")
                 )
@@ -961,6 +987,7 @@ def run_acp_worker(
                         "text": preview_text or None,
                         "summary": (preview_text[:200] if preview_text else (final_error or f"Turn {turn_id} {final_status}")),
                         **({"error": final_error} if final_error else {}),
+                        **completion,
                     },
                     _locked=True,
                 )
@@ -981,6 +1008,7 @@ def run_acp_worker(
                 "lastAssistantPreview": preview,
                 "acpSuppressedReplays": suppressed_replay_count,
                 "acpDeniedPermissions": denied_permissions,
+                **acp_session_patch(completion),
             }
             if acp_capabilities is not None:
                 patch["acpCapabilities"] = acp_capabilities
@@ -1003,16 +1031,7 @@ def run_acp_worker(
                     cur.get("deferredReceipts"),
                     request_id=str(request_id or cur.get("activeRequestId")),
                     state=receipt_state,
-                    result={
-                        "harness": harness,
-                        "agent": agent_name,
-                        "sessionId": session_id,
-                        "nativeSessionId": native_session_id,
-                        "turnId": turn_id,
-                        "status": final_status,
-                        "singleTurnOnly": single_turn_only,
-                        "accepted": True,
-                    },
+                    result=_receipt_result(),
                     error=final_error,
                     reservation_id=reservation_id or cur.get("activeReservationId"),
                 )
@@ -1028,6 +1047,7 @@ def run_acp_worker(
         "turnId": turn_id,
         "status": final_status,
         "exitCode": exit_code,
+        **completion,
     }
 
 
@@ -1293,7 +1313,10 @@ class AcpDriver(DetachedCliDriver):
                     break
                 if fresh.get("activeTurnId") != turn_id:
                     _attach_caps(fresh)
+                    if fresh.get("lastTurnId") != turn_id:
+                        break
                     worker_terminated_early = True
+                    result.update(acp_completion_fields(None, fresh, turn_id))
                     result["status"] = fresh.get("status") or result.get("status")
                     if fresh.get("nativeSessionId"):
                         result["nativeSessionId"] = fresh["nativeSessionId"]

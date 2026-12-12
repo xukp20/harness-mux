@@ -16,8 +16,10 @@ from .base import (
     ACTIVE_SESSION_STATUSES,
     DriverCapabilities,
     HarnessNotInstalledError,
+    IMPLICIT_FORK_PROMPT,
     TERMINAL_SESSION_STATUSES,
     UnsupportedCapabilityError,
+    decorate_fork_result,
     require_driver_capability,
 )
 from .runner import (
@@ -28,6 +30,16 @@ from .runner import (
     wait_for_turn_completion,
 )
 from .store import SessionOverlayStore, decode_event_cursor, encode_event_cursor
+
+
+def select_last_turn(result: dict[str, Any]) -> dict[str, Any]:
+    """Filter events without moving the scan cursor or borrowing another turn after log rotation."""
+    session = result["session"]
+    events = result["events"]
+    target = session.get("activeTurnId") or session.get("lastTurnId")
+    if not target:
+        target = next((e["turnId"] for e in reversed(events) if e.get("turnId")), None)
+    return {**result, "events": [e for e in events if target and e.get("turnId") == target]}
 
 
 def validate_detached_effort(harness: str, effort: str | None) -> None:
@@ -513,7 +525,7 @@ class DetachedCliDriver:
             },
         )
         if replayed is not None:
-            return replayed
+            return decorate_fork_result(replayed, self.name, message)
 
         # Fork inherits source cwd by default so native CLI session storage resolves cleanly.
         target_cwd = cwd or source["cwd"]
@@ -544,7 +556,7 @@ class DetachedCliDriver:
             "forked": True,
             "status": "idle",
         }
-        fork_prompt = message if message is not None else "Continue from forked context."
+        fork_prompt = message if message is not None else IMPLICIT_FORK_PROMPT
         turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         cli_args = self.build_cli_args(
             session=session,
@@ -596,7 +608,7 @@ class DetachedCliDriver:
         if wait:
             waited = await wait_for_turn_completion(self.store, self.name, new_sid, turn_id, timeout=timeout)
             result.update(waited)
-        return result
+        return decorate_fork_result(result, self.name, message)
 
     async def list_sessions(
         self,

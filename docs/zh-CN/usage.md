@@ -14,7 +14,7 @@ hmux [-V|--version] [--config-file PATH] [--home PATH] [--state-dir PATH] [--bus
 
 | 需要做什么 | 阅读文档 |
 | --- | --- |
-| Codex 线程（`doctor`、`server`、`create/fork/resume`、`send --mode`、`--service-tier fast`、`--effort persistent`、`--reply-to`、`--external`） | [codex-threads.md](codex-threads.md) |
+| Codex 线程（`doctor`、`server`、`models`、`read --last`、`archive/unarchive/compact`、`create/fork/resume`、`send --mode`、`--service-tier fast`、`--effort persistent`、`--reply-to`、`--external`） | [codex-threads.md](codex-threads.md) |
 | 非 Codex 与 ACP 驱动（`--harness claude\|pi\|agy\|dsh\|acp`、`--ephemeral`、只读 `watch`） | [drivers.md](drivers.md) |
 | 离线拉取式邮箱（`mail send/check/list/read/ack`） | [mail.md](mail.md) |
 | 在线门铃（`inbox`）与单/多目标 `wait`（游标租约、标记、退出码 `0`–`130`） | [inbox-wait.md](inbox-wait.md) |

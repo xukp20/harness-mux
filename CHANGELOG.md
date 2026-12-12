@@ -4,6 +4,14 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [0.9.2] - 2026-12-12
+
+- Codex rejects `--permission-mode` with exit `2` before connecting or writing receipts. Existing permission defaults and request fingerprints stay unchanged.
+- Added read-only `models` and single-thread `archive`, `unarchive` and `compact` with request ID receipts for writes. These writes require an exact, unique match for `--name`. Compaction may incur charges and confirms acceptance only. Upgrade both peers to v0.9.2+ for new remote commands and limited Codex reads or driver `read --last`.
+- `read --last` selects the latest turn. Codex pages `--limit N` by turn. Codex `watch` distinguishes appends from replacements and prints the final answer once per turn in quiet mode. `status` separates thread and turn state.
+- Codex `list --limit` stops paging when rankings are settled. Cross-node lists retain valid threads, warnings and offline errors.
+- ACP preserves `stopReason` and warns about truncation. Permanent tunnel failures remain visible after exit. Mail reports the reply address and check command. Claude/Pi forks warn about implicit, potentially billable first turns.
+
 ## [0.9.1] - 2026-12-12
 
 - Codex `create`, `fork`, `resume` and idle `send` accept `--service-tier`, `--effort persistent` and custom effort values. Remote tier overrides check support before delivery. Omitting the tier preserves v0.9.0 receipts.

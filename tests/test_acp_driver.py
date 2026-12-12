@@ -200,6 +200,13 @@ for raw in sys.stdin:
                     break
             continue
 
+        if prompt == "PROMPT_ERROR":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": "prompt failed"}})
+            continue
+        if prompt == "EMPTY_COMPLETION":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "max_tokens"}})
+            continue
+
         # Normal streaming response with tool event + chunks
         send({
             "jsonrpc": "2.0",
@@ -210,8 +217,10 @@ for raw in sys.stdin:
             },
         })
         payload = json.dumps({"echo": prompt, "cwd": os.getcwd(), "model": current_model, "sid": sid}, ensure_ascii=False)
+        if prompt in ("LONG_ANSWER", "LONG_FRAME"):
+            payload = "HEAD" + "x" * 300000 + "TAIL"
         mid = len(payload) // 2
-        for part in (payload[:mid], payload[mid:]):
+        for part in ([payload] if prompt == "LONG_FRAME" else [payload[:mid], payload[mid:]]):
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -220,7 +229,8 @@ for raw in sys.stdin:
                     "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}},
                 },
             })
-        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        result = json.loads(prompt[7:]) if prompt.startswith("RESULT:") else {"stopReason": "end_turn"}
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
 """,
         encoding="utf-8",
     )
@@ -376,6 +386,7 @@ def test_acp_permission_policies_and_unsupported_fs_callback(tmp_path: Path):
     denied = asyncio.run(drv.create(agent="mock", message="ASK_PERM_EXEC", wait=True, timeout=20.0))
     assert denied["status"] == "permission_denied"
     assert cli.status_code(denied) == 3
+    assert denied["stopReason"] == "refusal" and denied["truncated"] is False
     read_d = asyncio.run(drv.read(denied["sessionId"]))
     perm_events = [e for e in read_d["events"] if (e.get("payload") or {}).get("acpEvent") == "permission_decision"]
     assert len(perm_events) == 1
@@ -496,3 +507,256 @@ def test_acp_graceful_cancel_and_forced_teardown_and_ephemeral(tmp_path: Path):
     assert eph["ephemeral"] is True
     assert eph["purged"] is True
     assert not reg.store.session_dir("acp", eph["sessionId"]).exists()
+
+
+@pytest.mark.parametrize(
+    "response, truncated, status, code",
+    [
+        ({"stopReason": "end_turn"}, False, "completed", 0),
+        ({"stopReason": " MAX_TOKENS "}, True, "completed", 0),
+        ({"stopReason": "max_turn_requests"}, True, "completed", 0),
+        ({"stopReason": "new_reason"}, None, "completed", 0),
+        ({"stopReason": "   "}, None, "completed", 0),
+        ({"stopReason": None}, None, "completed", 0),
+        ({"stopReason": 42}, None, "completed", 0),
+        ({}, None, "completed", 0),
+        ({"stopReason": "cancelled"}, False, "interrupted", 4),
+        ({"stopReason": "refusal"}, False, "failed", 3),
+        (None, None, "failed", 3),
+    ],
+)
+def test_acp_stop_reason(tmp_path, response, truncated, status, code, capsys):
+    server = _write_mock_acp_server(tmp_path / "mock.py")
+    reg = DriverRegistry(tmp_path / "state", drivers_config={
+        "acp": {"profiles": {"mock": {"command": [str(server), "--no-load-session"]}}}
+    })
+    drv = reg.get("acp")
+    msg = "RESULT:" + json.dumps(response) if response is not None else "PROMPT_ERROR"
+    opts = dict(agent="mock", message=msg, request_id="r1", wait=True, timeout=20.0)
+    created = asyncio.run(drv.create(**opts))
+    assert created["status"] == status and cli.status_code(created) == code
+    assert "single-turn" in created["warning"]
+    sid = created["sessionId"]
+    read = asyncio.run(drv.read(sid))
+    event = read["events"][-1]
+    replay = asyncio.run(drv.create(**opts))
+    assert replay["idempotent"] and replay["turnId"] == created["turnId"]
+    assert read["session"]["turnCount"] == 1
+    assert cli.main(["--node", "local", "--state-dir", str(tmp_path / "state"), "read",
+                     "--session", f"acp:{sid}", "--last", "--format", "quiet"]) == 0
+    output = capsys.readouterr()
+    if response == {"stopReason": "end_turn"}:
+        assert json.loads(output.out)["echo"] == msg
+    else:
+        assert output.out == ""
+    for item in (created, event, replay):
+        if response is None:
+            assert "stopReason" not in item and "completionWarning" not in item
+            continue
+        raw = response.get("stopReason")
+        assert item["stopReason"] == (raw if isinstance(raw, str) else None)
+        assert item["truncated"] is truncated
+        assert bool(item.get("completionWarning")) == (truncated is not False)
+    if response is not None:
+        assert read["session"]["lastStopReason"] == event["stopReason"]
+        assert read["session"]["lastTruncated"] == truncated
+        assert read["session"]["lastCompletionWarning"] == event.get("completionWarning")
+        if truncated is not False:
+            assert event["kind"] == "turn_completed" and event["severity"] == "warning"
+
+
+def test_acp_marker_wait_and_clean_next_turn(tmp_path):
+    server = _write_mock_acp_server(tmp_path / "mock.py")
+    reg = DriverRegistry(tmp_path / "state", drivers_config={
+        "acp": {"profiles": {"mock": {"command": [str(server)]}}}
+    })
+    drv = reg.get("acp")
+    msg = 'RESULT:{"stopReason":"max_tokens"}'
+    created = asyncio.run(drv.create(agent="mock", message=msg, wait=True, timeout=20.0))
+    sid = created["sessionId"]
+    cursors = CursorStore(tmp_path / "state", tmp_path / "doorbell")
+    targets = [{"harness": "acp", "sessionId": sid}]
+
+    def wait(**kwargs):
+        return asyncio.run(wait_driver_sessions(
+            reg.store, cursors, targets, consumer="observer", timeout=0.1, markers=["ABSENT"], **kwargs,
+        ))
+
+    peek = wait(peek_only=True)
+    assert peek["status"] == "events" and peek["worst"] == "warning"
+    assert cli.status_code(peek) == 0
+    event, = peek["events"]
+    assert event["kind"] == "session_turn_completed"
+    assert event["turnId"] == created["turnId"] and event["stopReason"] == "max_tokens"
+    assert event["truncated"] is True and event["completionWarning"] == created["completionWarning"]
+    assert wait()["events"] == [event]
+    sent = asyncio.run(drv.send(sid, "normal", wait=True, timeout=20.0))
+    assert sent["stopReason"] == "end_turn" and sent["truncated"] is False
+    assert "completionWarning" not in sent
+    assert asyncio.run(drv.status(sid))["lastCompletionWarning"] is None
+    assert wait()["status"] == "timeout"
+    eph = asyncio.run(drv.create(agent="mock", message=msg, ephemeral=True, wait=True, timeout=20.0))
+    assert eph["purged"] and eph["truncated"] is True
+
+
+@pytest.mark.parametrize("gc_during_replay", [True, False])
+def test_acp_durable_terminal_recovery(tmp_path, monkeypatch, gc_during_replay):
+    from harness_mux.drivers import runner
+
+    store = DriverRegistry(tmp_path / "state").store
+    sid = "crashed"
+    store.create_session("acp", session_id=sid, extra={
+        "status": "running", "activeTurnId": "t1", "lastTurnId": "t1", "activeRequestId": "req",
+    })
+    receipt = dict(harness="acp", op="send", session_id=sid, fingerprint_payload={"message": "test"})
+    store.begin_receipt("req", **receipt)
+    store.update_receipt("req", state="running", session_id=sid, result={"turnId": "t1", "status": "running"})
+    fields = {"stopReason": "max_tokens", "truncated": True, "completionWarning": "Token limit"}
+    store.append_event("acp", sid, {"kind": "turn_completed", "turnId": "t1", "severity": "warning", **fields})
+    paths = [store.meta_path("acp", sid), store.events_path("acp", sid), store.receipt_path("req")]
+    before = [p.read_bytes() for p in paths]
+    inspected = runner.inspect_session_liveness(store, "acp", sid)
+    assert inspected["lastTruncated"] is True and inspected["lastStopReason"] == "max_tokens"
+    assert [p.read_bytes() for p in paths] == before
+
+    if gc_during_replay:
+        reconcile = runner.reconcile_session_liveness
+
+        def reconcile_and_gc(*args):
+            session = reconcile(*args)
+            store.receipt_path("req").unlink()
+            return session
+
+        with monkeypatch.context() as mock:
+            mock.setattr(runner, "reconcile_session_liveness", reconcile_and_gc)
+            replay, _ = store.lookup_receipt("req", **receipt)
+    else:
+        def fail_write(*args, **kwargs):
+            raise PermissionError
+
+        with monkeypatch.context() as mock:
+            mock.setattr(store, "update_receipt", fail_write)
+            recovered = runner.reconcile_session_liveness(store, "acp", sid)
+            deferred, = recovered["deferredReceipts"]
+            assert deferred["result"]["completionWarning"] == fields["completionWarning"]
+        assert not runner.reconcile_session_liveness(store, "acp", sid)["deferredReceipts"]
+        replay, _ = store.lookup_receipt("req", **receipt)
+    assert replay["status"] == "completed" and replay["idempotent"]
+    assert fields.items() <= replay.items()
+    assert store.read_session("acp", sid)["lastCompletionWarning"] == fields["completionWarning"]
+
+    # The terminal event can fall out of the 20-entry returned tail and a newer turn can own the session.
+    store.update_session("acp", sid, {"lastTurnId": "t2", "lastStopReason": "end_turn", "lastTruncated": False})
+    for _ in range(20):
+        store.append_event("acp", sid, {"turnId": "t1", "kind": "tool_event"})
+    result = asyncio.run(runner.wait_for_turn_completion(store, "acp", sid, "t1", timeout=1))
+    assert all(e["kind"] == "tool_event" for e in result["events"])
+    assert fields.items() <= result.items()
+
+
+async def test_acp_remote_read_and_cross_node_wait(tmp_path, monkeypatch):
+    from harness_mux import rpc
+
+    state = tmp_path / "state"
+    reg = DriverRegistry(state)
+    reg.store.create_session("acp", session_id="s1", extra={"status": "completed", "lastTurnId": "t1"})
+    fields = {"stopReason": "custom", "truncated": None, "completionWarning": "Unknown reason"}
+    reg.store.append_event("acp", "s1", {
+        "kind": "turn_completed", "turnId": "t1", "severity": "warning", "status": "completed", **fields,
+    })
+    target = {"harness": "acp", "sessionId": "s1"}
+
+    async def dispatch(op, args):
+        return await rpc.dispatch_rpc_request({
+            "protoVersion": 1, "op": op, "args": {**args, "stateDir": str(state)},
+        })
+
+    async def loopback(self, args, *, op, **kwargs):
+        assert op == "driver.wait_peek"
+        return await dispatch(op, args)
+
+    monkeypatch.setattr(rpc.SshTransport, "call_wait", loopback)
+    registry = NodeRegistry(local_node_id="A", local_bus=None, shared_bus=False, nodes={"B": NodeSpec("B", "peer")})
+    read = await dispatch("driver.read", {**target, "readOnly": True})
+    assert fields.items() <= read["events"][-1].items()
+    opts = dict(
+        registry=registry, local_tasks=None, local_rows=[], local_inboxes=[], remote_targets={"B": {"sessions": [target]}},
+        inbox_kinds=[], markers=["ABSENT"], marker_mode="line", consumer="watcher", no_advance=False, peek=True,
+        timeout=0.1, idle_timeout=0, sender=None, external=False, commit_callbacks=None,
+    )
+    wake = await rpc.wait_across_nodes(**opts)
+    event, = wake["events"]
+    assert fields.items() <= event.items() and event["severity"] == "warning"
+    assert wake["status"] == "events" and wake["worst"] == "warning"
+    assert (await dispatch("driver.wait_commit", {"token": wake["commitToken"]}))["committed"]
+    assert (await rpc.wait_across_nodes(**opts))["status"] == "timeout"
+
+
+@pytest.mark.parametrize("message", ['RESULT:{"stopReason":"max_tokens"}', "EMPTY_COMPLETION"])
+def test_acp_quiet_cli_warning_once_per_turn(tmp_path, capsys, message):
+    server = _write_mock_acp_server(tmp_path / "mock.py")
+    cfg = tmp_path / "config.json"
+    config.save_config_fields(
+        config_path=cfg, state_dir=tmp_path / "state",
+        driver_updates={"acp": {"profiles": {"mock": {"command": [str(server)]}}}},
+    )
+    args = ["--node", "local", "--config-file", str(cfg)]
+    assert cli.main([*args, "create", "--harness", "acp", "--agent", "mock", "--message", message,
+                     "--wait", "--timeout", "10", "--format", "quiet"]) == 0
+    first = capsys.readouterr()
+    if message == "EMPTY_COMPLETION":
+        assert first.out == ""
+    else:
+        assert json.loads(first.out)["echo"] == message
+    assert first.err.count("Warning: ACP stopReason=max_tokens") == 1
+    for command in (["read", "--last"], ["watch", "--timeout", "2"]):
+        assert cli.main([*args, *command, "--harness", "acp", "--session", "last", "--format", "quiet"]) == 0
+        output = capsys.readouterr()
+        assert output.out == ("" if command[0] == "read" else first.out)
+        assert output.err == first.err
+
+
+async def test_acp_non_wait_fast_completion(tmp_path, monkeypatch):
+    from harness_mux.drivers import acp
+
+    server = _write_mock_acp_server(tmp_path / "mock.py")
+    reg = DriverRegistry(tmp_path / "state", drivers_config={
+        "acp": {"profiles": {"mock": {"command": [str(server)]}}}
+    })
+
+    def finish_before_probe(store, *, session_id, turn_id, **kwargs):
+        store.update_session("acp", session_id, {
+            "status": "completed", "lastTurnId": turn_id, "lastStopReason": "max_tokens",
+            "lastTruncated": True, "lastCompletionWarning": "Incomplete",
+        })
+        return {"sessionId": session_id, "turnId": turn_id, "status": "starting", "accepted": True}
+
+    monkeypatch.setattr(acp, "spawn_detached_turn", finish_before_probe)
+    drv = reg.get("acp")
+    for _ in range(2):
+        result = await drv.create(agent="mock", message="test", request_id="fast", wait=False)
+        assert result["status"] == "completed" and result["stopReason"] == "max_tokens"
+        assert result["truncated"] and result["completionWarning"] == "Incomplete"
+    assert result["idempotent"]
+
+
+@pytest.mark.parametrize("message", ["LONG_ANSWER", "LONG_FRAME"])
+def test_acp_quiet_last_recovers_long_answer(tmp_path, capsys, message):
+    server = _write_mock_acp_server(tmp_path / "mock.py")
+    reg = DriverRegistry(tmp_path / "state", drivers_config={
+        "acp": {"profiles": {"mock": {"command": [str(server)]}}}
+    })
+    drv = reg.get("acp")
+    made = asyncio.run(drv.create(agent="mock", message=message, wait=True, timeout=20.0))
+    sid = made["sessionId"]
+    events = asyncio.run(drv.read(sid))["events"]
+    expected = "HEAD" + "x" * 300000 + "TAIL"
+    assert "".join(e["text"] for e in events if e["kind"] == "assistant_delta") == expected
+    assert len(events[-1]["text"]) < len(expected) and expected.endswith(events[-1]["text"])
+    if message == "LONG_ANSWER":
+        assert len(events[-1]["text"]) == 150004
+    assert cli.main(["--node", "local", "--state-dir", str(tmp_path / "state"), "read",
+                     "--session", f"acp:{sid}", "--last", "--format", "quiet"]) == 0
+    output = capsys.readouterr()
+    assert len(output.out) == len(expected) + 1
+    assert output.out == expected + "\n"

@@ -648,3 +648,20 @@ def test_app_only_existing_socket_surfaces_elevation_and_does_not_blame_stdio(mo
     assert "exists on disk but is unreachable" in msg
     assert "non-elevated" in msg
     assert "stdio://" not in msg
+
+
+@pytest.mark.parametrize("cursors", [["a", "a"], ["a", "b", "a"], [False], ["a", "b", "c"]])
+async def test_loaded_threads_bounded_pagination(monkeypatch, cursors):
+    monkeypatch.setattr(runtime, "_MAX_LOADED_PAGES", 3)
+    pending = iter(cursors)
+
+    async def request(method, params):
+        assert method == "thread/loaded/list"
+        return {"data": [], "nextCursor": next(pending)}
+
+    @asynccontextmanager
+    async def rpc():
+        yield SimpleNamespace(request=request)
+
+    with pytest.raises(runtime.RuntimeFailure, match="thread/loaded/list"):
+        await runtime.Runtime.loaded_threads(None, SimpleNamespace(rpc=rpc))

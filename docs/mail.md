@@ -52,6 +52,23 @@ Key guarantees:
 - **Bridge safety**: `--notify-inbox` runs strictly after the letter is flushed and `fsync`ed; only a lightweight pointer (`mailId`, `seq`, `scope`, `from`, `to`, `priority`, `subject`) is pushed, and doorbell failure returns a `warning` without failing `mail send`.
 - **Size guardrail**: `body` is capped at **64 KiB** (total record **80 KiB**). Store large reports or logs in workspace files and reference them with repeatable `--ref`.
 
+### Replies across nodes
+
+Assume A and B have separate buses. Alice sends from A and Bob replies on B. Substitute the actual message IDs for `m-1` and `m-2`.
+
+```bash
+# A
+hmux --node B mail send --as alice --scope demo --to bob --new --subject Review --body Ready --request-id review-1
+# B
+hmux --node local mail send --as bob --scope demo --in-reply-to m-1 --body Received --request-id reply-1
+# A
+hmux --node B mail check --scope demo --as alice@A
+hmux --node B mail read --scope demo --id m-2 --format md
+hmux --node B mail ack --scope demo --as alice@A --id m-2
+```
+
+Use `replyAddress`, `replyNode` and `checkCommand` from `mail send` with the original config, bus path and `scope`. A routing alias may differ from a node’s reported ID. `check/list/ack` echo `mailNode` and `effectiveReader`. Identity must match exactly. `alice` cannot check or acknowledge replies addressed to `alice@A`. For direct delivery on a local or shared `busDir`, use the returned `--node local` and original sender (such as `alice`).
+
 ## Check, List, Read & Ack
 
 ```bash

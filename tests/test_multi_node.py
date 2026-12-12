@@ -20,6 +20,7 @@ from codex_provider_runtime.config import (
     validate_ssh_options,
 )
 from codex_provider_runtime.inbox import ConsumerBusyError, CursorStore, InboxDoorbell, InboxStore
+from codex_provider_runtime.mail import MailStore
 from codex_provider_runtime.nodes import NodeRegistry, NodeSpec
 from codex_provider_runtime.presence import PresenceStore
 from codex_provider_runtime.rpc import DeliveryUnknownError, PROTO_VERSION, SshTransport, build_ssh_argv
@@ -881,3 +882,56 @@ def test_ssh_missing_command_is_only_recognized_before_rpc_output(code, diagnost
     assert not hmux_command_missing(b'{"ok":false}', diagnostic, code)
     assert not hmux_command_missing(b"", diagnostic, 255)
     assert not hmux_command_missing(b"", b"sh: python: command not found", code)
+
+
+@pytest.mark.parametrize("shared,identity,expected", [
+    (False, "alice", "alice@A"), (False, "alice@origin", "alice@origin"), (True, "alice", "alice"),
+])
+async def test_mail_reply_command_roundtrip(tmp_path, monkeypatch, shared, identity, expected):
+    import shlex
+
+    remote, local = tmp_path / "B", tmp_path / "A"
+    monkeypatch.setenv("HMUX_NODE", "alias")
+    monkeypatch.setenv("HMUX_CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setenv("HMUX_STATE_DIR", str(local))
+    monkeypatch.setenv("HMUX_BUS_DIR", str(local / "bus"))
+    monkeypatch.setenv("HMUX_NODE_ID", "B")
+    spec = NodeSpec(name="alias", target="example", state_dir=str(remote), bus_dir=str(remote / "bus"), bus="shared")
+    registry = NodeRegistry(local_node_id="A", shared_bus=shared, local_bus="shared", nodes={"alias": spec})
+    monkeypatch.setattr(NodeRegistry, "load", lambda **kw: registry)
+
+    async def exchange(self, op, args, **kw):
+        assert not shared
+        return await rpc_mod.dispatch_rpc_request(self._build_envelope(
+            op, args, sender=kw.get("sender"), request_id=kw.get("request_id")))
+
+    monkeypatch.setattr(SshTransport, "call", exchange)
+
+    async def run_cmd(*argv):
+        return await cli.run(cli.parser().parse_args(list(argv)))
+
+    async def send():
+        return await run_cmd("mail", "send", "--as", identity, "--scope", "demo", "--new",
+                             "--to", "bob", "--subject", "Review", "--request-id", "request")
+
+    result = await send()
+    route = "local" if shared else "alias"
+    assert result["replyAddress"] == result["message"]["from"] == expected
+    assert result["replyNode"] == route
+    if not shared:
+        assert result["node"] == "B"
+    assert (await send())["deduplicated"]
+    store = MailStore((local if shared else remote) / "bus")
+    reply = await store.send(scope="demo", sender="bob", in_reply_to="m-1", body="Done")
+    assert reply["message"]["to"] == [expected]
+    check = shlex.split(result["checkCommand"])[1:]
+    checked = await run_cmd(*check)
+    assert checked["unreadCount"] == 1
+    assert checked["effectiveReader"] == checked["reader"] == expected and checked["mailNode"] == route
+    if not shared:
+        assert (await store.check(scope="demo", reader="alice"))["unreadCount"] == 0
+        with pytest.raises(ValueError):
+            await store.ack(scope="demo", reader="alice", mail_id="m-2")
+    ack = await run_cmd("--node", route, "mail", "ack", "--scope", "demo", "--as", expected, "--id", "m-2")
+    assert ack["ackedCount"] == 1 and ack["effectiveReader"] == expected and ack["mailNode"] == route
+    assert (await run_cmd(*check))["unreadCount"] == 0

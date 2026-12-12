@@ -322,6 +322,33 @@ _TERMINAL_EVENT_KINDS = frozenset({
 })
 
 
+_ACP_COMPLETION_KEYS = {
+    "stopReason": "lastStopReason",
+    "truncated": "lastTruncated",
+    "completionWarning": "lastCompletionWarning",
+}
+
+
+def acp_session_patch(completion: dict[str, Any]) -> dict[str, Any]:
+    return {name: completion.get(key) for key, name in _ACP_COMPLETION_KEYS.items()}
+
+
+def acp_completion_fields(
+    event: dict[str, Any] | None, session: dict[str, Any] | None = None, turn_id: str | None = None
+) -> dict[str, Any]:
+    """Prefer durable turn data. Empty session fields also occur before a prompt succeeds."""
+    if event and "stopReason" in event:
+        return {key: event[key] for key in _ACP_COMPLETION_KEYS if key in event}
+    if session and turn_id and session.get("lastTurnId") == turn_id and (
+        session.get("lastStopReason") is not None or session.get("lastCompletionWarning")
+    ):
+        return {
+            key: session[name] for key, name in _ACP_COMPLETION_KEYS.items()
+            if name in session and (key != "completionWarning" or session[name])
+        }
+    return {}
+
+
 def _find_terminal_event_for_turn(
     store: SessionOverlayStore, harness: str, session_id: str, turn_id: str | None
 ) -> dict[str, Any] | None:
@@ -401,6 +428,7 @@ def inspect_session_liveness(store: SessionOverlayStore, harness: str, session_i
         rec_preview = str(rec_text)[-2000:] if isinstance(rec_text, str) and rec_text else rec.get("lastAssistantPreview")
         return {
             **rec,
+            **(acp_session_patch(recovered_ev) if harness == "acp" else {}),
             "status": rec_status,
             "lastError": recovered_ev.get("error"),
             "lastAssistantPreview": rec_preview,
@@ -546,6 +574,7 @@ def _flush_deferred_terminal_receipt(
             if fresh.get("nativeSessionId") is not None:
                 legacy_res["nativeSessionId"] = fresh.get("nativeSessionId")
             if harness == "acp":
+                legacy_res.update(acp_completion_fields(None, fresh, fresh.get("lastTurnId")))
                 if fresh.get("acpAgent") is not None:
                     legacy_res["agent"] = fresh.get("acpAgent")
                 if "singleTurnOnly" in fresh:
@@ -631,6 +660,7 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
             rec_exit = recovered_ev.get("exitCode") if "exitCode" in recovered_ev else fresh.get("lastExitCode")
             patch_meta = {
                 "status": new_status,
+                **(acp_session_patch(recovered_ev) if harness == "acp" else {}),
                 "activeTurnId": None,
                 "activeRequestId": None,
                 "activeReservationId": None,
@@ -681,6 +711,7 @@ def reconcile_session_liveness(store: SessionOverlayStore, harness: str, session
             "turnId": active_tid,
             "status": new_status,
             "accepted": True,
+            **acp_completion_fields(recovered_ev),
         }
         receipt_ok = _try_update_receipt(
             store,
@@ -921,6 +952,7 @@ def spawn_detached_turn(
                 "lastError": None,
                 "lastAssistantPreview": None,
                 "schemaFallback": False,
+                **(acp_session_patch({}) if harness == "acp" else {}),
             },
             _locked=True,
         )
@@ -1657,6 +1689,7 @@ async def wait_for_turn_completion(
                     "error": term_ev.get("error"),
                     "lastAssistantPreview": preview,
                     "events": turn_events[-20:],
+                    **acp_completion_fields(term_ev, rec, turn_id),
                 }
             if rec.get("status") in TERMINAL_SESSION_STATUSES and rec.get("lastTurnId") == turn_id:
                 return {
@@ -1669,6 +1702,7 @@ async def wait_for_turn_completion(
                     "error": rec.get("lastError"),
                     "lastAssistantPreview": rec.get("lastAssistantPreview"),
                     "events": turn_events[-20:],
+                    **acp_completion_fields(None, rec, turn_id),
                 }
         if deadline is not None and time.monotonic() >= deadline:
             return {

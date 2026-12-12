@@ -14,7 +14,11 @@ hmux server status --provider PROVIDER_ID
 hmux list --name "标题片段" --limit 10 --format text
 hmux find --name "精确或唯一标题" --provider PROVIDER_ID
 hmux list --archived
-hmux read --thread THREAD_ID
+hmux models --format text
+hmux --node B models --provider PROVIDER_ID --format text
+hmux status --thread THREAD_ID --format text
+hmux read --thread THREAD_ID --limit 3 --format text
+hmux read --thread THREAD_ID --last --format quiet
 ```
 
 - `list`、`find`、`read` 与 `wait` 均不触发推理。按标题查找时优先精确匹配，其次唯一不区分大小写子串；存在歧义时返回候选列表且不投递。写入操作优先传解析出的线程 ID（或 `--thread last` / 唯一短前缀）。
@@ -25,6 +29,21 @@ hmux read --thread THREAD_ID
   hmux server stop --provider PROVIDER_ID --request-id STOP_REQ
   ```
 - `server stop` 严格校验 PID、创建时间、精确 `--listen` 参数及无活跃 `inProgress` 回合，**绝不会停止外部 Codex App**。
+
+### 模型目录与最近回合
+
+`models` 通过 `model/list` 从一台可达的 App Server 读取非隐藏模型，不启动服务或推理。省略 `--provider` 时使用该端点的默认目录。指定的 Provider 是请求条件，旧服务的响应未必能证明已按此过滤。目录为空也可以使用自定义模型。文本列出默认模型、服务档位和推理强度，`[]`、`-`、`?` 分别表示空数组、null 和字段缺失。
+
+`list --limit N` 按最近更新时间取匹配的 N 个线程。常规查询能提前止页，同秒并列、稀疏匹配或加载状态变化可能要求更多页。`read --limit N` 按时间正序返回最近 N 轮，包含进行中的回合。`0` 只取元数据，省略限制则读完整历史。`--last` 等于 `--limit 1`，不能与 `--limit` 或 `--cursor` 合用。`--last --format quiet` 仅在线程非活跃且末轮为 `completed` 时输出该轮最终答复。新轮刚启动、仅能看到上一轮时保持静默。旧服务不支持分页时，受限读取退出 `2`，请自行决定是否全读。
+
+| `status` 字段 | 含义 |
+| --- | --- |
+| `threadStatus` | 原生线程状态。文本显示 `idle`、`notLoaded`、`systemError` 或 `active`。`active[approval,input]` 表示同时等待审批和用户输入。 |
+| `turnStatus` / `status` | 末轮状态。无回合时前者为 null，兼容字段 `status` 为 `idle`。即使末轮已完成，线程也可能处于活动或错误状态。 |
+| `latestTurnId` / `lastTurnId` | 同一末轮的 ID。`turnCount` 统计全部回合。 |
+| `activeTurnId` | 仅当能识别 `inProgress` 回合时提供其 ID。 |
+
+`list` 的 JSON 保留原始 `status`。定位目标用 `thread.id`，同一分支树可能共享原生 `sessionId`。
 
 ### 默认 Provider 路由模式（`defaultProviderMode`）
 
@@ -50,6 +69,7 @@ hmux resume --session codex:THREAD_ID --service-tier fast --effort persistent --
 
 - 不带 `--message` 的 `create`/`fork` 只建线程不启动回合；追加 `--message "..." --wait` 立即执行并等待结果。
 - 完全访问且无审批为固定任务设定；未知原生反向请求绝不自动批准，须如实报告等待中。
+- Codex 的 `create`、`fork`、`send` 在联网或写回执前拒绝 `--permission-mode`（退出 `2`）。需要权限限制时请勿去掉参数后重试。
 - 自定义上下文窗口与首轮前模型/强度独立持久化，冷恢复自动带回；修改已加载线程的上下文上限或切换 Provider 请使用 `fork`。原生子代理继承父线程 Provider。
 - Codex 的 `create`、`fork`、`resume` 和空闲时的 `send` 支持 `--service-tier`，无需编辑 `config.toml`。用 `fast` 开启优先服务（返回 `priority`），用 `default` 将默认快速档切回标准速度。也可传 `priority`、`ultrafast`、`flex` 等，具体取决于模型支持。跨节点指定档位要求远端 harness-mux v0.9.1+。
 - 省略档位时，恢复或发送沿用线程档位。普通分叉使用目标端新线程的默认配置，不继承父线程档位。
@@ -76,6 +96,29 @@ hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INT_REQ
 
 - 投递受理不等于推理完成，有限超时也不代表远端回合已停止；重试前请保留原 `--request-id` 先读状态与回执。
 - 多目标混合 `wait`（线程 + 会话 + inbox + 标记）及完整退出码表（`0`–`7`、`130`）见 [inbox-wait.md](inbox-wait.md)。
+
+## 单线程归档、恢复与压缩
+
+```bash
+hmux --external --sender alice --node B archive --thread THREAD_ID --request-id arch-001
+hmux --node B list --archived --provider P --format text
+hmux --external --sender alice --node B unarchive --session codex:THREAD_ID --request-id restore-001
+hmux --node B list --provider P --format text
+```
+
+- `archive` 和 `compact` 从普通目录定位线程，`unarchive` 仅查归档目录。推荐完整线程 ID。`--name` 只接受相应目录内唯一、区分大小写的精确匹配，重名时退出 `2`。目录信息不完整时须提供完整的 `--thread` ID，不能使用名称、唯一 ID 前缀或 `last`。指定 `--provider` 必须匹配。归档和压缩均拒绝活动中或出错的线程，不隐式启动服务或恢复会话。
+- 每次独立写入使用不同的 `--request-id`。核对目标节点回执中的 `actor`、`external` 和 `threadId`。同 ID、目标、Provider、操作和归属重放成功回执时，`reusedReceipt: true` 表示没有再次操作。SSH 投递不明（退出 `7`）时先核对线程和回执。遇到冲突、待处理、失败或结果不确定的回执，先查清状态，切勿盲目换 ID 重发。
+
+**压缩可能调用模型并产生费用。** 只接受已加载且空闲的线程。冷线程需要自行确认设置并显式 `resume`。执行前记下已有的回合与压缩项 ID。
+
+```bash
+hmux --node B status --thread THREAD_ID --format text
+hmux --node B read --thread THREAD_ID --last
+hmux --external --sender alice --node B compact --thread THREAD_ID --request-id compact-001
+hmux --node B read --thread THREAD_ID --limit 3
+```
+
+退出 `0` 和 `accepted: true, completion: "unknown"` 仅确认受理。没有 `--wait` 或可用于跟踪的返回轮 ID。查找新增的 `contextCompaction` 项并核对所属回合终态，必要时扩大读取范围。旧项、恢复空闲或回执重放不能证明完成。若并发操作导致无法归因，保留“未核实”结论。
 
 ## 回传投递（`--reply-to` 与 `reply`）
 

@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import sys
 import time
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from harness_mux import cli, config, gc
+from harness_mux import cli, config, gc, rpc
 from harness_mux.drivers import (
     DriverDeliveryUnknownError,
     DriverRegistry,
@@ -19,6 +20,7 @@ from harness_mux.drivers import (
     UnsupportedCapabilityError,
     resolve_driver_route,
 )
+from harness_mux.drivers.codex import CodexDriver
 
 
 def _write_mock_claude(path: Path) -> Path:
@@ -151,11 +153,117 @@ def test_unified_routing_table_and_codex_ssot(tmp_path: Path):
         resolve_driver_route("server", "claude")
     with pytest.raises(UnsupportedCapabilityError):
         resolve_driver_route("resume", "agy")
+    for cmd in ("models", "archive", "unarchive", "compact"):
+        assert resolve_driver_route(cmd, None) == (cmd, True, "codex")
+        with pytest.raises(UnsupportedCapabilityError):
+            resolve_driver_route(cmd, "pi")
 
     # Codex must NEVER create a mirrored overlay directory in SessionOverlayStore
     store = SessionOverlayStore(tmp_path / "state")
     with pytest.raises(config.ConfigUsageError):
         store.harness_dir("codex")
+
+
+@pytest.mark.parametrize("permission", ["plan", "", False])
+@pytest.mark.parametrize("command", ["create", "send", "fork"])
+async def test_codex_permission_mode_fails_before_runtime(monkeypatch, command, permission):
+    driver = CodexDriver()
+    monkeypatch.setattr(driver, "_ensure_tasks", lambda: pytest.fail("opened Runtime"))
+    with pytest.raises(UnsupportedCapabilityError, match="permission_mode"):
+        await getattr(driver, command)(*(() if command == "create" else ("t",)),
+                                       message="hi", permission_mode=permission, service_tier="fast")
+
+
+@pytest.mark.parametrize("thread_status,turn_status", [
+    ({"type": "idle"}, "completed"), ({"type": "active"}, "completed"),
+    ({"type": "active", "activeFlags": ["waitingOnApproval"]}, "inProgress"),
+    ({"type": "notLoaded"}, None), ({"type": "systemError"}, "completed"),
+    ("active", None), (None, None),
+])
+async def test_codex_driver_status_preserves_thread_and_turn(thread_status, turn_status):
+    row = {"id": "t", "modelProvider": "p", "sessionId": "shared-tree"}
+    thread = dict(row, turns=[])
+    if turn_status:
+        thread["turns"] = [{"id": "old", "status": "completed"}, {"id": "new", "status": turn_status}]
+        thread["status"] = thread_status
+        row["status"] = "stale"
+    elif thread_status:
+        row["status"] = thread_status
+    tasks = AsyncMock()
+    tasks.resolve.return_value = row
+    tasks.read.return_value = thread
+    status = await CodexDriver(tasks=tasks).status("t")
+    assert status["sessionId"] == status["threadId"] == status["nativeSessionId"] == "t"
+    assert status["status"] == (turn_status or "idle")
+    assert status["threadStatus"] == thread_status
+    assert status["turnStatus"] == turn_status
+    assert status["turnCount"] == len(thread["turns"])
+    assert status["latestTurnId"] == status["lastTurnId"] == ("new" if turn_status else None)
+    assert status["activeTurnId"] == ("new" if turn_status == "inProgress" else None)
+    tasks.read.assert_awaited_once_with(row)
+
+
+@pytest.mark.parametrize("harness", ["codex", "all"])
+async def test_registry_pushes_codex_limit_and_archived_domain(tmp_path, harness):
+    row = {"id": "t", "modelProvider": "p", "name": "Test", "status": {"type": "idle"}, "updatedAt": 1}
+    tasks = AsyncMock()
+    tasks.list.return_value = [row]
+    tasks.resolve.return_value = row
+    tasks.read.return_value = {**row, "turns": []}
+    registry = DriverRegistry(tmp_path, codex_tasks=tasks)
+    driver = registry.get("codex")
+    driver.probe = lambda: {"installed": True}
+    result = await registry.list_all_sessions(harness=harness, name="te", provider="p", archived=True, limit=1)
+    tasks.list.assert_awaited_once_with("p", True, name="te", limit=1)
+    assert result["sessions"][0]["archived"] is True and "archived" not in row
+    assert result["sessions"][0]["status"] == row["status"]
+    await driver.read("t", limit=0)
+    tasks.read.assert_awaited_once_with(row, limit=0)
+    if harness == "all":
+        registry.store.create_session("pi", session_id="new")
+        merged = await registry.list_all_sessions(limit=1)
+        assert [item["sessionId"] for item in merged["sessions"]] == ["new"]
+        tasks.list.assert_awaited_with(None, False, name=None, limit=1)
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi", "acp", "agy", "dsh"])
+async def test_select_last_turn_keeps_high_water_and_gaps(tmp_path, harness):
+    from harness_mux.drivers.detached import select_last_turn
+
+    registry = DriverRegistry(tmp_path)
+    driver = registry.get(harness)
+    registry.store.create_session(harness, session_id="s", extra={"lastTurnId": "old", "lastAssistantPreview": "old"})
+    registry.store.append_event(harness, "s", {"turnId": "old", "kind": "turn_completed", "text": "old"})
+    before = await driver.read("s")
+    for tid in ("new", "new", None):
+        registry.store.append_event(harness, "s", {"turnId": tid, "kind": "assistant_delta", "text": "delta"})
+    result = await driver.read("s", limit=0)
+    events = result["events"]
+    assert result["lastSeq"] == len(events) == 4
+    assert (await driver.read("s", limit=1))["events"] == events[-1:]
+    assert (await driver.read("s", cursor=before["nextCursor"], limit=1))["events"] == events[1:2]
+    registry.store.update_session(harness, "s", {"lastTurnId": "new", "status": "completed"})
+    cli_result = await cli.run(cli.parser().parse_args([
+        "--node", "local", "--state-dir", str(tmp_path), "read", "--session", "s", "--last",
+    ]))
+    rpc_result = await rpc.dispatch_rpc_request({
+        "protoVersion": 1, "op": "driver.read",
+        "args": {"stateDir": str(tmp_path), "harness": harness, "sessionId": "s", "last": True},
+    })
+    for selected in (cli_result, rpc_result):
+        assert selected["events"] == events[1:3] and selected["nextCursor"] == result["nextCursor"]
+    session = result["session"]
+    session["activeTurnId"] = "new"
+    assert select_last_turn(result) == {**result, "events": events[1:3]}
+    assert (await driver.read("s", cursor=select_last_turn(result)["nextCursor"]))["events"] == []
+    session.pop("activeTurnId")
+    assert select_last_turn(result)["events"] == events[:1]
+    session["lastTurnId"] = "missing"
+    result["gaps"] = [{"from": 0}]
+    assert select_last_turn(result) == {**result, "events": []}
+    session.pop("lastTurnId")
+    assert select_last_turn(result)["events"] == events[1:3]
+    assert result["events"] == events
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +323,8 @@ def test_claude_driver_lifecycle_cwd_pinning_fork_and_permissions(tmp_path: Path
     assert forked["status"] == "completed"
     assert forked["parentSessionId"] == sid
     assert forked["nativeSessionId"] == "cl-native-001-fork"
+    assert forked["firstTurnRequested"] is True and forked["implicitPrompt"] is False
+    assert "forkWarning" not in forked
 
     # permission_denied vs waitingForInput distinction
     perm_res = asyncio.run(drv.create(message="TRIGGER_PERM", wait=True, timeout=20.0))
@@ -224,6 +334,41 @@ def test_claude_driver_lifecycle_cwd_pinning_fork_and_permissions(tmp_path: Path
     wait_res = asyncio.run(drv.create(message="TRIGGER_WAIT_INPUT", wait=True, timeout=20.0))
     assert wait_res["status"] == "waitingForInput"
     assert cli.status_code(wait_res) == 6
+
+
+@pytest.mark.parametrize("harness,make_binary", [("claude", _write_mock_claude), ("pi", _write_mock_pi)])
+async def test_detached_implicit_fork_replay(tmp_path, monkeypatch, harness, make_binary):
+    from harness_mux.drivers import detached
+
+    binary = make_binary(tmp_path / "mock.py")
+    reg = DriverRegistry(tmp_path / "state", drivers_config={harness: {"binary": str(binary)}})
+    driver = reg.get(harness)
+    source = reg.store.create_session(harness, native_session_id="native", cwd=str(tmp_path))
+    spawn = Mock(wraps=detached.spawn_detached_turn)
+    monkeypatch.setattr(detached, "spawn_detached_turn", spawn)
+    first = await driver.fork(source["sessionId"], request_id="r", wait=True, timeout=20.0)
+    replay = await driver.fork(source["sessionId"], request_id="r")
+    assert first["status"] == "completed" and replay["idempotent"]
+    for result in (first, replay):
+        assert result["firstTurnRequested"] is True and result["implicitPrompt"] is True
+        assert "Continue from forked context." in result["forkWarning"]
+    assert spawn.call_count == 1 and spawn.call_args.kwargs["prompt"] == "Continue from forked context."
+
+
+def test_fork_result_requires_acceptance_evidence():
+    from harness_mux.drivers.base import decorate_fork_result
+
+    old = {"sessionId": "s", "idempotent": True, "status": "completed"}
+    unclear = decorate_fork_result(old, "pi", None)
+    assert unclear["firstTurnRequested"] is None and unclear["forkWarning"]
+    assert "firstTurnRequested" not in old
+    explicit = decorate_fork_result({"accepted": True}, "pi", "")
+    assert explicit["firstTurnRequested"] is True and explicit["implicitPrompt"] is False
+    assert "forkWarning" not in explicit
+    pure = decorate_fork_result({"created": True}, "codex", None)
+    assert pure["firstTurnRequested"] is False and pure["implicitPrompt"] is False
+    sent = decorate_fork_result({"accepted": True}, "codex", "hello")
+    assert sent["firstTurnRequested"] is True and sent["implicitPrompt"] is False
 
 
 def test_pi_agy_dsh_drivers_and_capability_guards(tmp_path: Path, monkeypatch):
@@ -260,6 +405,7 @@ def test_pi_agy_dsh_drivers_and_capability_guards(tmp_path: Path, monkeypatch):
     assert pi_payload["thinking"] == "high"
     pi_fork = asyncio.run(reg.get("pi").fork(pi_res["sessionId"], message="forked pi", wait=True, timeout=20.0))
     assert pi_fork["status"] == "completed"
+    assert pi_fork["firstTurnRequested"] is True and pi_fork["implicitPrompt"] is False
     assert json.loads(pi_fork["lastAssistantPreview"])["fork"] == pi_res["nativeSessionId"]
 
     # 2. Agy: --output-format precedes -p; rejects fork and --provider

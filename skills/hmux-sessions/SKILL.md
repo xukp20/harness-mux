@@ -13,17 +13,18 @@ Invoke `hmux` from the owning wheel environment or `PATH`; for tool-sources inst
 - Plain `hmux create --harness ...` works without attribution; if global `--external` is passed, writes require explicit `--as <NAME>` or `--sender` (reads require neither).
 - Non-Codex drivers do **not** support Codex `--reply-to`; pass `--request-id` for idempotent retries and inspect `status`/`read` before re-sending.
 - `hmux watch` is strictly read-only (zero wait lease, never advances cursors, `Ctrl+C` never interrupts the turn); use `hmux wait` when waiting for completion.
+- Claude/Pi `fork` without a message requests a potentially billable first turn. Check ACP `completionWarning` for truncation even on exit 0.
 
 ## Fast-Path Commands
 
 ```bash
-hmux create --harness claude --ephemeral --wait --format quiet --message "Summarize risks"  # one-shot text output
-hmux create --harness acp --agent cursor --cwd /abs/repo --message "Audit diff" --wait  # universal ACP agent
-git diff | hmux send --session last --message-file - --message "Check edge cases" --wait  # stdin + follow-up
-hmux list --harness all --limit 10 --format text  # list across all harnesses
+hmux create --harness claude --ephemeral --wait --format quiet --message "Summarize risks"
+hmux create --harness acp --agent cursor --cwd /abs/repo --message "Audit diff" --wait
+git diff | hmux send --session last --message-file - --message "Check edge cases" --wait
+hmux list --harness all --limit 10 --format text
 hmux wait --session <ID> --timeout 1800  # wait for events (exit 0 -> check worst/events; 5=timeout, 130=interrupted)
-hmux watch --session last --format text  # live read-only stream (human/UI view)
-hmux --node mac-local create --harness pi --message "Run macOS tests" --wait  # remote SSH node
+hmux watch --session last --format text
+hmux --node mac-local create --harness pi --message "Run macOS tests" --wait
 ```
 
 ## Read ONLY When Needed

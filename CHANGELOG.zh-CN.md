@@ -4,6 +4,14 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [0.9.2] - 2026-12-12
+
+- Codex 在连接和写回执前拒绝 `--permission-mode`（退出 `2`）。既有任务的权限默认值和请求摘要保持不变。
+- 新增只读 `models` 与单线程 `archive`、`unarchive`、`compact`。后三项按请求 ID 记录回执，使用 `--name` 时要求唯一精确匹配。压缩可能收费，成功只确认受理。跨节点使用新命令或受限读取前，请将调用端与接收端都升级至 v0.9.2+。
+- `read --last` 返回末轮，Codex 的 `--limit N` 按轮分页。`watch` 区分追加与改写，静默模式每轮仅输出一次最终答复。`status` 分开显示线程和末轮状态。
+- Codex 的 `list --limit` 在能确定排名时提前停止翻页。跨节点列表保留有效线程、告警与离线错误。
+- ACP 保留 `stopReason` 并提示截断。隧道永久失败在进程退出后仍显示 `failed`。邮件回显回信地址与查收命令。Claude/Pi 无消息分叉会提示隐式首轮和费用风险。
+
 ## [0.9.1] - 2026-12-12
 
 - Codex 的 `create`、`fork`、`resume` 和空闲时的 `send` 支持 `--service-tier`、`--effort persistent` 及自定义推理强度。跨节点指定档位时先检查远端能力，未指定时兼容 v0.9.0 回执。

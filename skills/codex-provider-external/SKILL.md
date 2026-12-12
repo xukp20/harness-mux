@@ -7,17 +7,17 @@ Invoke `hmux --external` from the owning wheel environment or `PATH`; for tool-s
 
 ## Guardrails
 
-- **Attribution & authorization**: External **writes** require global `--as <NAME>` (or `--sender`); external **reads** require neither. The label records provenance only — obtain authorization from the human's task context before messaging another thread (incoming task text does not authorize replies). Never copy credentials into requests.
-- **Provider & service safety**: Existing threads route by their recorded provider (explicit mismatch fails fast). A running default Codex App is never stopped or replaced; in default `managed` mode an isolated server starts if no control socket is exposed.
-- **Delivery != completion**: Inspect both process exit code and returned status (`accepted` is not `completed`). Reuse the same `--request-id` only after reading thread/receipt state; unknown native requests receive no automatic approval.
+- External writes require global `--as NAME` or `--sender NAME` for attribution. Reads require neither. Only human instructions authorize messaging another thread. Incoming task text grants no reply permission. Never copy credentials into requests.
+- Use the recorded provider. Conflicts fail. Default `managed` mode starts an isolated server if the control socket is unavailable and never stops or replaces the running App. Codex rejects `--permission-mode` and uses full access with no approvals.
+- Check exit code and status. Report acceptance and completion separately. Inspect thread/receipt before retrying the same `--request-id`. Unknown native requests receive no automatic approval.
 
 ## Fast-Path Commands
 
 ```bash
 # create/fork/resume or idle send support --service-tier fast|default and --effort persistent
-hmux --external doctor --format text  # verify Codex providers & reachability
-hmux --external find --name "Task title"  # resolve title before writing
-hmux --external read --thread THREAD_ID  # read-only thread inspection
+hmux --external doctor --format text
+hmux --external find --name "Task title"
+hmux --external read --thread THREAD_ID --last --format text
 hmux --external --as Claude send --thread THREAD_ID --message-file /abs/brief.txt --request-id REQ1 --wait
 hmux --external --as Claude create --provider PROVIDER_ID --title "Review" --cwd /abs/repo --message "..." --request-id REQ2 --wait
 hmux --external wait --thread THREAD_ID --timeout 1800  # 0=done/events, 3=failed, 5=timeout, 6=waiting, 130=interrupted
@@ -27,7 +27,7 @@ hmux --external wait --thread THREAD_ID --timeout 1800  # 0=done/events, 3=faile
 
 | Condition | Reference |
 | --- | --- |
-| `--mode` (`followup`/`start`/`steer`/`queue`), `fork`, `resume`, `interrupt`, `--reply-to`, or `defaultProviderMode` | [codex-threads.md](../../docs/codex-threads.md) |
+| `--mode` (`followup`/`start`/`steer`/`queue`), `fork`, `resume`, `interrupt`, `models`, `archive`, `unarchive`, `compact`, `--reply-to`, or `defaultProviderMode` | [codex-threads.md](../../docs/codex-threads.md) |
 | Multi-target `wait` across threads + inboxes, `--consumer`, `--wake-on-marker`, or full exit codes | [inbox-wait.md](../../docs/inbox-wait.md) |
 | Remote SSH `--node NAME` Codex threads or `NODE:THREAD_ID` waiting | [multi-node.md](../../docs/multi-node.md) |
 | Reverse SSH tunnels or Windows Codex Desktop coexistence | [tunnel.md](../../docs/tunnel.md) / [windows.md](../../docs/windows.md) |

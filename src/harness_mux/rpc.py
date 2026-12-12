@@ -28,15 +28,16 @@ from .drivers import (
     resolve_driver_route,
     wait_driver_sessions,
 )
-from .drivers.codex import validate_service_tier
-from .drivers.detached import validate_detached_effort
+from .drivers.base import decorate_fork_result
+from .drivers.codex import validate_permission_mode, validate_service_tier
+from .drivers.detached import select_last_turn, validate_detached_effort
 from .drivers.wait import session_cursor_key
 from .inbox import ConsumerBusyError, CursorStore, InboxUsageError
 from .mail import MailUsageError
 from .nodes import NodeRegistry, NodeSpec
 from .runtime import Runtime, RuntimeFailure, build_doctor_report, doorbell_base
 from .state import FileLock, atomic_json, detect_network_fs, key, locked, private_dir, read_json
-from .tasks import Tasks, TERMINAL, select_name, validate_send_mode
+from .tasks import Tasks, TERMINAL, THREAD_OPERATIONS, select_name, validate_native_command, validate_send_mode
 from .transport import RpcError, TransportError
 from .tunnel import TunnelUsageError, deregister_ephemeral_tunnel, register_ephemeral_tunnel
 
@@ -566,15 +567,12 @@ async def _dispatch_driver_rpc(
 
     harness = str(args.get("harness") or "").strip() or None
     if op == "driver.list":
-        raw_limit = args.get("limit")
-        if raw_limit is not None and int(raw_limit) < 0:
-            raise ConfigUsageError("--limit must be nonnegative")
         res = await registry.list_all_sessions(
             harness=harness or "all",
             name=args.get("name"),
             provider=args.get("provider"),
             archived=bool(args.get("archived")),
-            limit=int(raw_limit) if raw_limit is not None else None,
+            limit=args.get("limit"),
         )
         res["node"] = node_id
         return res
@@ -733,6 +731,7 @@ async def _dispatch_driver_rpc(
         )
         if res.get("sessionId"):
             await _anchor_remote_consumer(harness, str(res["sessionId"]), last_seq=0, log_gen=1, only_if_missing=True)
+        res = decorate_fork_result(res, harness, body)
     elif op == "driver.read":
         wait_secs = float(args.get("waitSeconds") or 0.0)
         if wait_secs < 0 or wait_secs > 30.0:
@@ -744,6 +743,8 @@ async def _dispatch_driver_rpc(
             wait_seconds=wait_secs,
             read_only=bool(args.get("readOnly", False)),
         )
+        if args.get("last") and harness != "codex":
+            res = select_last_turn(res)
     elif op == "driver.status":
         res = await drv.status(str(sid))
     elif op == "driver.interrupt":
@@ -769,7 +770,7 @@ async def dispatch_rpc_request(
             f"Unsupported RPC protoVersion {proto}; this node supports version {PROTO_VERSION}"
         )
     op = str(envelope.get("op") or "").strip()
-    raw_args = envelope.get("args") or {}
+    raw_args = envelope.get("args", {})
     if not isinstance(raw_args, dict):
         raise ConfigUsageError("RPC args must be a JSON object")
     args = dict(raw_args)
@@ -777,11 +778,45 @@ async def dispatch_rpc_request(
         for k, v in defaults.items():
             if v is not None and args.get(k) is None:
                 args[k] = v
+    if op.startswith("driver.") and op not in DRIVER_RPC_OPS:
+        raise ConfigUsageError(f"Unsupported RPC op: {op}")
+    if op == "models" or op in THREAD_OPERATIONS:
+        allowed = {"home", "binary", "appSocket", "stateDir", "busDir", "configFile", "provider", "harness"}
+        if op in THREAD_OPERATIONS:
+            allowed.update(("thread", "name"))
+            if envelope.get("requestId") is None:
+                raise ConfigUsageError(f"{op} requires requestId")
+        if extra := args.keys() - allowed:
+            raise ConfigUsageError(f"Unsupported {op} arguments: {', '.join(sorted(extra))}")
+        if "harness" in args and not isinstance(args["harness"], str):
+            raise ConfigUsageError("harness must be codex")
+        resolve_driver_route(op, normalize_harness_name(args.get("harness")))
+        validate_native_command(op, thread=args.get("thread"), name=args.get("name"),
+                                provider=args.get("provider"), request_id=envelope.get("requestId"),
+                                actor=envelope.get("sender"), external=envelope.get("external", False))
+    if op in {"list", "driver.list", "read", "driver.read"}:
+        limit = args.get("limit")
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ConfigUsageError("--limit must be a nonnegative integer")
+    if op in {"read", "driver.read"}:
+        last = args.get("last", False)
+        if not isinstance(last, bool) or (last and (limit is not None or args.get("cursor") is not None)):
+            raise ConfigUsageError("last must be boolean and cannot be combined with limit or cursor")
+        if op == "driver.read" and args.get("harness") is not None:
+            args["harness"] = normalize_harness_name(args["harness"])
+        if op == "read" or args.get("harness") == "codex":
+            if args.get("cursor") is not None:
+                raise UnsupportedCapabilityError("codex", "cursor", "Codex threads do not support --cursor incremental reads")
+            if last:
+                args["limit"] = 1
     request_id = envelope.get("requestId") or str(uuid.uuid4())
     sender = envelope.get("sender")
     external = bool(envelope.get("external"))
 
     if op in {"create", "fork", "resume", "send", "driver.create", "driver.send", "driver.fork"}:
+        harness = normalize_harness_name(args.get("harness")) if op.startswith("driver.") else "codex"
+        for field in ("permissionMode", "permission_mode"):
+            validate_permission_mode(harness, args.get(field))
         for field in ("effort", "serviceTier"):
             value = args.get(field)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -855,7 +890,8 @@ async def dispatch_rpc_request(
             delivery_checks=delivery_checks,
         )
 
-    needs_binary = op in {
+    needs_binary = op in THREAD_OPERATIONS or op in {
+        "models",
         "list", "find", "create", "fork", "resume", "send", "read", "interrupt",
         "server.status", "server.ensure", "server.stop",
     } or (op == "wait" and bool(args.get("thread") or args.get("name")))
@@ -909,6 +945,12 @@ async def dispatch_rpc_request(
                 "readOnlyWatch": True,
                 "driverReadCursor": True,
                 "codexServiceTier": True,
+                "codexReadLimit": True,
+                "driverReadLast": True,
+                "codexModels": True,
+                "codexArchive": True,
+                "codexUnarchive": True,
+                "codexCompact": True,
             },
         }
 
@@ -965,16 +1007,18 @@ async def dispatch_rpc_request(
         provider = args["provider"]
         return await tasks.mutate(request_id, {"op": op, "provider": provider}, lambda: runtime.stop(provider))
 
+    if op == "models":
+        return {"node": runtime.node_id, **await tasks.models(args.get("provider"))}
+
+    if op in THREAD_OPERATIONS:
+        result = await tasks.manage_thread(op, thread=args.get("thread"), name=args.get("name"),
+                                           provider=args.get("provider"), request_id=request_id,
+                                           actor=sender, external=external)
+        return {"node": runtime.node_id, **result}
+
     if op == "list":
-        raw_limit = args.get("limit")
-        if raw_limit is not None and int(raw_limit) < 0:
-            raise ConfigUsageError("--limit must be nonnegative")
-        rows = await tasks.list(args.get("provider"), bool(args.get("archived")))
-        if args.get("name"):
-            needle = str(args["name"]).casefold()
-            rows = [r for r in rows if needle in (r.get("name") or "").casefold()]
-        if raw_limit is not None:
-            rows = rows[: int(raw_limit)]
+        filters = {k: args[k] for k in ("name", "limit") if args.get(k) is not None}
+        rows = await tasks.list(args.get("provider"), bool(args.get("archived")), **filters)
         return {"node": runtime.node_id, "threads": rows}
 
     if op == "find":
@@ -982,14 +1026,10 @@ async def dispatch_rpc_request(
         return {"node": runtime.node_id, "thread": select_name(rows, str(args["name"]))}
 
     if op == "read":
-        if args.get("cursor") is not None:
-            raise UnsupportedCapabilityError(
-                "codex",
-                "cursor",
-                "Codex threads do not support --cursor incremental reads; omit --cursor",
-            )
         row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
-        return {"node": runtime.node_id, "thread": await tasks.read(row)}
+        limit = args.get("limit")
+        thread = await tasks.read(row, limit=limit) if limit is not None else await tasks.read(row)
+        return {"node": runtime.node_id, "thread": thread}
 
     if op == "interrupt":
         row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
@@ -1074,7 +1114,7 @@ async def dispatch_rpc_request(
             if args.get("wait"):
                 result.update(await tasks.wait(row, receipt["turnId"], float(args.get("timeout", 3600))))
         result["node"] = runtime.node_id
-        return result
+        return decorate_fork_result(result, "codex", body) if op == "fork" else result
 
     if op == "commit":
         token = str(args.get("token") or "")
@@ -1216,7 +1256,7 @@ async def dispatch_rpc_request(
             raise ConfigUsageError("mail.check requires reader identity")
         tasks.presence.touch(sender, armed=False)
         res = await tasks.mail.check(scope=args.get("scope"), reader=sender, limit=int(args.get("limit", 20)))
-        res["node"] = runtime.node_id
+        res.update(node=runtime.node_id, effectiveReader=res["reader"], mailNode=runtime.node_id)
         return res
 
     if op == "mail.list":
@@ -1231,7 +1271,7 @@ async def dispatch_rpc_request(
             broadcast_only=bool(args.get("broadcastOnly")),
             limit=int(args.get("limit", 20)),
         )
-        res["node"] = runtime.node_id
+        res.update(node=runtime.node_id, effectiveReader=res["reader"], mailNode=runtime.node_id)
         return res
 
     if op == "mail.read":
@@ -1251,7 +1291,7 @@ async def dispatch_rpc_request(
             broadcast_only=bool(args.get("broadcastOnly")),
             note=args.get("note"),
         )
-        res["node"] = runtime.node_id
+        res.update(node=runtime.node_id, effectiveReader=res["reader"], mailNode=runtime.node_id)
         return res
 
     raise ConfigUsageError(f"Unsupported RPC op: {op}")

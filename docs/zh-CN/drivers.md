@@ -6,7 +6,7 @@
 
 ## 架构与单一事实源（SSOT）
 
-- **`codex`（省略 `--harness` 时的默认行为）**：直接实时读取 `codex app-server`（`sessionId == threadId`）。Codex 专属参数见 [codex-threads.md](codex-threads.md)。
+- **`codex`（省略 `--harness` 时的默认行为）**：直接实时读取 `codex app-server`（hmux 的 `sessionId` 取自 `thread.id`）。Codex 专属参数见 [codex-threads.md](codex-threads.md)。
 - **非 Codex 与 ACP 驱动（`claude`、`pi`、`agy`、`dsh`、`acp`）**：
   - 本地与跨机 SSH `driver.*` RPC 均**零 Codex 依赖**。
   - 每轮任务经独立 `_driver-run` 后台执行器运行（`0600` 临时 prompt 文件读后即删、二进制 UTF-8 LF `stdin`、独立 `stderr.log`）。
@@ -27,6 +27,7 @@
 - **抗漂移兜底**：独立驱动仅依赖 4 个最小稳定信号（退出码、会话 ID、回复正文、终态错误/权限状态），并带浅层通用 JSON 与有界纯文本兜底（`schemaFallback: true`）。
 - **快速失败**：目标二进制缺失（`HarnessNotInstalledError`）或调用不支持能力（`UnsupportedCapabilityError`，如对 `claude` 传 `--provider` 或对非 Codex 用 `--reply-to`）均退出 `2`。
 - **归属规则**：直接运行 `hmux create --harness ...` 无需身份参数；若开启全局 `--external`，写入必须显式带 `--as <NAME>` 或 `--sender`（读取无需）。
+- **省略分叉消息也可能产生费用。** Claude/Pi 会自动提交 `Continue from forked context.`，Codex 只建分支。检查 `firstTurnRequested`、`implicitPrompt` 和 `forkWarning`。请求首轮不代表已推理或扣费。旧回执中这些字段为 null 时请核查。无消息 `fork` 不能加 `--wait`。
 
 ## 日常用法与顺手快捷键
 
@@ -55,6 +56,20 @@ hmux --node mac-local create --harness agy --message "运行 macOS 构建检查"
 ```
 
 多目标混合 `wait` 与标准退出码见 [inbox-wait.md](inbox-wait.md)；`config set --driver-*` 与 `gc` 维护见 [ops-and-config.md](ops-and-config.md)。
+
+### 只查看最后一轮
+
+```bash
+hmux read --session claude:SESSION_ID --last --format text
+hmux read --thread THREAD_ID --last --format quiet
+```
+
+| 目标 | `read --limit N` | `--limit 0` | `--last` |
+| --- | --- | --- | --- |
+| Codex | 最近 N 轮，按时间正序 | 仅元数据 | 末轮，含进行中的回合 |
+| 非 Codex / ACP | 末 N 个事件。指定 `--cursor` 时取游标后前 N 个 | 不限事件数 | 当前或末轮的全部可用事件 |
+
+`--last` 与 `--limit`、`--cursor` 互斥。Codex 拒绝游标。非 Codex 日志轮转可能留下 `gaps`，请沿用 `nextCursor`。`--last --format quiet` 仅在会话非活跃且末轮成功结束时输出该轮最终答复。ACP 要求 `stopReason=end_turn`。若终态事件只保留长答复的尾部，则从该轮留存的增量事件还原正文。
 
 ## 通用 ACP 协议驱动（`--harness acp --agent <profile>`）
 
@@ -101,6 +116,12 @@ hmux --node mac-local create --harness agy --message "运行 macOS 构建检查"
 4. **首次创建即缓存 `singleTurnOnly`**：在 `create` 握手阶段记录 `agentCapabilities.loadSession`；不支持多轮的适配器当场标明 `singleTurnOnly: true` 并附带告警，后续 `send` 直接退出 `2`（`UnsupportedCapabilityError`）。
 5. **最小客户端面与优雅中断**：不向适配器暴露客户端 `fs`/`terminal` 能力（意外回调回 `-32601`）；`hmux interrupt` 先发 `session/cancel` 给宽限期，再按需连根清理整个进程树。
 
+### ACP 停止原因
+
+查看回合的 `stopReason`、`truncated` 和 `completionWarning`。会话中对应 `lastStopReason`、`lastTruncated`、`lastCompletionWarning`。`end_turn` 表示正常完成。`max_tokens` 和 `max_turn_requests` 表示达到上限（`truncated: true`）。未知、无效或缺失原因时 `truncated` 为 null。达到上限或无法判定原因时会发出警告，仍然退出 `0`，不会自动续跑。`cancelled` 为中断（`4`），`refusal` 为拒绝权限或失败（`3`）。
+
+`create/send --wait`、`read` 和 `watch` 使用 `--format quiet` 时，stdout 只放正文。即使没有正文，stderr 仍会报告 `Warning: ACP stopReason=...`。独立 `wait` 的事件批次规则见 [inbox-wait.md](inbox-wait.md)。
+
 ## 只读实时流：`hmux watch` vs `hmux wait`
 
 - **`hmux wait` 等结果（面向 Agent）**：获取独占 `CursorStore.lease`，推进消费游标，支持混合监听 Codex 线程、驱动会话与 `inbox` 通道。
@@ -110,3 +131,7 @@ hmux --node mac-local create --harness agy --message "运行 macOS 构建检查"
 hmux watch --session last --format text
 hmux --node mac-local watch --session acp:<SESSION_ID> --format json
 ```
+
+Codex 的 `watch --format json` 每行输出一条记录。按 `(turnId, itemId)` 应用 `event.update`，`initial` 给出全文，`append` 仅追加后缀，`replace` 用新全文覆盖旧值。空占位不清空内容。结束时输出一条 `done`。文本模式用 `[replace itemId]` 标记改写。
+
+`watch --format quiet` 从最新回合开始等待完成，每轮只输出一次最终答复。`--follow` 继续观察后续回合。超时（`5`）、失败（`3`）或中断（`4`）不会输出缓存中的半句。`Ctrl+C` 退出 `130`。

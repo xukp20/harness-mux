@@ -1,8 +1,11 @@
 """Black-box acceptance against the native daemon and a local fake Responses API.
 
 Run explicitly with HMUX_TEST_BINARY=/path/to/codex pytest -q tests/test_native.py.
+The interop test reads the local v0.9.1 Git tag or a copy of its src/ under v091/.
 No test uses the caller's CODEX_HOME, App socket, or real provider credentials.
 """
+import asyncio
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'experiments'))
 from mock_responses import MockResponses
 from harness_mux.compat import env_get
+from harness_mux.tasks import SOURCE_KINDS
+from harness_mux.transport import Rpc
 from codex_provider_runtime.runtime import private_socket_directory
 
 
@@ -35,14 +40,20 @@ class NativeFixture:
         self.home = root / 'home'
         self.home.mkdir()
         self.sock = root / 'app.sock'
-        self.env = {**os.environ, 'CODEX_HOME': str(self.home),
-                    'CPR_RUNTIME_DIR': str(root),
-                    'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')}
-        self.env.pop('CODEX_APP_SERVER_SOCKET', None)
-        self.env.pop('CPR_FORCE_PROXY', None)
-        for name in ('CODEX_SQLITE_HOME', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN',
-                     'OPENAI_API_KEY', 'OPENAI_BASE_URL'):
-            self.env.pop(name, None)
+        self.state = root / 'state'
+        self.trace = root / 'rpc.jsonl'
+        self.trace.touch()
+        self.env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT') if k in os.environ}
+        self.env.update(
+            HOME=str(root), USERPROFILE=str(root), XDG_CONFIG_HOME=str(root), CODEX_HOME=str(self.home),
+            TMPDIR=str(root), TEMP=str(root), TMP=str(root), PYTHONUTF8='1',
+            HMUX_RUNTIME_DIR=str(root), HMUX_STATE_DIR=str(self.state), HMUX_BUS_DIR=str(root / 'bus'),
+            HMUX_CONFIG_FILE=str(root / 'config.json'), HMUX_CODEX_BINARY=BINARY,
+            CODEX_APP_SERVER_SOCKET=str(self.sock),
+            PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'),
+            HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
+            ALL_PROXY='http://127.0.0.1:1', NO_PROXY='127.0.0.1,localhost',
+        )
         self.argv = [sys.executable, '-m', 'codex_provider_runtime.cli', '--home', str(self.home),
                      '--binary', BINARY, '--app-socket', str(self.sock)]
         self.home.joinpath('config.toml').write_text(f'''model="gpt-6.1-sol"
@@ -70,7 +81,7 @@ experimental_bearer_token="local-fixture-only-b"
                             subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'
                            else {'start_new_session': True})
         self.app = subprocess.Popen([BINARY, 'app-server', '--listen', 'unix://' + str(self.sock)],
-                                    env=self.env, stdin=subprocess.DEVNULL,
+                                    env=self.env, cwd=root, stdin=subprocess.DEVNULL,
                                     stdout=self.log, stderr=self.log, **process_options)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -82,12 +93,20 @@ experimental_bearer_token="local-fixture-only-b"
             time.sleep(.1)
         raise AssertionError('Isolated native App fixture did not become ready')
 
-    def call(self, *args, expected=0, external=False):
+    def call_raw(self, *args, expected=0, external=False):
         argv = self.argv + (['--external', '--sender', 'pytest'] if external else []) + list(args)
-        completed = subprocess.run(argv, env=self.env, text=True, capture_output=True, timeout=35)
+        completed = subprocess.run(argv, env=self.env, cwd=self.root, text=True, capture_output=True, timeout=35)
         assert completed.returncode == expected, (argv, completed.returncode, completed.stdout, completed.stderr)
+        return completed
+
+    def call(self, *args, **options):
+        completed = self.call_raw(*args, **options)
         raw = completed.stdout or completed.stderr
         return json.loads(raw)
+
+    def calls(self, method=None):
+        rows = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        return [r for r in rows if method is None or r['method'] == method]
 
     def create(self, title, provider='fixture-b', **options):
         argv = ['create', '--provider', provider, '--title', title, '--cwd', str(self.root)]
@@ -106,7 +125,7 @@ experimental_bearer_token="local-fixture-only-b"
                     process.wait(10)
             except (KeyError, psutil.Error):
                 pass
-        for path in self.home.glob('provider-runtime/watches/*.json'):
+        for path in self.state.glob('watches/*.json'):
             job = json.loads(path.read_text())
             try:
                 process = psutil.Process(job['pid'])
@@ -124,7 +143,7 @@ experimental_bearer_token="local-fixture-only-b"
 
 @pytest.fixture
 def native():
-    with tempfile.TemporaryDirectory(prefix='cpr-native-') as directory, MockResponses() as mock:
+    with tempfile.TemporaryDirectory(prefix='hm-') as directory, MockResponses() as mock:
         fixture = NativeFixture.__new__(NativeFixture)
         try:
             fixture.__init__(Path(directory), mock)
@@ -289,3 +308,283 @@ def test_native_multi_wait_with_consumer_anchor_and_inbox(native):
     timed_out = native.call('wait', '--thread', t1['threadId'], '--thread', t2['threadId'],
                             '--inbox', 'native-ch', '--consumer', 'native-agy', '--timeout', '0.3', expected=5)
     assert timed_out['status'] == 'timeout'
+
+
+def _traced_client():
+    """Trace only public query keys and operation identity, never prompts or credentials."""
+    from harness_mux import __version__, cli, rpc
+
+    def record(**row):
+        with Path('rpc.jsonl').open('a') as output:
+            print(json.dumps(row), file=output)
+
+    original = Rpc.request
+
+    async def tracked(self, method, params, *args, **kwargs):
+        keys = ('threadId', 'includeTurns', 'limit', 'itemsView', 'sortDirection', 'archived',
+                'includedThreadIds', 'modelProvider', 'modelProviders')
+        record(method=method, **{k: params[k] for k in keys if k in params})
+        return await original(self, method, params, *args, **kwargs)
+
+    Rpc.request = tracked
+
+    # Keep the actual v1 transport, parsing and command dispatch. Replace just
+    # OpenSSH's process with the selected release's local stdio server.
+    def loopback(spec):
+        src = os.environ['V091_SRC'] if spec.name == 'old' else os.environ['PYTHONPATH']
+        return [sys.executable, '-c',
+                'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); '
+                'runpy.run_path(sys.argv.pop(1), run_name="__main__")',
+                src, str(Path(__file__).resolve()), '--trace-native', 'rpc']
+
+    rpc.build_ssh_argv = loopback
+    if sys.argv[1:] == ['rpc']:
+        os.environ['HMUX_NODE_ID'] = 'B'
+        dispatch = rpc.dispatch_rpc_request
+
+        async def receive(envelope, **kwargs):
+            keys = ('op', 'protoVersion', 'originNode', 'external', 'sender', 'requestId')
+            record(method='rpc', version=__version__, **{k: envelope[k] for k in keys})
+            result = await dispatch(envelope, **kwargs)
+            if envelope['op'] == os.environ.get('DROP_REPLY'):
+                raise SystemExit(255)
+            return result
+
+        rpc.dispatch_rpc_request = receive
+    return cli.main()
+
+
+@pytest.fixture
+def traced(native, request):
+    native.argv[1:3] = [str(Path(__file__).resolve()), '--trace-native']
+    yield native
+    print(request.node.name, dict(Counter(r['method'] for r in native.calls())),
+          'mock POSTs', len(native.mock.requests))
+
+
+def test_native_n1_permissions(traced):
+    n = traced
+    tid = n.create('Empty', 'fixture-a')['threadId']
+    receipts = {p: p.read_bytes() for p in (n.state / 'receipts').glob('*.json')}
+    before = n.calls()
+    for index, args in enumerate([
+        ['create', '--cwd', str(n.root)],
+        ['fork', '--thread', tid],
+        ['send', '--session', 'codex:' + tid, '--message', 'SHOULD_NOT_SEND'],
+    ], 1):
+        result = n.call_raw(*args, '--permission-mode', 'plan', '--request-id', f'bad{index}', expected=2)
+        assert result.stdout == ''
+        assert json.loads(result.stderr)['errorType'] == 'UnsupportedCapabilityError'
+    assert n.calls() == before
+    assert {p: p.read_bytes() for p in (n.state / 'receipts').glob('*.json')} == receipts
+    assert [row['id'] for row in n.call('list')['threads']] == [tid]
+    child = n.call('fork', '--thread', tid)
+    assert child['firstTurnRequested'] is child['implicitPrompt'] is False
+    assert not n.mock.requests
+
+
+def test_native_n2_models(traced):
+    n = traced
+
+    async def directory(provider):
+        params = {'limit': 100, 'includeHidden': False}
+        if provider:
+            params['modelProvider'] = provider
+        models = []
+        async with Rpc(n.sock, BINARY) as c:
+            while True:
+                page = await c.request('model/list', params)
+                models.extend(page['data'])
+                if not page.get('nextCursor'):
+                    return models
+                params['cursor'] = page['nextCursor']
+
+    for provider in (None, 'fixture-b'):
+        args = ['--provider', provider] if provider else []
+        if provider:
+            assert 'fixture-b' in n.call_raw('models', *args, '--format', 'text').stdout
+        result = n.call('models', *args)
+        expected = asyncio.run(directory(provider))
+        assert result['models'] == expected
+        assert result['provider'] == (provider or 'fixture-a')
+        print(result['provider'], 'models', len(expected))
+    assert not n.calls('turn/start') and not n.mock.requests
+    assert not list((n.state / 'receipts').glob('*.json'))
+
+
+def _send(n, tid, message='SHORT'):
+    return n.call('send', '--thread', tid, '--message', message, '--wait', '--timeout', '10')['turnId']
+
+
+def test_native_n3_window_and_status(traced):
+    n = traced
+    tid = n.create('Read window')['threadId']
+    turns = [_send(n, tid, 'm' + str(i)) for i in range(1, 4)]
+    assert len(set(turns)) == 3
+    start = len(n.calls())
+    args = ['read', '--thread', tid]
+    window = n.call(*args, '--limit', '2')['thread']
+    assert [t['id'] for t in window['turns']] == turns[1:]
+    rendered = n.call_raw(*args, '--last', '--format', 'text').stdout
+    assert 'm3' in rendered and 'm1' not in rendered and 'm2' not in rendered
+    assert rendered.count('MOCK_OK') == 1
+    assert n.call_raw(*args, '--last', '--format', 'quiet').stdout == 'MOCK_OK\n'
+    assert n.call(*args, '--limit', '0')['thread']['turns'] == []
+    calls = n.calls()[start:]
+    assert not any(r.get('includeTurns') for r in calls)
+    assert [(r['limit'], r['itemsView']) for r in calls if r['method'] == 'thread/turns/list'] == [
+        (2, 'full'), (1, 'full'), (1, 'full')]
+    status = n.call('status', '--thread', tid)
+    assert status['turnCount'] == 3 and status['turnStatus'] == 'completed'
+    assert status['latestTurnId'] == status['lastTurnId'] == turns[-1]
+    assert status['activeTurnId'] is None and len(n.mock.requests) == 3
+
+
+def test_native_n4_watch(traced):
+    n = traced
+    tid = n.create('Live watch', 'fixture-a')['threadId']
+    sent = n.call('send', '--thread', tid, '--message', 'SLOW_E1')
+    status = n.call('status', '--thread', tid)
+    assert status['threadStatus']['type'] == 'active'
+    assert status['activeTurnId'] == sent['turnId']
+    assert 'active' in n.call_raw('list', '--format', 'text').stdout
+    watch = ['watch', '--thread', tid, '--timeout', '10', '--format']
+    assert n.call_raw(*watch, 'quiet').stdout == 'MOCK_OK\n'
+    n.call('send', '--thread', tid, '--message', 'SLOW_E1 again')
+    frames = [json.loads(line) for line in n.call_raw(*watch, 'json').stdout.splitlines()]
+    assert [r['type'] for r in frames].count('done') == 1 and frames[-1]['type'] == 'done'
+    assert frames[-1]['status'] == 'completed'
+    assert n.call_raw(*watch, 'quiet').stdout == 'MOCK_OK\n'
+    assert len(n.mock.requests) == 2
+
+
+def test_native_n5_catalog_and_batch(traced):
+    n = traced
+    first = n.create('Prefix Alpha', 'fixture-a')['threadId']
+    second = n.create('Prefix Beta')['threadId']
+    empty = n.create('Empty', 'fixture-a')['threadId']
+    _send(n, first)
+    _send(n, second)
+    for flags, key in [([], 'threads'), (['--name', 'prefIX'], 'threads'),
+                       (['--harness', 'all'], 'sessions')]:
+        full = n.call('list', *flags)[key]
+        if not flags:
+            assert {row['id'] for row in full} == {first, second, empty}
+        start = len(n.calls())
+        assert n.call('list', *flags, '--limit', '1')[key] == full[:1]
+        calls = n.calls()[start:]
+        assert sum(r['method'] == 'thread/list' for r in calls) == 1
+        assert not any(r.get('includeTurns') for r in calls)
+        print(flags, dict(Counter(r['method'] for r in calls)))
+
+    async def verify_batch():
+        async with Rpc(n.sock, BINARY) as c:
+            for archived, expected in [(False, {second}), (True, {first})]:
+                params = dict(archived=archived, modelProviders=[], limit=100,
+                              sourceKinds=SOURCE_KINDS, sortKey='updated_at')
+                normal = await c.request('thread/list', params)
+                assert {r['id'] for r in normal['data']} == expected
+                for ids in ([first, second, empty], [empty], [first], [second]):
+                    batch = await c.request('thread/list', dict(params, includedThreadIds=ids))
+                    assert {r['id'] for r in batch['data']} == expected.intersection(ids)
+
+    n.call('archive', '--thread', first, '--request-id', 'batch-archive')
+    asyncio.run(verify_batch())
+
+
+def test_native_n6_archive_roundtrip(traced):
+    n = traced
+    tid = n.create('Archive me')['threadId']
+    turn = _send(n, tid)
+    for command, rid, archived in [('archive', 'a1', True), ('unarchive', 'u1', False)]:
+        args = [command, '--thread', tid, '--request-id', rid]
+        result = n.call(*args, external=True)
+        assert result['archived'] is archived and result['threadId'] == tid
+        assert result['actor'] == 'pytest' and result['external'] is True
+        assert result['provider'] == 'fixture-b' and result['requestId'] == rid
+        assert n.call(*args, external=True) == {**result, 'reusedReceipt': True}
+        assert len(n.calls('thread/' + command)) == 1
+        deadline = time.monotonic() + 5
+        while True:
+            visible = [[r['id'] for r in n.call('list', *flags)['threads']]
+                       for flags in ([], ['--archived'])]
+            if visible == ([[], [tid]] if archived else [[tid], []]):
+                break
+            assert time.monotonic() < deadline, (command, visible)
+            time.sleep(.1)
+    restored = n.call('read', '--thread', tid)['thread']
+    assert restored['modelProvider'] == 'fixture-b' and restored['turns'][0]['id'] == turn
+    assert len(n.mock.requests) == 1
+
+
+def test_native_n7_compact_acceptance(traced):
+    n = traced
+    tid = n.create('Compact me', 'fixture-a')['threadId']
+    _send(n, tid)
+
+    def compactions():
+        turns = n.call('read', '--thread', tid)['thread']['turns']
+        return {(t['id'], i['id']): t['status'] for t in turns
+                for i in t['items'] if i['type'] == 'contextCompaction'}
+
+    before = compactions()
+    args = ['compact', '--thread', tid, '--request-id', 'c1']
+    result = n.call(*args, external=True)
+    assert result['accepted'] is True and result['completion'] == 'unknown'
+    assert 'turnId' not in result and 'status' not in result
+    assert n.call(*args, external=True) == {**result, 'reusedReceipt': True}
+    after = compactions()
+    print('compact accepted, new items and turn status', {k: after[k] for k in after.keys() - before.keys()})
+    busy = n.create('Busy', 'fixture-a')['threadId']
+    n.call('send', '--thread', busy, '--message', 'SLOW_E1')
+    n.call('compact', '--thread', busy, '--request-id', 'busy', expected=1)
+    assert len(n.calls('thread/compact/start')) == 1
+
+
+def test_native_n8_stdio_interop(traced):
+    n = traced
+    root = Path(__file__).resolve().parents[1]
+    previous = root / 'v091' / 'src'
+    if not previous.is_dir():
+        # A detached test copy can include v091/src from git archive v0.9.1 src.
+        bundle = n.root / 'previous.zip'
+        subprocess.run(['git', 'archive', '--format=zip', '-o', str(bundle), 'v0.9.1', 'src'],
+                       env=n.env, cwd=root, check=True)
+        previous = bundle / 'src'
+    n.env.update(V091_SRC=str(previous), HMUX_NODE_ID='A')
+    Path(n.env['HMUX_CONFIG_FILE']).write_text(json.dumps({
+        'nodes': {name: {'target': 'loopback', 'codexHome': str(n.home),
+                         'stateDir': str(n.state), 'busDir': str(n.root / 'bus')}
+                  for name in ('old', 'new')},
+    }))
+    tid = n.create('Interop', 'fixture-a')['threadId']
+    turn = _send(n, tid)
+    old = ['--node', 'old']
+    new = ['--node', 'new']
+    for args in (['models'], ['read', '--thread', tid, '--last'],
+                 ['read', '--harness', 'pi', '--session', 's', '--last'],
+                 *([op, '--thread', tid, '--request-id', op] for op in ('archive', 'unarchive', 'compact'))):
+        assert n.call(*old, *args, expected=2)['errorType'] == 'UnsupportedRemoteCapability'
+    assert [(r['op'], r['version']) for r in n.calls('rpc')] == [('ping', '0.9.1')] * 6
+    assert n.call(*old, 'list', '--limit', '1')['threads'][0]['id'] == tid
+    assert n.call(*old, 'read', '--thread', tid)['thread']['turns'][0]['id'] == turn
+    n.call(*old, 'create', '--provider', 'fixture-a', '--cwd', str(n.root), '--service-tier', 'default')
+    assert n.call(*new, 'read', '--thread', tid, '--last')['thread']['turns'][0]['id'] == turn
+    n.call(*new, 'models')
+    args = [*new, 'archive', '--thread', tid, '--request-id', 'interop']
+    n.env['DROP_REPLY'] = 'archive'
+    assert n.call(*args, external=True, expected=7)['status'] == 'delivery_unknown'
+    del n.env['DROP_REPLY']
+    result = n.call(*args, external=True)
+    assert result['reusedReceipt'] is True and result['actor'] == 'pytest@A'
+    writes = [r for r in n.calls('rpc') if r['op'] == 'archive']
+    assert len(writes) == 2
+    for r in writes:
+        assert r['version'] == '0.9.2' and r['protoVersion'] == 1 and r['originNode'] == 'A'
+        assert r['sender'] == 'pytest@A' and r['external'] is True and r['requestId'] == 'interop'
+    assert len(n.calls('thread/archive')) == 1
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['--trace-native']:
+    del sys.argv[1]
+    raise SystemExit(_traced_client())

@@ -82,7 +82,7 @@ hmux node doctor cpu05 --bus
 ```bash
 # 跨所有节点盘点 Codex 线程、provider、在线状态与通道
 hmux node inventory --node all --format text
-hmux --node all list
+hmux --node all list --harness codex --limit 10 --format text
 
 # 驱动远端 Codex 线程（同样强制 --external 与 --as 署名）
 hmux --node cpu05 --external --as gemini list
@@ -100,9 +100,26 @@ hmux wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
   --consumer lead --timeout 3600
 ```
 
+`--node local` 可覆盖 `HMUX_NODE`，强制在本机操作。`--node all list` 先在各节点取候选，再按更新时间全局限量。某台机器离线时仍展示其余结果和节点诊断。即使全部失败，聚合命令也退出 `0`，请逐项检查 `nodes[].ok`、`error` 和 `harnessWarnings`。
+
+### 新旧节点互通
+
+`models`、`archive`、`unarchive` 和 `compact` 一次只针对一个节点。可用 `hmux --node B models` 或 `hmux read --session B:codex:THREAD_ID --last`。新写命令须用 `--thread`、`--name` 或带明确 Codex 标识的 `--session`。外部写入加全局 `--external --sender NAME`，目标节点记录一次回执。跨节点查回信时沿用 [mail send 返回的地址和节点](mail.md)。
+
+升级调用端和接收端至 v0.9.2+。发起端先向远端发送 `ping`，仅当相应 `capabilities` 字段为布尔值 `true` 才发送请求。缺少能力时退出 `2`，连接失败退出 `1`。上游 App Server 仍可能拒绝请求。普通全读和列表无需新能力，旧端列表可能全量扫描。
+
+| 请求 | 所需能力 |
+| --- | --- |
+| Codex `read --limit N` / `--last` | `codexReadLimit` |
+| 非 Codex `read --last` | `driverReadLast` |
+| `models` | `codexModels` |
+| `archive` | `codexArchive` |
+| `unarchive` | `codexUnarchive` |
+| `compact` | `codexCompact` |
+
 ## 5. 协议、投递语义与安全边界
 
 - **两阶段远端 `wait`（`peek` + `commit`）**：远端先以 `peek` 返回事件与 `commitToken`，本地刷完 stdout 后再回调 `commit` 推进远端游标，确保至少一次投递且按事件 ID 去重。
 - **断线即清理与 Epoch 租约**：远端 `wait` 监听 `stdin` EOF，SSH 断开立即释放门铃与租约；新 epoch 可抢占旧租约并隔离迟到重放请求。
-- **不确定传输（`delivery_unknown`）**：变更命令在发送前本地生成 `requestId`，若 SSH 中途断链（退出 `255`），返回退出码 `7` 及 `{"status": "delivery_unknown", "retryable": true}`，可用同一 `requestId` 安全重试。
+- **不确定传输（`delivery_unknown`）**：变更命令在发送前本地生成 `requestId`，若 SSH 中途断链（退出 `255`），返回退出码 `7` 及 `{"status": "delivery_unknown", "retryable": true}`，请先核查线程和回执，只能用原 `requestId` 重试相同请求。
 - **安全选项白名单**：`sshOptions` 拒绝 `ProxyCommand`、`LocalCommand`、`PermitLocalCommand`、`StrictHostKeyChecking=no`、`UserKnownHostsFile=/dev/null`；用户载荷绝不拼接进远端命令行；跨跳 `--external` 写入自动附带 `@<originNode>` 署名。

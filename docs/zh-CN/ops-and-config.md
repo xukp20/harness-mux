@@ -63,14 +63,14 @@ hmux upgrade --dry-run --format text
 
 # 下载、强制校验 SHA256SUMS.txt 后原子升级 tool-sources 与 wheel
 hmux upgrade --format text
-hmux upgrade --version v0.9.0 --format text
+hmux upgrade --version v0.9.2 --format text
 
 # 内网 / 离线主机从本地包升级
-hmux upgrade --from-file ./harness-mux-v0.9.0-bundle.tar.gz --format text
+hmux upgrade --from-file ./harness-mux-v0.9.2-bundle.tar.gz --format text
 
 # 从本机校验后经 SSH 推送升级远端已登记节点
 hmux --node mac-local upgrade --check --format text
-hmux --node win-y9000p upgrade --version v0.9.0 --format text
+hmux --node win-y9000p upgrade --version v0.9.2 --format text
 ```
 
 - 升级保留 `scripts/install.py` 生成的 `.before-*` 回滚副本，且绝不重启正在运行的 `app-server` 或反向隧道。

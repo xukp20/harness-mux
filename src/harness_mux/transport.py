@@ -243,7 +243,7 @@ class Rpc:
             response = await asyncio.wait_for(exchange(), self.timeout if timeout is None else timeout)
             if "error" in response:
                 raise RpcError(method, response["error"])
-            result = response.get("result", {})
+            result = response.get("result")
             if not isinstance(result, dict):
                 raise TransportError(f"Native RPC {method} returned a non-object result")
             return result

@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 
+from .config import ConfigUsageError
 from .inbox import CursorStore, InboxDoorbell, InboxStore, InboxUsageError, match_markers, validate_name
 from .mail import MailStore
 from .presence import PresenceStore
@@ -22,6 +23,7 @@ from .transport import RpcError, TransportError
 
 
 TERMINAL = {"completed", "failed", "interrupted"}
+THREAD_OPERATIONS = {"archive": "thread/archive", "unarchive": "thread/unarchive", "compact": "thread/compact/start"}
 SOURCE_KINDS = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"]
 _INBOX_ERROR_KINDS = frozenset({"blocked", "error", "failed"})
 _INBOX_WARNING_KINDS = frozenset({"decision", "policy_decision", "warning", "escalation", "needs_input"})
@@ -35,13 +37,58 @@ def name_of(thread):
     return thread.get("name") or ""
 
 
-def select_name(rows, name):
+def select_name(rows, name, *, exact_only=False):
     exact = [x for x in rows if name_of(x) == name]
+    if exact_only and not exact:
+        raise RuntimeFailure(f"No exact Codex thread name match in the selected catalog: {name}")
     candidates = exact or [x for x in rows if name.casefold() in name_of(x).casefold()]
     if len(candidates) != 1:
         values = [{"id": x["id"], "name": name_of(x), "provider": x.get("modelProvider")} for x in candidates]
-        raise RuntimeFailure("Name lookup needs exactly one match: "+json.dumps(values, ensure_ascii=False))
+        detail = json.dumps(values, ensure_ascii=False)
+        if exact_only:
+            raise ConfigUsageError(f"Ambiguous Codex thread name '{name}' (matches: {detail})")
+        raise RuntimeFailure("Name lookup needs exactly one match: "+detail)
     return candidates[0]
+
+
+def validate_native_command(op, *, provider=None, thread=None, name=None, request_id=None,
+                            actor=None, external=False):
+    def nonempty(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if provider is not None and not nonempty(provider):
+        raise ConfigUsageError("--provider must be a non-empty string")
+    if op == "models":
+        return
+    if op not in THREAD_OPERATIONS:
+        raise ConfigUsageError(f"Unsupported thread operation: {op}")
+    if (thread is None) == (name is None) or not nonempty(name if thread is None else thread):
+        raise ConfigUsageError("Specify exactly one non-empty Codex thread ID or name")
+    if request_id is not None and not nonempty(request_id):
+        raise ConfigUsageError("--request-id must be a non-empty string")
+    if not isinstance(external, bool):
+        raise ConfigUsageError("external must be a boolean")
+    if actor is not None and not nonempty(actor):
+        raise ConfigUsageError("sender must be a non-empty string")
+    if external and actor is None:
+        raise RuntimeFailure("External writes require --as or --sender attribution")
+
+
+def _management_target(rows, thread, name):
+    if name is not None:
+        return select_name(rows, name, exact_only=True)
+    if thread == "last" and rows:
+        return rows[0]
+    for row in rows:
+        if row["id"] == thread:
+            return row
+    matches = [row for row in rows if row["id"].startswith(thread)]
+    if not matches:
+        raise RuntimeFailure(f"No matching Codex thread in the selected catalog: {thread}")
+    if len(matches) > 1:
+        ids = ", ".join(row["id"] for row in matches[:8])
+        raise ConfigUsageError(f"Ambiguous thread prefix '{thread}' (matches: {ids})")
+    return matches[0]
 
 
 def active_turn(thread):
@@ -77,11 +124,89 @@ def _unmaterialized(error: RpcError) -> bool:
     )
 
 
+def is_missing_method(error: RpcError, method: str) -> bool:
+    # str(error) includes the requested method even on parameter errors.
+    code = error.error.get("code")
+    message = str(error.error.get("message") or "").lower()
+    variant = message.partition("unknown variant")[2].lstrip(" :`'\"")
+    return code == -32601 or (code == -32600 and (
+        "method not found" in message or "unknown method" in message
+        or variant.split(",", 1)[0].split(" ", 1)[0].rstrip("`'\"") == method.lower()
+    ))
+
+
+def _empty_rollout(error):
+    message = str(error.error.get("message") or "").lower()
+    return (not any(word in message for word in ("ephemeral", "permission", "denied", "cursor", "forbidden"))
+            and ("no rollout found" in message or "not materialized" in message))
+
+
+def _page_data(page, method, seen):
+    data = page.get("data") if isinstance(page, dict) else None
+    if not isinstance(data, list):
+        raise RuntimeFailure(f"Invalid {method} data")
+    cursor = page.get("nextCursor")
+    if cursor is not None and (not isinstance(cursor, str) or cursor in seen):
+        raise RuntimeFailure(f"Invalid or repeated {method} cursor")
+    if cursor:
+        seen.add(cursor)
+    return data, cursor
+
+
+async def _pages(c, method, params):
+    cursor, seen = None, set()
+    while True:
+        page = await c.request(method, {**params, "limit": 100, "cursor": cursor})
+        data, cursor = _page_data(page, method, seen)
+        for row in data:
+            if method == "thread/loaded/list":
+                identifier = row
+            else:
+                identifier = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(identifier, str) or not identifier:
+                raise RuntimeFailure(f"Invalid {method} row")
+        yield data, cursor
+        if not cursor:
+            return
+
+
+async def _read_turn_window(c, thread_id, limit, *, metadata=None):
+    """Fetch complete turns newest first, reversing only the final window."""
+    method = "thread/turns/list"
+    turns, seen, cursor = {}, set(), None
+    while limit is None or len(turns) < limit:
+        size = 100 if limit is None else min(100, limit - len(turns))
+        try:
+            page = await c.request(method, {"threadId": thread_id, "itemsView": "full",
+                "sortDirection": "desc", "limit": size, "cursor": cursor})
+        except RpcError as error:
+            if is_missing_method(error, method):
+                from .drivers.base import UnsupportedCapabilityError
+                raise UnsupportedCapabilityError("codex", "read_limit",
+                    "Codex lacks thread/turns/list. Upgrade Codex or explicitly read legacy history "
+                    "without --limit or --last.") from error
+            if (cursor is None and _empty_rollout(error) and metadata
+                    and metadata.get("id") == thread_id and not metadata.get("ephemeral")):
+                return []
+            raise
+        data, cursor = _page_data(page, method, seen)
+        for turn in data:
+            if (not isinstance(turn, dict) or not isinstance(turn.get("id"), str) or not turn["id"]
+                    or not isinstance(turn.get("items"), list) or turn.get("itemsView", "full") != "full"):
+                raise RuntimeFailure("Invalid or incomplete thread/turns/list turn")
+            turns.setdefault(turn["id"], turn)
+            if len(turns) == limit:
+                break
+        if not cursor:
+            break
+    return list(reversed(turns.values()))
+
+
 async def _thread_with_turns(c, thread_id, *, metadata=None):
     try:
         thread = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": True}))["thread"]
     except RpcError as error:
-        if not _unmaterialized(error):
+        if is_missing_method(error, "thread/read") or not _empty_rollout(error):
             raise
         thread = {"id": thread_id, "turns": []}
     # An empty rollout can hide an active turn. Only the thread status may be visible.
@@ -141,72 +266,192 @@ class Tasks:
     async def catalogs(self):
         primary = await self.runtime.catalog()
         endpoints = [primary]
+        seen = {primary.socket}
         for path in self.runtime.run.glob("*.json"):
             record = read_json(path)
             if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
                 continue
             ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
-            if ep.socket != primary.socket:
+            if ep.socket not in seen:
                 endpoints.append(ep)
-        seen = {endpoint.socket for endpoint in endpoints}
+                seen.add(ep.socket)
         async for service in self.runtime.legacy_services():
             if service.reachable and service.endpoint.socket not in seen:
                 endpoints.append(service.endpoint)
                 seen.add(service.endpoint.socket)
         return endpoints
 
-    async def loaded_ids(self, c):
-        rows, cursor = [], None
-        while True:
-            page = await c.request("thread/loaded/list", {"cursor": cursor, "limit": 100})
-            rows.extend(page.get("data", []))
-            cursor = page.get("nextCursor")
-            if not cursor:
-                return rows
-
-    async def list(self, provider=None, archived=False):
-        endpoints = await self.catalogs()
-        ep = endpoints[0]
-        rows, cursor = [], None
+    async def models(self, provider=None):
+        validate_native_command("models", provider=provider)
+        ep = await self.runtime.catalog()
+        params = {"includeHidden": False}
+        if provider is not None:
+            params["modelProvider"] = provider
+        models = []
         async with ep.rpc() as c:
-            while True:
-                r = await c.request("thread/list", {"modelProviders": [provider] if provider else [],
-                    "archived": archived, "limit": 100, "cursor": cursor, "sourceKinds": SOURCE_KINDS, "sortKey": "updated_at"})
-                rows.extend(r["data"])
-                cursor = r.get("nextCursor")
-                if not cursor:
-                    break
-        if not archived:
-            # Native catalogs omit a new empty thread until its first user turn.
-            # The owning server can enumerate it without starting inference.
-            by_id = {x["id"]: x for x in rows}
-            for endpoint in endpoints:
-                try:
-                    async with endpoint.rpc(timeout=3) as c:
-                        for thread_id in await self.loaded_ids(c):
-                            row = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": False}))["thread"]
-                            if not provider or row.get("modelProvider") == provider:
-                                by_id[thread_id] = row
-                except (TransportError, RpcError, OSError):
-                    continue
-            # Empty threads remain absent from native lists after their server exits.
-            # Keep only their IDs locally; read title/provider from native metadata.
-            async with ep.rpc() as c:
-                for path in (self.runtime.state/"initial").glob("*.json"):
-                    initial = read_json(path)
-                    thread_id = initial.get("threadId")
-                    if not thread_id or thread_id in by_id:
-                        continue
-                    try:
-                        row = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": False}))["thread"]
-                    except RpcError:
-                        continue
-                    native_path = row.get("path")
-                    if (native_path and Path(native_path).resolve().is_relative_to(self.runtime.home/"sessions")
-                            and (not provider or row.get("modelProvider") == provider)):
-                        by_id[thread_id] = row
-            rows = sorted(by_id.values(), key=lambda x:x.get("updatedAt", 0), reverse=True)
+            try:
+                async for data, _ in _pages(c, "model/list", params):
+                    models.extend(data)
+            except RpcError as error:
+                if not is_missing_method(error, "model/list"):
+                    raise
+                from .drivers.base import UnsupportedCapabilityError
+                raise UnsupportedCapabilityError("codex", "models", "Codex lacks model/list. Upgrade Codex.") from error
+        return {"harness": "codex", "provider": provider or ep.provider, "models": models}
+
+    async def loaded_ids(self, c):
+        rows = []
+        async for data, _ in _pages(c, "thread/loaded/list", {}):
+            rows.extend(data)
         return rows
+
+    async def _loaded_rows(self, endpoints, provider, lookup_errors):
+        loaded, seen = {}, set()
+        for endpoint in endpoints:
+            try:
+                async with endpoint.rpc(timeout=3) as c:
+                    for thread_id in dict.fromkeys(await self.loaded_ids(c)):
+                        try:
+                            row = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": False}))["thread"]
+                        except RpcError as error:
+                            if lookup_errors is not None:
+                                lookup_errors.append(error)
+                            continue
+                        seen.add(thread_id)
+                        path = row.get("path")
+                        if path and Path(path).resolve().is_relative_to(self.runtime.home/"archived_sessions"):
+                            continue
+                        if not provider or row.get("modelProvider") == provider:
+                            loaded[thread_id] = row
+            except (TransportError, RpcError, OSError) as error:
+                if lookup_errors is not None:
+                    lookup_errors.append(error)
+        return loaded, seen
+
+    async def _indexed_old_ids(self, c, params, ids, cutoff):
+        # The native ID filter uses only the index. A miss never proves absence.
+        valid = []
+        for tid in ids:
+            with suppress(ValueError):
+                if str(uuid.UUID(tid)) == tid:
+                    valid.append(tid)
+        old = set()
+        for start in range(0, len(valid), 100):
+            batch = valid[start:start+100]
+            try:
+                async for rows, _ in _pages(c, "thread/list", {**params, "includedThreadIds": batch}):
+                    for row in rows:
+                        if row["id"] not in batch:  # Old servers can silently ignore the filter.
+                            return None
+                        if not isinstance(row.get("updatedAt"), (int, float)) or row["updatedAt"] >= cutoff:
+                            return None  # Index and main catalog disagree on the cutoff.
+                        old.add(row["id"])
+            except RpcError as error:
+                if error.error.get("code") in (-32600, -32602) or is_missing_method(error, "thread/list"):
+                    return None
+                raise
+        return old
+
+    async def list(self, provider=None, archived=False, *, name=None, limit=None, lookup_errors=None):
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ConfigUsageError("--limit must be a nonnegative integer")
+        if limit == 0:
+            return []
+        needle = (name or "").casefold()
+
+        def matches(row):
+            return not needle or needle in name_of(row).casefold()
+
+        def updated(row):
+            value = row.get("updatedAt")
+            return value if isinstance(value, (int, float)) else 0
+
+        endpoints = await self.catalogs()
+        params = {"modelProviders": [provider] if provider else [], "archived": archived,
+                  "sourceKinds": SOURCE_KINDS, "sortKey": "updated_at"}
+        async with endpoints[0].rpc() as c:
+            pages = _pages(c, "thread/list", params)
+            if archived:
+                rows = []
+                async for data, _ in pages:
+                    rows.extend(row for row in data if matches(row))
+                    if limit is not None and len(rows) >= limit:
+                        break
+                return rows[:limit]
+
+            catalog, loaded = {}, None
+            tail, cutoff = None, None
+            ordered = True
+            async for data, cursor in pages:
+                if loaded is None:
+                    loaded, loaded_ids = await self._loaded_rows(endpoints, provider, lookup_errors)
+                for row in data:
+                    stamp = row.get("updatedAt")
+                    if not isinstance(stamp, (int, float)) or (ordered and tail is not None and stamp > tail):
+                        ordered = False
+                    tail = stamp
+                    catalog[row["id"]] = row
+                if not (limit and cursor and data and ordered and len(catalog) >= limit):
+                    continue
+                # Only seen catalog members establish a lower bound. Live metadata
+                # may lower their rank or remove them from a name-filtered result.
+                ranked = [loaded.get(tid, row) for tid, row in catalog.items()]
+                times = sorted((updated(row) for row in ranked if matches(row)), reverse=True)
+                if len(times) < limit or tail >= times[limit-1]:
+                    continue
+                # Two unseen live rows with equal times could appear in the
+                # opposite order in later catalog pages. Locate them before ranking.
+                unseen = [updated(row) for tid, row in loaded.items()
+                          if tid not in catalog and matches(row) and updated(row) >= times[limit-1]]
+                if len(unseen) == len(set(unseen)):
+                    cutoff = times[limit-1]
+                    break
+
+            # Every create/fork has an initial record, including materialized
+            # threads on pages we skipped. Avoid one metadata read per old thread.
+            initial = {}
+            for path in (self.runtime.state/"initial").glob("*.json"):
+                tid = read_json(path).get("threadId")
+                if isinstance(tid, str) and tid and tid not in catalog and tid not in loaded_ids:
+                    initial[tid] = None
+            if cutoff is not None and len(initial) > 8:
+                old = await self._indexed_old_ids(c, params, initial, cutoff)
+                if old is None:
+                    async for data, _ in pages:
+                        catalog.update((row["id"], row) for row in data)
+                    cutoff = None
+                else:
+                    for tid in old:
+                        initial.pop(tid)
+            extras = {}
+            for tid in initial:
+                if tid in catalog:
+                    continue
+                try:
+                    row = (await c.request("thread/read", {"threadId": tid, "includeTurns": False}))["thread"]
+                except RpcError as error:
+                    if lookup_errors is not None:
+                        lookup_errors.append(error)
+                    continue
+                path = row.get("path")
+                if (path and Path(path).resolve().is_relative_to(self.runtime.home/"sessions")
+                        and (not provider or row.get("modelProvider") == provider)):
+                    extras[tid] = row
+            if cutoff is not None:
+                # If initial metadata could enter the top N, make sure it is
+                # not a lower-ranked catalog member before supplementing it.
+                pending = {tid for tid, row in extras.items() if matches(row) and updated(row) >= cutoff}
+                if pending:
+                    async for data, _ in pages:
+                        for row in data:
+                            catalog[row["id"]] = row
+                            pending.discard(row["id"])
+                        if not pending:
+                            break
+            catalog.update(loaded)
+            for tid, row in extras.items():
+                catalog.setdefault(tid, row)
+        return sorted((row for row in catalog.values() if matches(row)), key=updated, reverse=True)[:limit]
 
     async def resolve(self, thread=None, name=None, provider=None, *, ensure_catalog: bool = False):
         if ensure_catalog:
@@ -265,9 +510,24 @@ class Tasks:
         async with ep.rpc() as c:
             yield ep, c
 
-    async def read(self, row):
+    async def read(self, row, *, limit=None):
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ConfigUsageError("--limit must be a nonnegative integer")
+        thread_id = row["id"]
         async with self.connection(row) as (_, c):
-            return (await c.request("thread/read", {"threadId": row["id"], "includeTurns": True}))["thread"]
+            legacy = limit is None and row.get("historyMode") != "paginated"
+            try:
+                thread = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": legacy}))["thread"]
+            except RpcError as error:
+                if not legacy or is_missing_method(error, "thread/read") or not _empty_rollout(error):
+                    raise
+                thread = (await c.request("thread/read", {"threadId": thread_id, "includeTurns": False}))["thread"]
+                if thread.get("id") != thread_id or thread.get("ephemeral"):
+                    raise
+                return {**thread, "turns": []}
+            if legacy and thread.get("historyMode") != "paginated":
+                return thread
+            return {**thread, "turns": await _read_turn_window(c, thread_id, limit, metadata=thread)}
 
     async def turns(self, c, thread_id):
         rows, cursor = [], None
@@ -338,15 +598,7 @@ class Tasks:
             try:
                 await c.request("thread/settings/update", update)
             except RpcError as error:
-                code = error.error.get("code")
-                # str(error) prefixes every server message with the requested method.
-                message = error.error.get("message", "").lower()
-                variant = message.partition("unknown variant")[2].lstrip(" :`'\"")
-                missing_method = (
-                    "method not found" in message or "unknown method" in message
-                    or variant.startswith("thread/settings/update")
-                )
-                if code != -32601 and not (code == -32600 and missing_method):
+                if not is_missing_method(error, "thread/settings/update"):
                     raise
             else:
                 # Update returns {}. Only a separate, override-free resume can confirm the tier.
@@ -1122,6 +1374,69 @@ class Tasks:
                 raise RuntimeFailure("No matching active turn to interrupt")
             await c.request("turn/interrupt", {"threadId": row["id"], "turnId": active["id"]})
             return {"threadId": row["id"], "turnId": active["id"], "interruptRequested": True}
+
+    async def manage_thread(self, op, *, thread=None, name=None, provider=None, request_id=None,
+                            actor=None, external=False):
+        description = dict(op=op, thread=thread, name=name, provider=provider, actor=actor, external=external)
+        validate_native_command(**description, request_id=request_id)
+        method = THREAD_OPERATIONS[op]
+
+        async def operation():
+            # Resolve mutable selectors only after checking the original request receipt.
+            lookup_errors = []
+            rows = await self.list(provider, archived=op == "unarchive", lookup_errors=lookup_errors)
+            if lookup_errors and (thread in (None, "last") or not any(r["id"] == thread for r in rows)):
+                raise RuntimeFailure("Incomplete Codex thread catalog. Specify a full --thread ID.") from lookup_errors[0]
+            row = _management_target(rows, thread, name)
+            tid, owner = row["id"], row.get("modelProvider")
+            if not owner or (provider and provider != owner):
+                raise RuntimeFailure("Missing or conflicting Codex thread provider")
+            async with self.connection(row, start=False) as (_, c):
+                if op != "unarchive":
+                    await self._check_management_idle(c, op, tid, owner)
+                try:
+                    response = await c.request(method, {"threadId": tid})
+                except RpcError as error:
+                    if not is_missing_method(error, method):
+                        raise
+                    from .drivers.base import UnsupportedCapabilityError
+                    raise UnsupportedCapabilityError("codex", op, f"Codex does not support {method}") from error
+            valid = response == {}
+            if op == "unarchive":
+                restored = response.get("thread") if isinstance(response, dict) else None
+                valid = (isinstance(restored, dict) and restored.get("id") == tid
+                         and restored.get("modelProvider") == owner)
+            if not valid:
+                raise TransportError(f"Unexpected {method} response. Verify the outcome before retrying.")
+            result = dict(harness="codex", operation=op, threadId=tid, provider=owner, actor=actor, external=external)
+            if op == "compact":
+                return {**result, "accepted": True, "completion": "unknown"}
+            return {**result, "archived": op == "archive"}
+
+        return await self.mutate(request_id, description, operation)
+
+    async def _check_management_idle(self, c, op, tid, owner):
+        metadata = (await c.request("thread/read", {"threadId": tid, "includeTurns": False}))["thread"]
+        if metadata.get("id") != tid or metadata.get("modelProvider") != owner:
+            raise RuntimeFailure("Thread identity or provider changed during lookup")
+        if op == "compact" and tid not in await self.loaded_ids(c):
+            raise RuntimeFailure("Compact requires a loaded thread. Explicitly resume it first.")
+
+        def check_status(snapshot):
+            status = snapshot.get("status", metadata.get("status"))
+            kind = status.get("type") if isinstance(status, dict) else status
+            if isinstance(status, dict) and status.get("activeFlags"):
+                raise RuntimeFailure(f"Cannot {op} thread {tid} while it has active flags")
+            if kind != "idle" and not (kind == "notLoaded" and op == "archive"):
+                raise RuntimeFailure(f"Cannot {op} thread {tid} with status {kind or 'unknown'}")
+            if active_turn(snapshot):
+                raise RuntimeFailure(f"Cannot {op} thread {tid} during an active turn")
+
+        check_status(metadata)
+        if metadata.get("historyMode") == "paginated":
+            check_status({"turns": await _read_turn_window(c, tid, 1)})
+        else:
+            check_status(await _thread_with_turns(c, tid, metadata=metadata))
 
     async def mutate(self, request_id, description, operation, *, bus_only=False):
         request_id = request_id or str(uuid.uuid4())

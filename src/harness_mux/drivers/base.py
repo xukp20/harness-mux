@@ -121,6 +121,10 @@ CODEX_ONLY_COMMANDS = frozenset({
     "resume",
     "find",
     "reply",
+    "models",
+    "archive",
+    "unarchive",
+    "compact",
 })
 
 TERMINAL_SESSION_STATUSES = frozenset({
@@ -137,6 +141,26 @@ ACTIVE_SESSION_STATUSES = frozenset({
     "starting",
     "running",
 })
+
+
+IMPLICIT_FORK_PROMPT = "Continue from forked context."
+
+
+def decorate_fork_result(result: dict[str, Any], harness: str, message: str | None) -> dict[str, Any]:
+    """Describe the original fork, including when replaying a worker's terminal receipt."""
+    if harness not in {"codex", "claude", "pi"} or "firstTurnRequested" in result:
+        return result
+    if harness == "codex" and message is None:
+        return {**result, "firstTurnRequested": False, "implicitPrompt": False}
+    accepted = result.get("accepted")
+    if not isinstance(accepted, bool):
+        return {**result, "firstTurnRequested": None, "implicitPrompt": None,
+                "forkWarning": "First-turn acceptance is unknown. Check session status and history before retrying."}
+    implicit = accepted and message is None
+    out = {**result, "firstTurnRequested": accepted, "implicitPrompt": implicit}
+    if implicit:
+        out["forkWarning"] = f'Fork automatically requested a first turn with "{IMPLICIT_FORK_PROMPT}" and may incur charges.'
+    return out
 
 
 def resolve_driver_route(command: str, harness: str | None) -> tuple[str, bool, str]:
@@ -161,7 +185,7 @@ def resolve_driver_route(command: str, harness: str | None) -> tuple[str, bool, 
         if cmd in {"create", "send", "list", "read", "interrupt", "fork", "resume", "find", "wait", "commit"}:
             needs_rt = cmd != "commit"
             return (cmd, needs_rt, "codex")
-        if cmd in {"server", "reply", "doctor"}:
+        if cmd in CODEX_ONLY_COMMANDS or cmd == "doctor":
             return (cmd, True, "codex")
         raise ConfigUsageError(f"Unsupported command '{cmd}' for harness 'codex'")
 

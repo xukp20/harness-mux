@@ -8,8 +8,13 @@ from typing import Any
 
 from ..config import ConfigUsageError
 from ..runtime import Runtime, discover_binary
-from ..tasks import Tasks, validate_send_mode
-from .base import DriverCapabilities, HarnessNotInstalledError, UnsupportedCapabilityError
+from ..tasks import Tasks, active_turn, validate_send_mode
+from .base import DriverCapabilities, HarnessNotInstalledError, UnsupportedCapabilityError, decorate_fork_result
+
+
+def validate_permission_mode(harness: str, permission_mode: str | None) -> None:
+    if harness == "codex" and permission_mode is not None:
+        raise UnsupportedCapabilityError("codex", "permission_mode")
 
 
 def validate_service_tier(harness: str, service_tier: str | None) -> None:
@@ -63,7 +68,7 @@ async def _create_thread(tasks, *, source, provider, title, cwd, model, effort, 
         res.update(await _send(tasks, row, message, mode=mode, model=model, effort=effort,
                                service_tier=service_tier, wait=wait, timeout=timeout,
                                request_id=request_id + ":send" if request_id else None))
-    return res
+    return decorate_fork_result(res, "codex", message) if source is not None else res
 
 
 class CodexDriver:
@@ -160,7 +165,7 @@ class CodexDriver:
         }
 
     @staticmethod
-    def _thread_to_session(row: dict[str, Any]) -> dict[str, Any]:
+    def _thread_to_session(row: dict[str, Any], *, archived: bool = False) -> dict[str, Any]:
         tid = row.get("id") or row.get("threadId")
         return {
             "harness": "codex",
@@ -170,9 +175,9 @@ class CodexDriver:
             "title": row.get("name") or row.get("title"),
             "provider": row.get("modelProvider") or row.get("provider"),
             "cwd": row.get("cwd"),
-            "status": row.get("status") or "idle",
+            "status": row.get("status"),
             "updatedAt": row.get("updatedAt"),
-            "archived": bool(row.get("archived", False)),
+            "archived": archived,
             "ssot": "app-server",
         }
 
@@ -194,8 +199,7 @@ class CodexDriver:
         request_id: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
-        if permission_mode is not None:
-            raise UnsupportedCapabilityError("codex", "permission_mode")
+        validate_permission_mode(self.name, permission_mode)
         if ephemeral:
             raise UnsupportedCapabilityError(
                 "codex",
@@ -226,8 +230,7 @@ class CodexDriver:
         request_id: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
-        if permission_mode is not None:
-            raise UnsupportedCapabilityError("codex", "permission_mode")
+        validate_permission_mode(self.name, permission_mode)
         validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier)
         tasks = self._ensure_tasks()
         row = await tasks.resolve(thread=session_id, provider=provider, ensure_catalog=True)
@@ -243,13 +246,14 @@ class CodexDriver:
         name: str | None = None,
         provider: str | None = None,
         archived: bool = False,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         tasks = self._ensure_tasks()
-        rows = await tasks.list(provider, archived)
-        if name:
-            needle = name.casefold()
-            rows = [r for r in rows if needle in (r.get("name") or "").casefold()]
-        return [self._thread_to_session(r) for r in rows]
+        if name is None and limit is None:
+            rows = await tasks.list(provider, archived)
+        else:
+            rows = await tasks.list(provider, archived, name=name, limit=limit)
+        return [self._thread_to_session(r, archived=archived) for r in rows]
 
     async def read(
         self,
@@ -268,7 +272,7 @@ class CodexDriver:
             )
         tasks = self._ensure_tasks()
         row = await tasks.resolve(thread=session_id)
-        thread = await tasks.read(row)
+        thread = await tasks.read(row) if limit is None else await tasks.read(row, limit=limit)
         return {
             "harness": "codex",
             "sessionId": row["id"],
@@ -280,7 +284,8 @@ class CodexDriver:
         row = await tasks.resolve(thread=session_id)
         thread = await tasks.read(row)
         turns = thread.get("turns") or []
-        latest = turns[-1] if turns else None
+        latest = turns[-1] if turns else {}
+        active = active_turn(thread) if turns else None
         return {
             "harness": "codex",
             "sessionId": row["id"],
@@ -288,8 +293,12 @@ class CodexDriver:
             "threadId": row["id"],
             "provider": row.get("modelProvider"),
             "title": thread.get("name") or row.get("name"),
-            "status": (latest.get("status") if isinstance(latest, dict) else None) or "idle",
-            "latestTurnId": latest.get("id") if isinstance(latest, dict) else None,
+            "status": latest.get("status") or "idle",
+            "threadStatus": thread.get("status") or row.get("status"),
+            "turnStatus": latest.get("status"),
+            "latestTurnId": latest.get("id"),
+            "lastTurnId": latest.get("id"),
+            "activeTurnId": active.get("id") if active else None,
             "turnCount": len(turns),
             "ssot": "app-server",
         }
@@ -318,8 +327,7 @@ class CodexDriver:
         request_id: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
-        if permission_mode is not None:
-            raise UnsupportedCapabilityError("codex", "permission_mode")
+        validate_permission_mode(self.name, permission_mode)
         if message is not None:
             validate_send_mode(mode, wait=wait, model=model, effort=effort, service_tier=service_tier, allow_steer=False)
         tasks = self._ensure_tasks()

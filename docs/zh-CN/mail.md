@@ -52,6 +52,23 @@ hmux mail send --as perf-data --scope lean --to main --priority blocking \
 - **桥接安全**：`--notify-inbox` 严格在信件落盘 `fsync` 之后执行，只推送轻量指针，门铃失败仅返回 `warning` 而不影响邮件本身发送成功。
 - **体量护栏**：`body` 上限 **64 KiB**（单条记录 **80 KiB**），大报告请落工作区文件并用可重复参数 `--ref` 引用。
 
+### 跨节点回信
+
+假设节点 A 和 B 使用独立总线。Alice 在 A 上发信，Bob 在 B 上回复。示例中的 `m-1`、`m-2` 请替换为实际信件 ID。
+
+```bash
+# A
+hmux --node B mail send --as alice --scope demo --to bob --new --subject Review --body Ready --request-id review-1
+# B
+hmux --node local mail send --as bob --scope demo --in-reply-to m-1 --body Received --request-id reply-1
+# A
+hmux --node B mail check --scope demo --as alice@A
+hmux --node B mail read --scope demo --id m-2 --format md
+hmux --node B mail ack --scope demo --as alice@A --id m-2
+```
+
+查看 `mail send` 的 `replyAddress`、`replyNode` 和 `checkCommand`，沿用原配置、总线路径与 `scope`。节点别名可能与远端自报 ID 不同。`check/list/ack` 回显 `mailNode` 和 `effectiveReader`。精确匹配身份，`alice` 不能代 `alice@A` 查收或签收。若经本地或共享 `busDir` 直接投递，请按返回值使用 `--node local` 和原发件人（如 `alice`）。
+
 ## 查收、列表、阅读与确认
 
 ```bash

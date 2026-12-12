@@ -14,7 +14,11 @@ hmux server status --provider PROVIDER_ID
 hmux list --name "part of a title" --limit 10 --format text
 hmux find --name "Exact or unique title" --provider PROVIDER_ID
 hmux list --archived
-hmux read --thread THREAD_ID
+hmux models --format text
+hmux --node B models --provider PROVIDER_ID --format text
+hmux status --thread THREAD_ID --format text
+hmux read --thread THREAD_ID --limit 3 --format text
+hmux read --thread THREAD_ID --last --format quiet
 ```
 
 - `list`, `find`, `read`, and `wait` never start inference. Titles resolve by exact match first, then unique case-insensitive substring; ambiguity returns candidates without delivery. Prefer resolved thread IDs for writes (or `--thread last` / unique short prefix).
@@ -25,6 +29,21 @@ hmux read --thread THREAD_ID
   hmux server stop --provider PROVIDER_ID --request-id STOP_REQ
   ```
 - `server stop` checks recorded PID, start time, exact `--listen` args, and active `inProgress` turns; it **never** stops an external Codex App.
+
+### Model catalog and recent turns
+
+`models` uses `model/list` to read visible models from one reachable App Server without starting a server or inference. Omit `--provider` for the endpoint’s default catalog. An explicit provider describes the request. Older servers may return no evidence that they applied the filter. An empty catalog still permits custom models. Text shows the default model, service tiers and reasoning efforts. `[]` means an empty array, `-` means null and `?` means missing.
+
+`list --limit N` selects the N most recently updated matching threads. It can stop paging early, though ties, sparse matches or changes to loaded threads may require more pages. `read --limit N` returns the latest N turns in chronological order, including work in progress. Use `0` for metadata alone or omit the limit for full history. `--last` means `--limit 1` and excludes `--limit` and `--cursor`. `--last --format quiet` prints a final answer only when the thread is inactive and the latest turn is `completed`. It stays silent while a new turn is starting, even if only the previous turn is visible. Limited reads exit `2` if the server lacks turn pagination. Choose explicitly whether to read the full history.
+
+| `status` field | Meaning |
+| --- | --- |
+| `threadStatus` | Native thread state. Text shows `idle`, `notLoaded`, `systemError` or `active`. `active[approval,input]` means both approval and user input are pending. |
+| `turnStatus` / `status` | Latest turn state. With no turns, `turnStatus` is null and the legacy `status` field is `idle`. A completed turn can coexist with an active or errored thread. |
+| `latestTurnId` / `lastTurnId` | Both refer to the latest turn. `turnCount` counts all turns. |
+| `activeTurnId` | Set only for an identified `inProgress` turn. |
+
+List JSON preserves raw `status`. Target `thread.id` because related threads may share a native `sessionId`.
 
 ### Default Provider Mode (`defaultProviderMode`)
 
@@ -50,6 +69,7 @@ hmux resume --session codex:THREAD_ID --service-tier fast --effort persistent --
 
 - `create` and `fork` without `--message` create a thread without starting a turn; add `--message "..." --wait` to execute immediately.
 - Full access and no approvals are fixed task settings. Unknown native server-to-client requests are never auto-approved and must be reported as waiting.
+- Codex `create`, `fork` and `send` reject `--permission-mode` with exit `2` before connecting or writing receipts. If you need a restriction, do not drop the flag and retry.
 - Custom context limits (and pre-first-turn model/effort) are persisted separately so cold resumes preserve them; changing a loaded thread's context window or provider requires `fork`. Native subagents inherit their parent's provider.
 - Codex `create`, `fork`, `resume` and idle `send` accept `--service-tier` without editing `config.toml`. Use `fast` (reported as `priority`) for priority service or `default` for standard speed even when configured for fast service. Other values include `priority`, `ultrafast` and `flex`, subject to model support. Remote overrides require harness-mux v0.9.1+.
 - Omit the tier to leave it unchanged on resume or send. A plain fork uses the target's new-thread default, independent of the parent's tier.
@@ -76,6 +96,29 @@ hmux interrupt --thread THREAD_ID --turn TURN_ID --request-id INT_REQ
 
 - Inspect both exit code and returned `delivery` / `turnId` / `status`: acceptance does not prove inference completed, and a finite `--timeout` does not stop a running turn. Retain `--request-id` and read thread/receipt state before retrying.
 - For multi-target `wait` (combining threads, sessions, inboxes, `--consumer`, `--wake-on-marker`) and the canonical exit-code table (`0`–`7`, `130`), see [inbox-wait.md](inbox-wait.md).
+
+## Archive, restore and compact a single thread
+
+```bash
+hmux --external --sender alice --node B archive --thread THREAD_ID --request-id arch-001
+hmux --node B list --archived --provider P --format text
+hmux --external --sender alice --node B unarchive --session codex:THREAD_ID --request-id restore-001
+hmux --node B list --provider P --format text
+```
+
+- `archive` and `compact` search the regular catalog. `unarchive` searches only the archive. Prefer full thread IDs. `--name` requires one exact, case-sensitive match in the selected catalog. Duplicate names exit `2`. If metadata is missing, use a full `--thread` ID. Unique ID prefixes and `last` require a complete catalog. An explicit `--provider` must match. Archive and compaction reject active or errored threads. Neither starts a server or resumes a thread.
+- Use a separate `--request-id` for each operation. Verify `actor`, `external` and `threadId` in the target node’s receipt. Replaying a successful request with the same ID, target, provider, operation and attribution returns `reusedReceipt: true` without repeating the action. If SSH delivery is unknown (exit `7`), check the thread and receipt first. Resolve conflicting, pending, failed or uncertain receipts before considering a new request.
+
+**Compaction may call a model and incur charges.** The thread must be loaded and idle. Review settings and explicitly `resume` a cold thread first. Record existing turn and compaction item IDs before starting.
+
+```bash
+hmux --node B status --thread THREAD_ID --format text
+hmux --node B read --thread THREAD_ID --last
+hmux --external --sender alice --node B compact --thread THREAD_ID --request-id compact-001
+hmux --node B read --thread THREAD_ID --limit 3
+```
+
+Exit `0` and `accepted: true, completion: "unknown"` confirm acceptance only. There is no `--wait` or returned turn ID to track. Look for a new `contextCompaction` item and check its turn’s terminal state. Widen the read window if needed. An old item, idle state or receipt replay cannot establish completion. If concurrent operations make attribution unclear, leave completion unverified.
 
 ## Reply Delivery (`--reply-to` & `reply`)
 

@@ -30,6 +30,9 @@ from .state import atomic_json, detect_network_fs, key, locked, private_dir, rea
 from .transport import Rpc, RpcError, TransportError
 
 
+_MAX_LOADED_PAGES = 10_000
+
+
 class RuntimeFailure(RuntimeError):
     pass
 
@@ -642,16 +645,21 @@ class Runtime:
         """Return all loaded thread IDs on ``ep``, paging through ``thread/loaded/list``."""
         ids: set[str] = set()
         cursor = None
+        seen_cursors = set()
         async with ep.rpc() as c:
-            while True:
+            for _ in range(_MAX_LOADED_PAGES):
                 params = {"cursor": cursor} if cursor else {}
                 resp = await c.request("thread/loaded/list", params)
                 for tid in resp.get("data", []):
                     if isinstance(tid, str):
                         ids.add(tid)
                 cursor = resp.get("nextCursor")
-                if not cursor:
+                if cursor is None or cursor == "":
                     return ids
+                if not isinstance(cursor, str) or cursor in seen_cursors:
+                    raise RuntimeFailure("Invalid or repeated thread/loaded/list cursor")
+                seen_cursors.add(cursor)
+        raise RuntimeFailure("Exceeded thread/loaded/list page limit")
 
     def _legacy_process_matches(self, record, provider: str, socket: Path) -> bool:
         if (not isinstance(record, dict) or record.get("provider") != provider

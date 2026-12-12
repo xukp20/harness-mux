@@ -383,15 +383,16 @@ def codex_server(tmp_path, monkeypatch):
     registry = NodeRegistry(local_node_id="here", local_bus=None, shared_bus=False,
                             nodes={"other": NodeSpec(name="other", target="other")})
     monkeypatch.setattr(NodeRegistry, "load", lambda **kw: registry)
-    wire = []
+    wire, options = [], []
 
     async def loopback(self, op, args, **kwargs):
         wire.append((op, args))
-        return await rpc.dispatch_rpc_request(self._build_envelope(
-            op, args, request_id=kwargs.get("request_id"), sender=kwargs.get("sender")))
+        options.append(kwargs)
+        fields = {k: v for k, v in kwargs.items() if k in {"request_id", "sender", "origin_node", "external"}}
+        return await rpc.dispatch_rpc_request(self._build_envelope(op, args, **fields))
 
     monkeypatch.setattr(rpc.SshTransport, "call", loopback)
-    return SimpleNamespace(tasks=tasks, row=row, replies=replies, calls=calls, wire=wire)
+    return SimpleNamespace(tasks=tasks, row=row, replies=replies, calls=calls, wire=wire, options=options)
 
 
 async def test_fork_empty_thread_omits_parent_tier(codex_server):
@@ -884,3 +885,692 @@ async def test_driver_first_message_queue_is_delivered_once(codex_server, op):
         await rpc.dispatch_rpc_request({**request, "args": {**request["args"], "mode": "start"}})
     s.tasks._queue.assert_awaited_once()
     assert "turn/start" not in dict(s.calls)
+
+
+@pytest.mark.parametrize("op", ["create", "send", "fork"])
+@pytest.mark.parametrize("route", ["default", "explicit", "qualified", "remote", "env"])
+def test_permission_mode_rejected_before_dispatch(codex_server, op, route, monkeypatch, capsys, tmp_path):
+    def unexpected(*a, **kw):
+        pytest.fail("Codex permission mode reached dispatch")
+
+    monkeypatch.setattr(cli, "Runtime", unexpected)
+    monkeypatch.setattr(cli, "SshTransport", unexpected)
+    argv = ["--node", "other"] if route == "remote" else []
+    if route == "env":
+        monkeypatch.setenv("HMUX_NODE", "other")
+    argv += [op, "--permission-mode", "plan", "--request-id", "previous"]
+    if route == "explicit":
+        argv += ["--harness", "codex"]
+    if route != "default":
+        argv += ["--service-tier", "fast"]
+    if op != "create":
+        argv += {"qualified": ["--session", "other:codex:t"], "explicit": ["--session", "codex:t"],
+                 "env": ["--name", "name"]}.get(route, ["--thread", "t"])
+    if op == "send":
+        argv += ["--message", "hello", "--consumer", "foo"]
+    before = list(tmp_path.rglob("*"))
+    assert cli.main(argv) == 2
+    io = capsys.readouterr()
+    assert not io.out and json.loads(io.err)["errorType"] == "UnsupportedCapabilityError"
+    assert "permission_mode" in io.err and not codex_server.calls and not codex_server.wire
+    assert list(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("op", ["create", "fork", "resume", "send", "driver.create", "driver.send", "driver.fork"])
+@pytest.mark.parametrize("field,value", [("permissionMode", "plan"), ("permission_mode", False), ("permissionMode", "")])
+async def test_rpc_permission_mode_before_runtime(op, field, value, monkeypatch):
+    def unexpected(*a, **kw):
+        pytest.fail("permission mode reached Runtime or driver lookup")
+
+    monkeypatch.setattr(rpc, "Runtime", unexpected)
+    monkeypatch.setattr(rpc, "DriverRegistry", unexpected)
+    args = {"harness": "Codex", "name": "n", "permissionMode": None, field: value}
+    with pytest.raises(UnsupportedCapabilityError, match="permission_mode"):
+        await rpc.dispatch_rpc_request({"protoVersion": 1, "op": op, "args": args})
+
+
+class _QueryEndpoint:
+    def __init__(self, reply, provider="p"):
+        self.provider = provider
+        self.reply = reply
+        self.calls = []
+
+    @asynccontextmanager
+    async def rpc(self, timeout=15):
+        yield self
+
+    async def request(self, method, params):
+        self.calls.append((method, params))
+        return self.reply(method, params)
+
+    def requests(self, method):
+        return [params for op, params in self.calls if op == method]
+
+
+def _query_tasks(root, primary, *others):
+    runtime = SimpleNamespace(state=root, home=root, catalog=AsyncMock(return_value=primary),
+                              endpoint=AsyncMock(return_value=primary))
+    tasks = Tasks(runtime)
+    tasks.catalogs = AsyncMock(return_value=[primary, *others])
+    return tasks
+
+
+def _threads():
+    return [{"id": f"00000000-0000-7000-8000-{i:012d}", "updatedAt": 635 - i,
+             "name": f"{'Straße' if i % 103 == 0 else 'task'} {i}", "modelProvider": "p"}
+            for i in range(635)]
+
+
+def _catalog_page(rows, params):
+    start = int(params["cursor"] or 0)
+    end = start + params["limit"]
+    return {"data": rows[start:end], "nextCursor": str(end) if end < len(rows) else None}
+
+
+@pytest.mark.parametrize("limit,pages", [(0, 0), (1, 1), (10, 1), (99, 1), (100, 2),
+                                         (101, 2), (635, 7), (800, 7), (None, 7)])
+async def test_catalog_top_n(tmp_path, limit, pages):
+    rows = _threads()
+
+    def reply(method, params):
+        if method == "thread/loaded/list":
+            return {"data": []}
+        assert method == "thread/list"
+        assert params["modelProviders"] == ["p"] and params["sortKey"] == "updated_at"
+        assert params["sourceKinds"] and params["limit"] == 100 and not params["archived"]
+        return _catalog_page(rows, params)
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    assert await tasks.list("p", limit=limit) == rows[:limit]
+    assert len(ep.requests("thread/list")) == pages
+    assert len(ep.requests("thread/loaded/list")) == int(limit != 0)
+    with pytest.raises(ConfigUsageError):
+        await tasks.list(limit=-1)
+    if limit == 0:
+        tasks.catalogs.assert_not_awaited()
+
+
+async def test_catalog_supplements_before_filter_and_cutoff(tmp_path):
+    rows = _threads()
+    rows[100]["updatedAt"] = rows[99]["updatedAt"]
+    rows.insert(100, rows[99])
+    extra = {"modelProvider": "p", "id": "hot", "updatedAt": 636, "name": "straße hot"}
+    loaded = {rows[0]["id"]: dict(rows[0], name="renamed", updatedAt=1),
+              "hot": extra, "other": dict(extra, id="other", modelProvider="q"),
+              "arch": dict(extra, id="arch", path=str(tmp_path / "archived_sessions" / "a"))}
+
+    def primary(method, params):
+        if method == "thread/list":
+            if params["cursor"] == "100":
+                return {"data": [], "nextCursor": "0100"}
+            return _catalog_page(rows, params)
+        assert method == "thread/loaded/list"
+        return {"data": []}
+
+    def secondary(method, params):
+        if method == "thread/loaded/list":
+            if params["cursor"] is None:
+                return {"data": ["hot", "hot"], "nextCursor": "more"}
+            return {"data": list(loaded)}
+        assert method == "thread/read" and not params["includeTurns"]
+        return {"thread": loaded[params["threadId"]]}
+
+    def offline(*_):
+        raise TransportError("offline")
+
+    ep, second = _QueryEndpoint(primary), _QueryEndpoint(secondary)
+    tasks = _query_tasks(tmp_path, ep, _QueryEndpoint(offline), second)
+    assert await tasks.list("p", limit=99) == [extra] + rows[1:99]
+    assert len(ep.requests("thread/list")) == 3
+    assert len(second.requests("thread/read")) == len(loaded)
+    assert await tasks.list("p", name="STRASSE", limit=3) == [extra, rows[104], rows[207]]
+    second.calls.clear()
+    assert await tasks.list("p", True, name="STRASSE", limit=2) == [rows[0], rows[104]]
+    assert not second.calls
+
+
+@pytest.mark.parametrize("batch", ["supported", "recent-empty", "unsupported", "ignored"])
+async def test_catalog_dense_initial_uses_index_only_to_exclude_old_members(tmp_path, batch):
+    rows = _threads()
+    empty = dict(rows[0], id="00000000-0000-7000-8000-000000000999", updatedAt=2 if batch == "supported" else 900,
+                 path=str(tmp_path / "sessions" / "empty"))
+    metadata = {empty["id"]: empty, "invalid": dict(empty, id="invalid", path=str(tmp_path / "outside")),
+                "wrong": dict(empty, id="wrong", modelProvider="q")}
+
+    def reply(method, params):
+        if method == "thread/loaded/list":
+            return {"data": []}
+        if method == "thread/read":
+            assert not params["includeTurns"]
+            return {"thread": metadata[params["threadId"]]}
+        assert method == "thread/list"
+        if "includedThreadIds" in params:
+            ids = params["includedThreadIds"]
+            assert 0 < len(ids) <= 100 and params["modelProviders"] == ["p"]
+            if batch == "unsupported":
+                raise RpcError(method, {"code": -32602, "message": "unknown field includedThreadIds"})
+            if batch in {"supported", "recent-empty"}:
+                return _catalog_page([row for row in rows if row["id"] in ids], params)
+        return _catalog_page(rows, params)
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    for tid in [r["id"] for r in rows] + list(metadata):
+        atomic_json(tasks.initial_path(tid), {"threadId": tid})
+    expected = rows[:10] if batch == "supported" else [empty] + rows[:9]
+    assert await tasks.list("p", limit=10) == expected
+    calls = ep.requests("thread/list")
+    assert sum("includedThreadIds" in p for p in calls) == (6 if batch in {"supported", "recent-empty"} else 1)
+    assert sum("includedThreadIds" not in p for p in calls) == (1 if batch == "supported" else 7)
+    assert len(ep.requests("thread/read")) == len(metadata)
+
+
+@pytest.mark.parametrize("method", ["model/list", "thread/list", "thread/turns/list", "thread/loaded/list"])
+async def test_query_repeated_cursor_fails(tmp_path, method):
+    row = {"id": "t", "modelProvider": "p"}
+
+    def reply(op, params):
+        if op == "thread/read":
+            return {"thread": row}
+        return {"data": [], "nextCursor": "loop" if method == op else None}
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    with pytest.raises(RuntimeFailure, match="cursor"):
+        if method == "model/list":
+            await tasks.models()
+        elif method == "thread/turns/list":
+            await tasks.read(row, limit=1)
+        else:
+            await tasks.list(limit=5)
+    assert len(ep.requests(method)) == 2
+
+
+@pytest.mark.parametrize("limit,expected", [(0, []), (1, ["4"]), (3, ["2", "3", "4"]),
+                                           (10, ["1", "2", "3", "4"]), (None, ["1", "2", "3", "4"])])
+async def test_read_turn_window_preserves_metadata_and_item_order(tmp_path, limit, expected):
+    row = {"id": "t", "modelProvider": "p", "sessionId": "tree", "historyMode": "paginated"}
+    turns = [{"id": str(i), "status": "inProgress" if i == 4 else "completed",
+              "items": [{"text": str(i)}, {"text": "reply"}]} for i in range(1, 5)]
+    pages = {None: ([turns[3]], "empty"), "empty": ([], "older"),
+             "older": ([turns[3], *reversed(turns[:3])], None)}
+
+    def reply(method, params):
+        if method == "thread/read":
+            assert params == {"threadId": "t", "includeTurns": False}
+            return {"thread": {**row, "turns": [{"id": "old"}]}}
+        assert method == "thread/turns/list"
+        assert params["itemsView"] == "full" and params["sortDirection"] == "desc"
+        assert params["threadId"] == "t"
+        data, cursor = pages[params.get("cursor")]
+        return {"data": data, "nextCursor": cursor, "backwardsCursor": "wrong"}
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    assert await tasks.read(row, limit=limit) == {**row, "turns": [t for t in turns if t["id"] in expected]}
+    sizes = [p["limit"] for p in ep.requests("thread/turns/list")]
+    assert sizes == {0: [], 1: [1], 3: [3, 2, 2], 10: [10, 9, 9], None: [100] * 3}[limit]
+    tasks.runtime.endpoint.assert_awaited_once_with("p", start=False)
+
+
+@pytest.mark.parametrize("data", [None, "bad", [None], [{"id": "t", "itemsView": "summary", "items": []}],
+                                  [{"id": "t", "itemsView": "notLoaded", "items": []}]])
+async def test_incomplete_turn_page_is_not_a_full_answer(codex_server, data):
+    s = codex_server
+    s.replies["thread/turns/list"] = {"data": data}
+    with pytest.raises(RuntimeFailure):
+        await s.tasks.read(s.row, limit=1)
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+async def test_read_unmaterialized_preserves_metadata(codex_server, limit):
+    s = codex_server
+    s.row["status"] = {"type": "notLoaded"}
+    method = "thread/read" if limit is None else "thread/turns/list"
+    key = "read_with_turns" if limit is None else method
+    s.replies[key] = RpcError(method, {"message": "no rollout found for thread id t"})
+    assert await s.tasks.read(s.row, limit=limit) == dict(s.row, turns=[])
+    s.replies[key] = RpcError(method, {"message": "permission denied for list_turns"})
+    with pytest.raises(RpcError, match="permission denied"):
+        await s.tasks.read(s.row, limit=limit)
+
+
+@pytest.mark.parametrize("method", ["model/list", "thread/turns/list"])
+@pytest.mark.parametrize("code,message,missing", [
+    (-32601, "unsupported", True), (-32600, "unknown method", True),
+    (-32600, "unknown variant `{method}`", True), (-32600, "unknown variant 'full'", False),
+    (-32602, "unknown method", False), (-32600, "invalid parameters for list_turns", False),
+])
+async def test_query_errors_do_not_downgrade(codex_server, method, code, message, missing):
+    s = codex_server
+    s.tasks.runtime.catalog = AsyncMock(return_value=s.tasks.runtime.endpoint.return_value)
+    s.replies[method] = RpcError(method, {"code": code, "message": message.format(method=method)})
+    with pytest.raises(UnsupportedCapabilityError if missing else RpcError):
+        if method == "model/list":
+            await s.tasks.models("custom")
+        else:
+            await s.tasks.read(s.row, limit=1)
+    assert len([m for m, _ in s.calls if m == method]) == 1
+    assert not any(p.get("includeTurns") for _, p in s.calls)
+
+
+@pytest.mark.parametrize("provider", [None, "custom"])
+async def test_models_uses_only_catalog_and_preserves_native_fields(tmp_path, provider):
+    first = {"id": "a", "isDefault": True, "serviceTiers": [{"id": "fast", "name": "Fast"}],
+             "defaultServiceTier": None, "supportedReasoningEfforts": [{"reasoningEffort": "future"}]}
+    second = {"id": "b", "more": [1, 2]}
+
+    def reply(method, params):
+        assert method == "model/list"
+        assert params["limit"] == 100 and params["includeHidden"] is False
+        assert "modelProviders" not in params
+        assert ("modelProvider" in params) == (provider is not None)
+        assert params.get("modelProvider") == provider
+        return {None: {"data": [first], "nextCursor": "2"}, "2": {"data": [], "nextCursor": "3"},
+                "3": {"data": [second]}}[params.get("cursor")]
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    assert await tasks.models(provider) == {"harness": "codex", "provider": provider or "p", "models": [first, second]}
+    tasks.runtime.endpoint.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("op,cap,args", [
+    ("models", "codexModels", []),
+    ("archive", "codexArchive", ["--thread", "t"]),
+    ("unarchive", "codexUnarchive", ["--thread", "t"]),
+    ("compact", "codexCompact", ["--thread", "t"]),
+    ("read", "codexReadLimit", ["--thread", "t", "--limit", "0"]),
+    ("read", "codexReadLimit", ["--session", "codex:t", "--last"]),
+    ("read", "driverReadLast", ["--session", "t", "--last"]),
+])
+@pytest.mark.parametrize("capabilities", [None, [], False, "true", {}])
+async def test_window_and_management_require_exact_capability(codex_server, monkeypatch, op, cap, args, capabilities):
+    async def old(self, method, params, **kwargs):
+        assert method == "ping" and params == {} and kwargs == {"origin_node": "here", "timeout": 30.0}
+        codex_server.wire.append(method)
+        if isinstance(capabilities, (str, bool)):
+            return {"capabilities": {cap: capabilities}}
+        return {"capabilities": capabilities}
+    monkeypatch.setattr(rpc.SshTransport, "call", old)
+    with pytest.raises(rpc.RemoteRpcError, match="0.9.2") as exc:
+        await run(parser().parse_args(["--node", "other", op, *args]))
+    assert exc.value.exit_code == 2 and exc.value.error_type == "UnsupportedRemoteCapability"
+    assert codex_server.wire == ["ping"]
+
+
+@pytest.mark.parametrize("op", ["archive", "unarchive", "compact"])
+@pytest.mark.parametrize("remote", [False, True])
+async def test_management_replay_after_move(codex_server, op, remote, monkeypatch):
+    s = codex_server
+    s.row.update(status={"type": "idle"}, name="unique")
+    s.tasks.list = AsyncMock(return_value=[s.row])
+    method = "thread/" + ("compact/start" if op == "compact" else op)
+    s.replies[method] = {"thread": s.row} if op == "unarchive" else {}
+    argv = (["--node", "other"] if remote else []) + [
+        "--external", "--sender", "alice", op, "--name", "unique", "--request-id", "req"]
+    result = await run(parser().parse_args(argv))
+    assert result["actor"] == ("alice@here" if remote else "alice") and result["external"]
+    assert result["threadId"] == "t" and result["provider"] == "p" and result["operation"] == op
+    assert result["requestId"] == "req" and "status" not in result and "turnId" not in result
+    if op == "compact":
+        assert result["accepted"] and result["completion"] == "unknown"
+    else:
+        assert result["archived"] == (op == "archive")
+    assert [args for m, args in s.calls if m == method] == [{"threadId": "t"}]
+    s.tasks.list.assert_awaited_once_with(None, archived=op == "unarchive", lookup_errors=[])
+    s.tasks.list.side_effect = AssertionError("replay must not re-resolve a moved thread")
+    calls = s.calls.copy()
+    assert await run(parser().parse_args(argv)) == {**result, "reusedReceipt": True}
+    with pytest.raises(RuntimeFailure, match="different operation"):
+        await run(parser().parse_args([*argv, "--provider", "p"]))
+    assert s.calls == calls
+    if remote:
+        assert s.wire[:2] == [("ping", {}), (op, {"name": "unique"})]
+        assert s.options[1] == dict(request_id="req", sender="alice@here", origin_node="here",
+                                    external=True, mutating=True, timeout=60.0)
+
+
+async def test_catalog_rechecks_initial_in_ranking_and_orders_unseen_loaded_ties(tmp_path):
+    rows = _threads()
+    supplemental = {rows[i]["id"]: dict(rows[i], path=str(tmp_path / "sessions" / str(i)), updatedAt=900)
+                    for i in (300, 305, 450)}
+
+    def reply(method, params):
+        if method == "thread/list":
+            return _catalog_page(rows, params)
+        if method == "thread/loaded/list":
+            return {"data": [rows[305]["id"], rows[300]["id"]]}
+        assert method == "thread/read" and not params["includeTurns"]
+        return {"thread": supplemental[params["threadId"]]}
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    tid = rows[450]["id"]
+    atomic_json(tasks.initial_path(tid), {"threadId": tid})
+    # Later pages determine the live tie order. The catalog also outranks a
+    # conflicting initial/metadata-only candidate that could reach the top 3.
+    assert await tasks.list(limit=3) == [supplemental[rows[i]["id"]] for i in (300, 305)] + rows[:1]
+    assert len(ep.requests("thread/list")) == 5
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"data": "bad"}, {"data": [[]]}, {"data": [], "nextCursor": 5}])
+async def test_models_malformed_page_fails(tmp_path, bad):
+    ep = _QueryEndpoint(lambda *_: bad)
+    tasks = _query_tasks(tmp_path, ep)
+    with pytest.raises(RuntimeFailure):
+        await tasks.models()
+    assert len(ep.calls) == 1
+
+
+async def test_read_legacy_history_and_midstream_failure(tmp_path):
+    row = {"id": "t", "modelProvider": "p"}
+    turn = {"id": "one", "status": "completed", "items": []}
+
+    def reply(method, params):
+        if method == "thread/read":
+            return {"thread": dict(row, turns=[turn] if params["includeTurns"] else [])}
+        if params["cursor"]:
+            raise RpcError(method, {"message": "no rollout found for thread id t"})
+        return {"data": [turn], "nextCursor": "older"}
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    assert await tasks.read(row) == dict(row, turns=[turn])
+    assert ep.calls == [("thread/read", {"threadId": "t", "includeTurns": True})]
+    with pytest.raises(RpcError):
+        await tasks.read(row, limit=2)
+
+
+@pytest.mark.parametrize("argv", [["--node", "other", "models"], ["models", "--node", "other"]])
+async def test_models_remote_node_position_and_context(codex_server, argv):
+    s = codex_server
+    s.tasks.runtime.catalog = AsyncMock(return_value=s.tasks.runtime.endpoint.return_value)
+    s.replies["model/list"] = {"data": []}
+    result = await run(parser().parse_args([*argv, "--provider", "custom"]))
+    assert result == {"harness": "codex", "node": "other", "provider": "custom", "models": []}
+    assert s.wire == [("ping", {}), ("models", {"provider": "custom"})]
+    assert s.options[1] == {"origin_node": "here", "mutating": False, "timeout": 45.0}
+    assert len(s.calls) == 1 and s.calls[0][1]["modelProvider"] == "custom"
+    s.tasks.runtime.endpoint.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tail,limit", [([], None), (["--limit", "0"], 0), (["--last"], 1), (["--limit", "2"], 2)])
+async def test_remote_read_exact_limit_and_legacy_wire(codex_server, tail, limit):
+    s = codex_server
+    turns = [{"id": str(i), "items": [], "status": "completed"} for i in (1, 2, 3)]
+    s.replies["read_with_turns"] = {"thread": dict(s.row, turns=turns)}
+    s.replies["thread/turns/list"] = {"data": turns[::-1]}
+    result = await run(parser().parse_args(["--node", "other", "read", "--session", "codex:t", *tail]))
+    assert result["thread"]["turns"] == (turns if limit is None else turns[len(turns)-limit:])
+    assert [op for op, _ in s.wire] == (["read"] if limit is None else ["ping", "read"])
+    args = s.wire[-1][1]
+    assert args["thread"] == "t" and "last" not in args
+    assert ("limit" in args) == (limit is not None) and args.get("limit") == limit
+    assert s.calls[0] == ("thread/read", {"threadId": "t", "includeTurns": limit is None})
+    assert len(s.calls) == (2 if limit else 1)
+
+
+@pytest.mark.parametrize("op", ["read", "driver.read"])
+async def test_codex_read_direct_last_and_bad_input(codex_server, op):
+    s = codex_server
+    target = {"thread": "t"} if op == "read" else {"harness": "codex", "sessionId": "t"}
+    envelope = {"protoVersion": 1, "op": op}
+    for args in ({"limit": False}, {"limit": 1.0}, {"limit": -1}, {"limit": "1"}, {"last": 1},
+                 {"last": True, "limit": 2}, {"last": True, "cursor": "x"}, {"cursor": ""}):
+        with pytest.raises(ConfigUsageError):
+            await rpc.dispatch_rpc_request({**envelope, "args": {**target, **args}})
+    s.tasks.resolve.assert_not_awaited()
+    assert not s.calls
+    result = await rpc.dispatch_rpc_request({**envelope, "args": {**target, "last": True}})
+    assert result["thread"]["turns"] == []
+    assert s.calls[-1][0] == "thread/turns/list" and s.calls[-1][1]["limit"] == 1
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+async def test_read_ephemeral_metadata_never_makes_failed_history_look_empty(codex_server, limit):
+    s = codex_server
+    s.row["ephemeral"] = True
+    method = "thread/read" if limit is None else "thread/turns/list"
+    key = "read_with_turns" if limit is None else method
+    s.replies[key] = RpcError(method, {"message": "no rollout found for thread id t"})
+    with pytest.raises(RpcError):
+        await s.tasks.read(s.row, limit=limit)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"requestId": ""}, {"requestId": " "}, {"requestId": False}, {"external": 1}, {"sender": " "},
+    {"args": {"thread": " "}}, {"args": {"thread": "t", "name": "n"}}, {"args": {"name": ""}},
+    {"args": {"thread": "t", "provider": ""}}, {"args": {"thread": "t", "harness": "claude"}},
+    {"args": {"thread": "t", "wait": False}}, {"args": {"session": "t"}}, {"op": "driver.archive"},
+    {"args": {"thread": "t", "harness": " "}},
+])
+async def test_invalid_management_envelope_before_runtime(monkeypatch, overrides):
+    monkeypatch.setattr(rpc, "Runtime", lambda *a, **kw: pytest.fail("unexpected Runtime"))
+    envelope = dict(protoVersion=1, op="archive", args={"thread": "t"}, requestId="a1")
+    with pytest.raises(ConfigUsageError):
+        await rpc.dispatch_rpc_request({**envelope, **overrides})
+
+
+@pytest.mark.parametrize("target", [
+    ["--thread", " "], ["--session", "t"], ["--session", "pi:t"], ["--session", "other:t"],
+    ["--session", "codex:"], ["--name", "n", "--provider", " "], ["--thread", "t", "--request-id", ""],
+    ["--thread", "t", "--harness", "all"], ["--thread", "t", "--harness", " "],
+])
+async def test_invalid_management_target_before_ping(codex_server, target):
+    with pytest.raises((ConfigUsageError, cli.UsageFailure)):
+        await run(parser().parse_args(["--node", "other", "compact", *target]))
+    assert not codex_server.wire
+
+
+async def test_management_external_requires_explicit_sender(codex_server, monkeypatch):
+    monkeypatch.setenv("HMUX_AGENT", "env-only")
+    with pytest.raises(RuntimeFailure, match="attribution"):
+        await run(parser().parse_args(["--external", "archive", "--session", "other:codex:t"]))
+    with pytest.raises(RuntimeFailure, match="attribution"):
+        await rpc.dispatch_rpc_request(dict(protoVersion=1, op="compact", args={"thread": "t"},
+                                            external=True, requestId="c1"))
+    assert not codex_server.wire and not codex_server.calls
+
+
+@pytest.mark.parametrize("status", ["active", {"type": "active", "activeFlags": ["waitingOnUserInput"]},
+                                    "systemError", None, "unknown", "idle"])
+@pytest.mark.parametrize("op", ["archive", "compact"])
+async def test_management_refuses_busy_or_unknown(codex_server, op, status):
+    s = codex_server
+    s.row.update(status=status, historyMode="paginated")
+    s.tasks.list = AsyncMock(return_value=[s.row])
+    s.replies["thread/turns/list"] = {"data": [{"id": "running", "status": "inProgress", "items": []}]}
+    with pytest.raises(RuntimeFailure):
+        await s.tasks.manage_thread(op, thread="t")
+    assert not any(m in {"thread/archive", "thread/compact/start", "thread/resume"} for m, _ in s.calls)
+
+
+@pytest.mark.parametrize("op,method", [("archive", "thread/archive"), ("unarchive", "thread/unarchive"),
+                                       ("compact", "thread/compact/start")])
+async def test_management_concurrent_replay_and_drift(codex_server, op, method):
+    s = codex_server
+    s.row.update(status="idle")
+    s.replies[method] = {"thread": s.row} if op == "unarchive" else {}
+    s.tasks.list = AsyncMock(return_value=[s.row])
+    kwargs = dict(op=op, thread="last", actor="A", external=False, request_id="same")
+    first, second = await asyncio.gather(*(s.tasks.manage_thread(**kwargs) for _ in range(2)))
+    assert sum(bool(r.get("reusedReceipt")) for r in [first, second]) == 1
+    for patch in [dict(actor="B"), dict(external=True), dict(thread="t"), dict(provider="p"),
+                  dict(op="compact" if op != "compact" else "archive")]:
+        with pytest.raises(RuntimeFailure, match="different operation"):
+            await s.tasks.manage_thread(**{**kwargs, **patch})
+    assert s.tasks.list.await_count == 1
+    assert [params for name, params in s.calls if name == method] == [{"threadId": "t"}]
+
+
+@pytest.mark.parametrize("response,exception,state", [
+    (RpcError("thread/archive", {"code": -32601}), UnsupportedCapabilityError, "failed"),
+    (RpcError("thread/archive", {"code": -32600, "message": "unknown variant `thread/archive`"}), UnsupportedCapabilityError, "failed"),
+    (RpcError("thread/archive", {"code": -32600, "message": "unknown variant `foo`"}), RpcError, "failed"),
+    (RpcError("thread/archive", {"code": -32602, "message": "method not found"}), RpcError, "failed"),
+    (TransportError("timeout"), TransportError, "uncertain"), ({"unexpected": True}, TransportError, "uncertain"),
+])
+async def test_management_uncertain_and_failed_receipts(codex_server, response, exception, state, tmp_path):
+    s = codex_server
+    s.row.update(status="notLoaded")
+    s.tasks.list = AsyncMock(return_value=[s.row])
+    s.replies["thread/archive"] = response
+    with pytest.raises(exception):
+        await s.tasks.manage_thread("archive", thread="t", request_id="archive")
+    assert read_json(tmp_path / "receipts" / (key("archive") + ".json"))["state"] == state
+    with pytest.raises(RuntimeFailure, match=state):
+        await s.tasks.manage_thread("archive", thread="t", request_id="archive")
+    assert s.tasks.list.await_count == 1
+
+
+async def test_management_restore_selection_and_conflicts(codex_server):
+    s = codex_server
+    rows = [dict(id=tid, name="Restored", modelProvider="p") for tid in ["t", "test", "team"]]
+    s.tasks.list = AsyncMock(return_value=rows)
+    for target in (dict(thread="te"), dict(name="Restored")):
+        with pytest.raises(ConfigUsageError, match="team"):
+            await s.tasks.manage_thread("unarchive", **target)
+    for target in (dict(thread="missing"), dict(name="REST"), dict(thread="t", provider="other")):
+        with pytest.raises(RuntimeFailure):
+            await s.tasks.manage_thread("unarchive", **target)
+    assert not s.calls
+    for row, target in zip(rows, [dict(thread="t"), dict(thread="tes"), dict(thread="tea")]):
+        s.replies["thread/unarchive"] = {"thread": row}
+        restored = await s.tasks.manage_thread("unarchive", **target)
+        assert restored["threadId"] == row["id"] and not restored["archived"]
+    with pytest.raises(TransportError, match="Verify"):
+        await s.tasks.manage_thread("unarchive", thread="t")
+    s.replies["thread/loaded/list"] = {"data": []}
+    with pytest.raises(RuntimeFailure, match="resume"):
+        await s.tasks.manage_thread("compact", thread="t")
+    assert all(m in {"thread/unarchive", "thread/read", "thread/loaded/list"} for m, _ in s.calls)
+
+
+@pytest.mark.parametrize("harness", ["codex", "all"])
+@pytest.mark.parametrize("limit", [0, 10])
+async def test_multinode_catalog_pushdown_and_diagnostics(tmp_path, monkeypatch, harness, limit):
+    rows = _threads()
+
+    def reply(method, params):
+        if method == "thread/loaded/list":
+            return {"data": []}
+        assert method == "thread/list"
+        return _catalog_page(rows, params)
+
+    endpoints = [_QueryEndpoint(reply), _QueryEndpoint(reply)]
+    sources = [_query_tasks(tmp_path / node, ep) for node, ep in zip(("here", "B"), endpoints)]
+    registry = NodeRegistry(local_node_id="here", local_bus=None, shared_bus=False, nodes={
+        name: NodeSpec(name=name, target=name, state_dir=str(tmp_path / name))
+        for name in ("B", "offline")
+    })
+    monkeypatch.setattr(NodeRegistry, "load", lambda **kw: registry)
+    monkeypatch.setenv("HMUX_NODE", "all")
+    monkeypatch.setenv("HMUX_STATE_DIR", str(tmp_path / "here"))
+    monkeypatch.setenv("HMUX_CONFIG_FILE", str(tmp_path / "config.json"))
+    for module, source in zip((cli, rpc), sources):
+        monkeypatch.setattr(module, "Runtime", lambda *a, rt=source.runtime, **kw: rt)
+        monkeypatch.setattr(module, "Tasks", lambda runtime, t=source: t)
+    monkeypatch.setenv("HMUX_NODE_ID", "remote-B")
+    sources[1].runtime.node_id = "remote-B"
+    monkeypatch.setattr(CodexDriver, "probe", lambda self: {"installed": True})
+    monkeypatch.setattr(CodexDriver, "_ensure_tasks",
+                        lambda self: sources[int(Path(self._rt_kwargs["state_dir"]).name == "B")])
+    calls = []
+
+    async def exchange(self, op, args, **kw):
+        assert op == ("list" if harness == "codex" else "driver.list") and args["limit"] == limit
+        calls.append(self.spec.name)
+        if self.spec.name == "offline":
+            raise TransportError("lost connection")
+        result = await rpc.dispatch_rpc_request(self._build_envelope(op, args))
+        return {**result, "harnessWarnings": {"pi": "unavailable"}}
+
+    monkeypatch.setattr(rpc.SshTransport, "call", exchange)
+    result = await run(parser().parse_args(["list", "--harness", harness, "--limit", str(limit)]))
+    assert calls == ["B", "offline"]
+    assert [len(ep.requests("thread/list")) for ep in endpoints] == [int(limit > 0)] * 2
+    key, field = ("threads", "id") if harness == "codex" else ("sessions", "sessionId")
+    assert [(r["node"], r[field]) for r in result[key]] == [
+        (node, r["id"]) for r in rows[:limit // 2] for node in ["here", "remote-B"]
+    ]
+    rendered = cli.format_list_text(result)
+    assert rendered.count("lost connection") == rendered.count("unavailable") == 1
+    assert "(no sessions)" in rendered if not limit else rendered.count(rows[0]["id"]) == 2
+
+
+async def test_archive_cannot_treat_unreadable_history_as_empty(codex_server):
+    s = codex_server
+    s.row.update(status="idle")
+    s.tasks.list = AsyncMock(return_value=[s.row])
+    s.replies["read_with_turns"] = RpcError("thread/read", {"message": "permission denied for list_turns"})
+    with pytest.raises(RpcError):
+        await s.tasks.manage_thread("archive", thread="t")
+    assert not any(method == "thread/archive" for method, _ in s.calls)
+
+
+def test_codex_permission_rejection_does_not_consume_stdin(codex_server, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_read_text_input", lambda *args: pytest.fail("consumed input"))
+    assert cli.main(["send", "--session", "other:codex:t", "--message-file", "-",
+                     "--permission-mode", "plan"]) == 2
+    assert "permission_mode" in capsys.readouterr().err and not codex_server.wire
+
+
+@pytest.mark.parametrize("op", ["archive", "unarchive", "compact"])
+async def test_management_never_falls_back_to_substring(codex_server, op):
+    s = codex_server
+    s.row.update(status={"type": "idle"}, name="Alpha")
+    rows = [s.row, dict(s.row, id="backup", name="Alpha Backup")]
+    s.tasks.list = AsyncMock(return_value=rows)
+    method = "thread/" + ("compact/start" if op == "compact" else op)
+    s.replies[method] = {"thread": s.row} if op == "unarchive" else {}
+    await s.tasks.manage_thread(op, name="Alpha", request_id="first")
+    rows.pop(0)
+    assert select_name(rows, "Alpha")["id"] == "backup"
+    calls = s.calls.copy()
+    for name in ("Alpha", "alpha backup"):
+        with pytest.raises(RuntimeFailure, match="exact"):
+            await s.tasks.manage_thread(op, name=name, request_id=name)
+    assert s.calls == calls
+
+
+@pytest.mark.parametrize("source", ["loaded", "endpoint", "initial"])
+async def test_management_incomplete_catalog_requires_full_id(tmp_path, source):
+    row = dict(id="visible", name="Alpha", modelProvider="p", status={"type": "idle"})
+    if source == "initial":
+        atomic_json(tmp_path / "initial" / "hidden.json", {"threadId": "hidden"})
+
+    def reply(method, params):
+        if method == "thread/list":
+            return {"data": [row]}
+        if method == "thread/loaded/list":
+            if source == "endpoint":
+                raise TransportError("disconnected")
+            return {"data": ["hidden"] if source == "loaded" else []}
+        if method == "thread/read":
+            if params["threadId"] == "hidden":
+                raise RpcError(method, {"message": "metadata unavailable"})
+            return {"thread": row}
+        assert method == "thread/archive"
+        return {}
+
+    ep = _QueryEndpoint(reply)
+    tasks = _query_tasks(tmp_path, ep)
+    assert await tasks.list() == [row]
+    for target in (dict(name="Alpha"), dict(thread="vis"), dict(thread="last")):
+        with pytest.raises(RuntimeFailure, match="Incomplete"):
+            await tasks.manage_thread("archive", **target)
+    assert not ep.requests("thread/archive")
+    await tasks.manage_thread("archive", thread="visible")
+    assert ep.requests("thread/archive") == [{"threadId": "visible"}]
+
+
+@pytest.mark.parametrize("op", ["archive", "unarchive", "compact"])
+def test_management_duplicate_exact_names_exit_two(codex_server, capsys, op):
+    s = codex_server
+    s.tasks.list = AsyncMock(return_value=[dict(s.row, name="Alpha", id=tid) for tid in ("one", "two")])
+    assert cli.main([op, "--name", "Alpha"]) == 2
+    assert "Ambiguous" in capsys.readouterr().err
+    assert not s.calls

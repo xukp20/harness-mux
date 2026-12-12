@@ -48,6 +48,7 @@ hmux --external wait \
 
 - **统一事件批次**：返回退出码 `0`，载荷包含 `status: "events"`、`worst`（`info` | `warning` | `error`）、`events`（全部就绪事件一次排空）、`threads`/`sessions` 快照与 `cursor`。**务必检查 `worst` 与每条 `event.kind`/`severity`**——多目标模式下，即使批次里包含失败事件，进程退出码仍是 `0`（方便主控统一处理整批事件）。
 - **语义标记（`--wake-on-marker`）**：默认 `--marker-match line` 匹配 Markdown 代码块外的行首标记（兼容历史 `::cpr:escalate`）；`--marker-match substring` 匹配任意子串并自动对流式增量与终态去重。配置标记后普通完成保持静默，`failed`/`interrupted`/`waitingForInput`/持续断连异常始终唤醒。
+- ACP 的 `session_turn_completed` 含 `completionWarning` 时，即使未匹配 `--wake-on-marker` 也会唤醒。批次仍退出 `0`。检查 `severity: "warning"`、`stopReason` 与 `truncated`，再决定是否追问。独立 `wait` 返回 JSON。仅查看实时答复请用 [`watch --format quiet`](drivers.md)。
 - **消费者租约、`--no-advance` 与两阶段提交**：游标保存在 `<busDir>/cursors/`，重复 `--consumer` 租约退出 `2`。输出先刷到 stdout 再推进游标；只读查看用 `--no-advance`，两阶段提交用 `--peek` + `hmux commit --token TOKEN`。
 - **空闲看门狗（`--idle-timeout SECONDS`）**：监听线程持续空闲超过阈值时发出 `thread_idle_timeout`。
 - **门铃模式（`--doorbell`）**：每个通道占 3 个文件（`.jsonl` / `.meta.json` / `.lock`）与 `<busDir>/presence/`。默认 `--doorbell auto` 在 POSIX 本地优先用 `<busDir>/.sock/` Unix 数据报，Windows、共享网络总线或受限沙盒下自动回退为文件轮询；可用 `--doorbell poll|dgram`、`HMUX_SOCKET_DIR` 或 `hmux config set --doorbell-mode poll` 显式控制。

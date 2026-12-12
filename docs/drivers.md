@@ -6,7 +6,7 @@
 
 ## Architecture & Single Source of Truth (SSOT)
 
-- **`codex` (default when `--harness` is omitted)**: reads live directly from `codex app-server` (`sessionId == threadId`). For Codex-specific controls, see [codex-threads.md](codex-threads.md).
+- **`codex` (default when `--harness` is omitted)**: reads live directly from `codex app-server` (hmux takes `sessionId` from `thread.id`). For Codex-specific controls, see [codex-threads.md](codex-threads.md).
 - **Non-Codex & ACP drivers (`claude`, `pi`, `agy`, `dsh`, `acp`)**:
   - Require **no `codex` binary** locally or over remote SSH `driver.*` RPCs.
   - Each turn runs via a detached `_driver-run` worker (`0600` temp prompt file read & immediately unlinked, binary UTF-8 LF `stdin`, isolated `stderr.log`).
@@ -27,6 +27,7 @@
 - **Resilience**: detached drivers rely on 4 minimal signals (exit code, session ID, assistant text, terminal error/permission state) with bounded stdout fallback (`schemaFallback: true`).
 - **Fail-fast**: explicitly targeting a missing binary (`HarnessNotInstalledError`) or unsupported capability (`UnsupportedCapabilityError`, e.g. `--provider` on `claude` or `--reply-to` on non-Codex drivers) exits `2`.
 - **Attribution**: plain `hmux create --harness ...` works directly; when global `--external` is passed, writes require explicit `--as <NAME>` or `--sender` (reads require neither).
+- **A fork without a message can incur charges.** Claude/Pi automatically submit `Continue from forked context.` Codex creates only a branch. Check `firstTurnRequested`, `implicitPrompt` and `forkWarning`. A requested turn proves neither inference nor billing. Verify older receipts with null fields. A message-free `fork` rejects `--wait`.
 
 ## Everyday Usage & CLI Ergonomics
 
@@ -55,6 +56,20 @@ hmux --node mac-local create --harness agy --message "Run macOS build checks" --
 ```
 
 For multi-target `wait` (combining sessions, Codex threads, and inboxes) and canonical exit codes, see [inbox-wait.md](inbox-wait.md). For `config set --driver-*` and `gc`, see [ops-and-config.md](ops-and-config.md).
+
+### Reading the latest turn
+
+```bash
+hmux read --session claude:SESSION_ID --last --format text
+hmux read --thread THREAD_ID --last --format quiet
+```
+
+| Target | `read --limit N` | `--limit 0` | `--last` |
+| --- | --- | --- | --- |
+| Codex | Latest N turns in chronological order | Metadata only | Latest turn, including work in progress |
+| Non-Codex / ACP | Last N events, or first N after `--cursor` | Unlimited events | All available events for the current or latest turn |
+
+`--last` excludes `--limit` and `--cursor`. Codex rejects cursors. For other drivers, inspect `gaps` after log rotation and continue with `nextCursor`. `--last --format quiet` prints a final answer only after the session is inactive and the turn has succeeded. ACP requires `stopReason=end_turn`. For long ACP answers, the reader reconstructs the text from retained deltas when the terminal event holds only a suffix.
 
 ## Universal ACP Driver (`--harness acp --agent <profile>`)
 
@@ -101,6 +116,12 @@ Add or override profiles in `~/.config/hmux/config.json`:
 4. **Upfront `singleTurnOnly` detection**: Caches `agentCapabilities.loadSession` on `create`. Adapters without `loadSession` are marked `singleTurnOnly: true` with a warning, and follow-up `send` exits `2` (`UnsupportedCapabilityError`).
 5. **Minimal client surface & graceful interrupt**: Advertises zero client `fs`/`terminal` capabilities (unexpected callbacks get JSON-RPC `-32601`). `hmux interrupt` sends `session/cancel` first with a short grace window before tearing down the process tree.
 
+### ACP stop reasons
+
+Inspect `stopReason`, `truncated` and `completionWarning` on the turn or `lastStopReason`, `lastTruncated` and `lastCompletionWarning` on the session. `end_turn` indicates normal completion. `max_tokens` and `max_turn_requests` set `truncated: true`. Unknown, invalid or missing reasons leave `truncated` null. Both limits and uncertain reasons produce warnings, retain exit `0` and never trigger automatic continuation. `cancelled` means interrupted (`4`). `refusal` means permission denied or failed (`3`).
+
+With `--format quiet`, `create/send --wait`, `read` and `watch` reserve stdout for the answer. Warnings go to stderr as `Warning: ACP stopReason=...` even without an answer. Standalone `wait` follows [event batch rules](inbox-wait.md).
+
 ## Read-Only Live Stream: `hmux watch` vs `hmux wait`
 
 - **`hmux wait` waits for results (agent-facing)**: acquires an exclusive `CursorStore.lease`, advances consumer cursors, and multiplexes Codex threads, driver sessions, and `inbox` channels.
@@ -110,3 +131,7 @@ Add or override profiles in `~/.config/hmux/config.json`:
 hmux watch --session last --format text
 hmux --node mac-local watch --session acp:<SESSION_ID> --format json
 ```
+
+Codex `watch --format json` emits one record per line. Apply `event.update` by `(turnId, itemId)`. Store the full `initial` text, concatenate each `append` suffix and overwrite the item on `replace`. Empty placeholders preserve prior text. One `done` record closes the stream. Text marks rewrites with `[replace itemId]`.
+
+`watch --format quiet` waits for the latest turn to complete and prints the final answer once. Use `--follow` to continue across turns. Timeout (`5`), failure (`3`) or interruption (`4`) suppress partial answers. `Ctrl+C` exits `130`.

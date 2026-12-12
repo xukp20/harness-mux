@@ -14,7 +14,7 @@ Set `HMUX_NODE=<name>` to target a default remote SSH node (`--node local` overr
 
 | If you need... | Read |
 | --- | --- |
-| Codex threads (`doctor`, `server`, `create/fork/resume`, `send --mode`, `--service-tier fast`, `--effort persistent`, `--reply-to`, `--external`) | [codex-threads.md](codex-threads.md) |
+| Codex threads (`doctor`, `server`, `models`, `read --last`, `archive/unarchive/compact`, `create/fork/resume`, `send --mode`, `--service-tier fast`, `--effort persistent`, `--reply-to`, `--external`) | [codex-threads.md](codex-threads.md) |
 | Non-Codex & ACP drivers (`--harness claude\|pi\|agy\|dsh\|acp`, `--ephemeral`, `watch`) | [drivers.md](drivers.md) |
 | Offline pull-only mailbox (`mail send/check/list/read/ack`) | [mail.md](mail.md) |
 | Online doorbells (`inbox`) & single/multi-target `wait` (leases, markers, exit codes `0`–`130`) | [inbox-wait.md](inbox-wait.md) |

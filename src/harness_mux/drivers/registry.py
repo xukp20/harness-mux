@@ -105,7 +105,10 @@ class DriverRegistry:
         if harness != "all":
             canonical = normalize_harness_name(harness)
             driver = self.get(canonical)
-            sessions = await driver.list_sessions(name=name, provider=provider, archived=archived)
+            sessions = await driver.list_sessions(
+                name=name, provider=provider, archived=archived,
+                **({"limit": limit} if canonical == "codex" and limit is not None else {}),
+            )
             if limit is not None and limit >= 0:
                 sessions = sessions[:limit]
             return {"harness": canonical, "sessions": sessions}
@@ -117,7 +120,8 @@ class DriverRegistry:
             codex_probe = self._drivers["codex"].probe()
             if codex_probe.get("installed"):
                 codex_rows = await self._drivers["codex"].list_sessions(
-                    name=name, provider=provider, archived=archived
+                    name=name, provider=provider, archived=archived,
+                    **({"limit": limit} if limit is not None else {}),
                 )
                 merged.extend(codex_rows)
             else:

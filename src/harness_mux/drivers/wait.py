@@ -11,7 +11,7 @@ from typing import Any
 from ..config import normalize_harness_name
 from ..inbox import CursorStore, match_markers
 from .base import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES
-from .runner import reconcile_session_liveness
+from .runner import acp_completion_fields, reconcile_session_liveness
 from .store import SessionOverlayStore
 
 _SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2}
@@ -134,6 +134,7 @@ def evaluate_driver_sessions(
             "lastTurnId": rec.get("lastTurnId"),
             "lastSeq": cur_seq,
             "logGeneration": cur_gen,
+            **{k: rec[k] for k in ("lastStopReason", "lastTruncated", "lastCompletionWarning") if k in rec},
         }
 
         state = working_sessions.get(skey)
@@ -376,7 +377,10 @@ def evaluate_driver_sessions(
 
             # 2. Terminal / actionable turn events
             if kind in _TERMINAL_EVENT_KINDS:
-                suppress_normal_complete = bool(marker_list) and kind == "turn_completed"
+                suppress_normal_complete = (
+                    bool(marker_list) and kind == "turn_completed"
+                    and not ev.get("completionWarning") and ev.get("severity") not in {"warning", "error"}
+                )
                 if not suppress_normal_complete:
                     severity = ev.get("severity") or (
                         "info"
@@ -398,6 +402,7 @@ def evaluate_driver_sessions(
                         "summary": ev.get("summary") or kind,
                         **({"text": text} if text else {}),
                         **({"error": ev["error"]} if ev.get("error") else {}),
+                        **acp_completion_fields(ev),
                     })
                 max_contiguous_seq = max(max_contiguous_seq, seq)
                 state["ackedTurnId"] = ev.get("turnId")

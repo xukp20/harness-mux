@@ -556,3 +556,23 @@ async def test_infinite_inbox_wait_surfaces_watcher_exception_and_disarms(tmp_pa
     with pytest.raises(PermissionError, match="fixture inbox unreadable"):
         await asyncio.wait_for(tasks.wait_multi([], inboxes=["coord"], actor="reader", timeout=0), 2)
     assert tasks.presence.list_instances()[0]["armed"] is False
+
+
+async def test_acp_warning_wakes_multiplexed_marker_wait(tmp_path):
+    from harness_mux.drivers import SessionOverlayStore
+
+    rt = FakeRuntime(tmp_path, {})
+    tasks = Tasks(rt)
+    store = SessionOverlayStore(rt.state)
+    store.create_session("acp", session_id="s1", extra={"status": "completed", "lastTurnId": "t1"})
+    fields = {"stopReason": "max_turn_requests", "truncated": True, "completionWarning": "Turn request limit"}
+    store.append_event("acp", "s1", {
+        "kind": "turn_completed", "turnId": "t1", "status": "completed", "severity": "warning", **fields,
+    })
+    result = await tasks.wait_multi(
+        [], driver_sessions=[{"harness": "acp", "sessionId": "s1"}],
+        markers=["ABSENT"], consumer="multi", timeout=1,
+    )
+    assert result["status"] == "events" and result["worst"] == "warning"
+    event, = result["events"]
+    assert fields.items() <= event.items() and event["kind"] == "session_turn_completed"

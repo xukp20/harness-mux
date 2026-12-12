@@ -67,6 +67,15 @@ hmux tunnel down --all
 
 If the bridge is unreachable during `tunnel down`, `hmux` stops the local tunnel immediately and writes a `deregister_pending` tombstone (exit code `1`) so you can clean up the stale bridge entry once reachable. Lost registration replies are also tracked per binding in `pending-register/<name>.json`; `hmux tunnel down <name>` and `hmux tunnel down --all` clean them up directly via recovery credentials even if the tunnel name was restarted on another bridge/port or the bridge later disabled new registrations.
 
+Compare `desired` with the SSH process (`running`), supervisor (`supervisorRunning`) and `lastError`. Neither `tunnel status` nor `tunnel list` restarts a tunnel. The list exits `0`, so inspect each entry.
+
+| Status | Interpretation |
+| --- | --- |
+| `failed` | A permanent error stopped SSH and set `desired=stopped`. Single status exits `3` even while the supervisor exits. Review `lastError` and `logTail`. Check authentication, bridge policy and loopback binding before manual recovery. Never relax safety checks automatically. |
+| `running` / `reconnecting` | SSH is live, or only the supervisor is live and retrying. A past error alone cannot establish permanent failure. |
+| `stale` / `stopped` | Both processes are absent. A stale tunnel is still expected to run. Stopped indicates a normal stop or no record. |
+| `deregister_pending` / `cleanup_pending` | Registration removal or cleanup is outstanding. Single status exits `1`. Check remaining records once connectivity returns. |
+
 ### 4. Optional Persistent Auto-Start on Login (`hmux tunnel autostart`)
 
 By default, `hmux tunnel` stays strictly on-demand (zero background OS services). If you want a workstation (macOS, Windows, or Linux) to automatically reconnect its loopback reverse tunnel at login and recover across sleep/wake or Wi-Fi changes without root/Administrator elevation, you can opt in via `hmux tunnel autostart`:

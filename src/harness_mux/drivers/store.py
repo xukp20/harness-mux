@@ -932,6 +932,7 @@ class SessionOverlayStore:
 
         # 1. If we know the exact turnId, prefer its durable terminal event in events.jsonl.
         recovered_status: str | None = None
+        ev = None
         if target_sid and matched_turn:
             from .runner import _find_terminal_event_for_turn, _status_from_terminal_event
 
@@ -965,6 +966,10 @@ class SessionOverlayStore:
             elif isinstance(reconciled_rec, dict) and reconciled_rec.get("lastTurnId") is not None:
                 base.setdefault("turnId", reconciled_rec.get("lastTurnId"))
             base["status"] = recovered_status
+            if target_harness == "acp":
+                from .runner import acp_completion_fields
+
+                base.update(acp_completion_fields(ev, reconciled_rec, base.get("turnId")))
             base.setdefault("accepted", True)
             base["idempotent"] = True
             return base

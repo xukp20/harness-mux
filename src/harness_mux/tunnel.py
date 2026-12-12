@@ -2984,6 +2984,8 @@ def _inspect_tunnel_record(rec: dict[str, Any]) -> dict[str, Any]:
         eff_status = status
     elif ssh_alive:
         eff_status = "running"
+    elif status == "failed" and rec.get("desired") == "stopped":
+        eff_status = "failed"
     elif sup_alive:
         eff_status = "reconnecting"
     else:
@@ -3533,7 +3535,8 @@ def format_tunnel_status_text(data: dict[str, Any]) -> str:
         return format_tunnel_list_text(data)
     reg = f" | registeredAs={data['registeredAs']}" if data.get("registeredAs") else ""
     lines = [
-        f"Tunnel [{data.get('status')}] {data.get('name')} | running={data.get('running')} "
+        f"Tunnel [{data.get('status')}] {data.get('name')} | desired={data.get('desired', 'stopped')} "
+        f"| running={data.get('running')} "
         f"| {data.get('bridge', '-')} 127.0.0.1:{data.get('remotePort', '-')} -> 127.0.0.1:{data.get('localPort', '-')}"
         f" (pid={data.get('pid')}, sup={data.get('supervisorPid')}){reg}"
     ]
@@ -3569,8 +3572,10 @@ def format_tunnel_list_text(data: dict[str, Any]) -> str:
     for item in tunnels:
         reg = f" | registeredAs={item['registeredAs']}" if item.get("registeredAs") else ""
         lines.append(
-            f"- {item['name']} [{item['status']}] {item['bridge']} "
-            f"127.0.0.1:{item['remotePort']} -> 127.0.0.1:{item['localPort']} "
+            f"- {item['name']} [{item['status']}] desired={item.get('desired', 'stopped')} {item.get('bridge', '-')} "
+            f"127.0.0.1:{item.get('remotePort', '-')} -> 127.0.0.1:{item.get('localPort', '-')} "
             f"(pid={item.get('pid')}, sup={item.get('supervisorPid')}){reg}"
         )
+        if item.get("lastError"):
+            lines.append(f"  lastError: {item['lastError']}")
     return "\n".join(lines)

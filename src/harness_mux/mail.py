@@ -118,7 +118,7 @@ def _format_ts(ts: float | None) -> str:
 
 def format_mail_check_text(data: dict) -> str:
     lines = [
-        f"Mail Check | scope={data['scope']} | as={data['reader']} | store={data['storePath']}",
+        f"Mail Check | scope={data['scope']} | as={data['reader']} | node={data.get('mailNode', 'unknown')} | store={data['storePath']}",
         (
             f"Unread: {data['unreadCount']} total "
             f"({data['directUnreadCount']} direct, {data['broadcastUnreadCount']} broadcast, "
@@ -147,7 +147,7 @@ def format_mail_check_text(data: dict) -> str:
 
 def format_mail_list_text(data: dict) -> str:
     lines = [
-        f"Mail List | scope={data['scope']} | as={data['reader']} | state={data['state']} | store={data['storePath']}",
+        f"Mail List | scope={data['scope']} | as={data['reader']} | node={data.get('mailNode', 'unknown')} | state={data['state']} | store={data['storePath']}",
         f"Showing {len(data['messages'])} of {data['totalMatching']} matching (latestSeq={data['latestSeq']})",
     ]
     if not data["messages"]:

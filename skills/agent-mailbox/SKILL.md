@@ -9,8 +9,8 @@ Invoke `hmux` (alias `cpr`) from the owning wheel environment or `PATH`; for too
 
 | Need | Primitive | Interrupts Receiver? |
 | --- | --- | --- |
-| Handoffs, decisions, broadcasts, async requests | **`hmux mail`** | Never (pull-only, per-reader ack) |
-| Real-time blockers, milestones, escalations | **`hmux inbox` + `wait --inbox`** | Only when receiver arms background `wait` |
+| Handoffs, broadcasts, async requests | **`hmux mail`** | Never (pull-only, per-reader ack) |
+| Blockers and milestones | **`hmux inbox` + `wait --inbox`** | Only when receiver arms background `wait` |
 
 ## Guardrails
 
@@ -21,8 +21,8 @@ Invoke `hmux` (alias `cpr`) from the owning wheel environment or `PATH`; for too
 ## Fast-Path Commands
 
 ```bash
-hmux mail check --as ME --scope PROJ --format text  # check unread & register identity
-hmux mail read --id m-1 --scope PROJ --format md && hmux mail ack --as ME --scope PROJ --id m-1  # read, then ack
+hmux mail check --as ME --scope PROJ --format text  # Use send output for replies (checkCommand, ack as replyAddress)
+hmux mail read --id m-1 --scope PROJ --format md && hmux mail ack --as ME --scope PROJ --id m-1
 hmux mail send --as ME --scope PROJ --to PEER --new --subject "Topic" --body-file - --request-id REQ1
 hmux inbox push --as ME --channel CH --kind milestone --summary "Done" --request-id EV1  # doorbell (<=16 KiB)
 hmux wait --inbox CH --consumer ME --timeout 3600  # arm background wakeup (0=events, 5=timeout, 130=interrupted)

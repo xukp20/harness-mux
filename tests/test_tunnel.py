@@ -614,3 +614,75 @@ def test_tunnel_rpc_dispatch_without_codex_binary(tmp_path: Path, monkeypatch):
         )
     )
     assert dereg["deregistered"] is True
+
+
+@pytest.mark.parametrize(
+    "saved, desired, ssh, supervisor, actual, code",
+    [
+        ("failed", "stopped", False, False, "failed", 3),
+        ("failed", "stopped", False, True, "failed", 3),
+        ("failed", "stopped", True, False, "running", 0),
+        ("failed", "running", False, True, "reconnecting", 0),
+        ("running", "running", False, False, "stale", 0),
+        ("stopped", "stopped", False, False, "stopped", 0),
+        ("deregister_pending", "stopped", True, False, "deregister_pending", 1),
+        ("cleanup_pending", "stopped", False, True, "cleanup_pending", 1),
+    ],
+)
+def test_tunnel_failure_projection(tmp_path, monkeypatch, saved, desired, ssh, supervisor, actual, code):
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel",
+                        lambda *a, is_supervisor=False, **kw: supervisor if is_supervisor else ssh)
+    record = {
+        "name": "demo", "bridge": "b", "remotePort": 22101, "localPort": 22,
+        "status": saved, "desired": desired, "lastError": "Bridge safety policy blocked reconnect",
+        "registrationToken": "private", "argv": ["private"],
+    }
+    for path in (tunnel.tunnels_dir_path(tmp_path) / "demo.json", tunnel._tunnel_state_path(tmp_path, "demo")):
+        path.write_text(json.dumps(record), encoding="utf-8")
+        before = path.stat().st_mtime_ns
+        report = tunnel.tunnel_status(tmp_path, "demo")
+        aggregate = tunnel.tunnel_list(tmp_path)
+        assert aggregate["tunnels"] == [report]
+        assert report["status"] == actual and report["running"] is ssh
+        assert report["supervisorRunning"] is supervisor
+        assert cli.status_code(report) == code and cli.status_code(aggregate) == 0
+        assert "private" not in json.dumps(report)
+        for display in (tunnel.format_tunnel_status_text(report), tunnel.format_tunnel_list_text(aggregate)):
+            assert f"[{actual}]" in display and f"desired={desired}" in display
+            assert record["lastError"] in display
+        assert path.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("cause", ["ssh", "policy", "non_loopback_bind", "superseded"])
+async def test_tunnel_watcher_preserves_permanent_failure(tmp_path, monkeypatch, cause):
+    path = tunnel._tunnel_state_path(tmp_path, "demo")
+    log = tmp_path / "ssh.log"
+    record = {
+        "name": "demo", "bridge": "b", "remotePort": 22101, "localPort": 22, "epoch": 1,
+        "desired": "running", "status": "reconnecting", "logPath": str(log),
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(tunnel, "_process_matches_tunnel", lambda *a, **kw: False)
+    if cause == "ssh":
+        log.write_text("Permission denied", encoding="utf-8")
+    if cause == "superseded":
+        def rotate_epoch(*args):
+            path.write_text(json.dumps({**record, "epoch": 2}), encoding="utf-8")
+            return "permission denied"
+        monkeypatch.setattr(tunnel, "_tail_log", rotate_epoch)
+
+    def spawn(**kwargs):
+        assert cause == "non_loopback_bind"
+        raise tunnel.TunnelUsageError("Unexpected bind", error_code=cause)
+
+    outcome = await tunnel.run_tunnel_watcher(
+        tmp_path, "demo", backoff_initial=0, max_cycles=1, check_local_port_fn=lambda port: True,
+        probe_bridge_fn=lambda bridge, **kwargs: {"verdict": "confirmed_unsafe" if cause == "policy" else "confirmed_safe"},
+        spawn_fn=spawn,
+    )
+    status = tunnel.tunnel_status(tmp_path, "demo")
+    if cause == "superseded":
+        assert status["epoch"] == 2 and status["desired"] == "running" and status["status"] == "stale"
+    else:
+        assert status["status"] == outcome["status"] == "failed"
+        assert status["desired"] == "stopped" and status["lastError"] == outcome["error"]

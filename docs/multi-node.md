@@ -96,12 +96,12 @@ hmux node doctor cpu05 --bus
 
 ## 4. Everyday Usage
 
-Omit `--node` for local operations.
+Use `--node local` to force local operations even when `HMUX_NODE` is set.
 
 ```bash
 # Discover Codex threads, providers, active presence, and channels across all nodes
 hmux node inventory --node all --format text
-hmux --node all list
+hmux --node all list --harness codex --limit 10 --format text
 
 # Control a remote Codex thread (explicit --external + --as attribution still enforced)
 hmux --node cpu05 --external --as gemini list
@@ -118,6 +118,23 @@ hmux --node cpu05 inbox push --as gemini --channel coord \
 hmux wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
   --consumer lead --timeout 3600
 ```
+
+`--node all list` takes candidates per node, then applies the global limit by update time. An offline node leaves other results and diagnostics visible. Aggregation exits `0` even if every node failed. Inspect `nodes[].ok`, `error` and `harnessWarnings`.
+
+### Mixed-version nodes
+
+`models`, `archive`, `unarchive` and `compact` target one node at a time. Try `hmux --node B models` or `hmux read --session B:codex:THREAD_ID --last`. New writes require `--thread`, `--name` or a `--session` explicitly targeting Codex. Add global `--external --sender NAME` for external writes. The destination owns the receipt. For replies, use the [address and node from mail send](mail.md).
+
+Upgrade both peers to v0.9.2+. The caller sends `ping` first and requires boolean `true` in the corresponding `capabilities` field. Missing support exits `2`. Connection failure exits `1`. The underlying App Server can still reject a request. Unrestricted reads and lists require no new capability, though older nodes may scan the entire catalog.
+
+| Request | Required capability |
+| --- | --- |
+| Codex `read --limit N` / `--last` | `codexReadLimit` |
+| Non-Codex `read --last` | `driverReadLast` |
+| `models` | `codexModels` |
+| `archive` | `codexArchive` |
+| `unarchive` | `codexUnarchive` |
+| `compact` | `codexCompact` |
 
 ---
 
@@ -137,7 +154,7 @@ hmux wait --inbox lead --thread cpu05:THREAD_ID --inbox cpu05:coord \
   - Repeated epochs are also rejected after release. Wait clients send millisecond timestamps with a per-process monotonic increment. Receivers compare those timestamps with persisted microsecond epochs from earlier builds on the same time scale.
 - **Uncertain transport (`delivery_unknown`)**:
   - Mutating commands always generate `requestId` locally before transport.
-  - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can inspect or safely retry with the **same** `requestId`.
+  - If SSH fails with exit `255` (connection lost mid-flight), `hmux` returns exit code `7` and `{"status": "delivery_unknown", "requestId": "...", "retryable": true}` so the caller can check state and receipts before retrying the identical request with the **same** `requestId`.
 - **Asymmetric networks (e.g., Windows/Mac laptop -> Linux server)**:
   - Remote nodes never SSH back to the caller. Replies are written to a bus reachable by the responder, and the initiating laptop pulls or runs cross-node `wait` over its outbound SSH connection.
 
