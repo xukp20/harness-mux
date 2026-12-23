@@ -960,6 +960,30 @@ class Tasks:
         return {"threadId": row["id"], "provider": ep.provider, "delivery": "queue", "accepted": True,
             "queueReceipt": stdout.decode(errors="replace").strip(), "turnId": None}
 
+    async def _confirm_interruptions(self, c, thread_id, turns, deadline, *, target=None, baseline=None):
+        # During finalization the native list can briefly report interrupted
+        # without a completion time or error. Confirm before advancing a cursor.
+        pending = {}
+        for i, turn in enumerate(turns):
+            if turn["id"] == baseline:
+                break
+            if target is not None and turn["id"] != target:
+                continue
+            if (turn.get("status") == "interrupted" and turn.get("completedAt") is None
+                    and turn.get("error") is None):
+                pending[turn["id"]] = i
+        if not pending:
+            return True
+        delay = .25 if deadline is None else min(.25, deadline - time.monotonic())
+        await asyncio.sleep(max(0, delay))
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        fresh = await self.recent_turns(c, thread_id, stop_at=next(reversed(pending)))
+        for turn in fresh:
+            if turn["id"] in pending:
+                turns[pending.pop(turn["id"])] = turn
+        return not pending
+
     async def wait(self, row, turn_id=None, timeout=3600):
         deadline = time.monotonic()+timeout if timeout else None
         reconnect_error = None
@@ -973,6 +997,8 @@ class Tasks:
                             if not turns:
                                 return {"threadId": row["id"], "status": "idle", "turnId": None}
                             turn_id = turns[0]["id"]
+                        if not await self._confirm_interruptions(c, row["id"], turns, deadline, target=turn_id):
+                            continue
                         turn = next((t for t in turns if t["id"] == turn_id), None)
                         if turn and turn.get("status") in TERMINAL:
                             return {"threadId": row["id"], "provider": row["modelProvider"], "turnId": turn_id,
@@ -1311,6 +1337,10 @@ class Tasks:
                                             c, row["id"], stop_at=stop_at,
                                             single_page=bool(st.get("_uninitialized")),
                                         )
+                                        if not await self._confirm_interruptions(
+                                            c, row["id"], turns, deadline, baseline=stop_at,
+                                        ):
+                                            continue
                                     except RpcError as rpc_err:
                                         err_sig = {"turnId": None, "status": "rpcError", "message": str(rpc_err)}
                                         thread_snapshots[row["id"]] = {

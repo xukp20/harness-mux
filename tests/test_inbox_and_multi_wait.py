@@ -576,3 +576,35 @@ async def test_acp_warning_wakes_multiplexed_marker_wait(tmp_path):
     assert result["status"] == "events" and result["worst"] == "warning"
     event, = result["events"]
     assert fields.items() <= event.items() and event["kind"] == "session_turn_completed"
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("final", ["completed", "interrupted"])
+async def test_wait_confirms_incomplete_interruption(tmp_path, multi, final):
+    turns = [{"id": "t1", "status": "interrupted", "completedAt": None, "error": None, "items": []}]
+    rpc = FakeRpc({"thr1": turns})
+    tasks = Tasks(FakeRuntime(tmp_path, {"p": FakeEndpoint("p", lambda: rpc)}))
+    row = {"id": "thr1", "modelProvider": "p"}
+    request = rpc.request
+    reads = 0
+
+    async def racing_request(method, params, **kw):
+        nonlocal reads
+        if method == "thread/turns/list":
+            reads += 1
+            if reads == 2:
+                turns[0] = dict(turns[0], status=final, completedAt=42)
+                # A newer turn must not be mistaken for confirmation of t1.
+                turns.insert(0, {"id": "t2", "status": "failed", "items": []})
+        return await request(method, params, **kw)
+
+    rpc.request = racing_request
+    if multi:
+        await tasks.cursors.anchor_thread("c1", "thr1", baseline_turn_id=None)
+        res = await tasks.wait_multi([row], consumer="c1", timeout=2)
+        assert res["events"][0]["kind"] == "thread_" + final
+        assert res["events"][0]["turnId"] == "t1"
+    else:
+        res = await tasks.wait(row, timeout=2)
+        assert res["turnId"] == "t1" and res["status"] == final
+    assert reads == 2
