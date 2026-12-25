@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 import uuid
 
+from ..harnesses.base import home_path
 from .base import DriverCapabilities
 from .detached import DetachedCliDriver, native_title
 
@@ -39,11 +40,8 @@ class PiDriver(DetachedCliDriver):
     def candidate_binary_paths(self) -> list[Path]:
         home = Path.home()
         if os.name == "nt":
-            appdata = Path(os.environ.get("APPDATA", ""))
-            out = [home / ".local" / "bin" / "pi.exe"]
-            if str(appdata):
-                out.append(appdata / "npm" / "pi.cmd")
-            return out
+            appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+            return [home / ".local" / "bin" / "pi.exe", appdata / "npm" / "pi.cmd"]
         return [
             home / ".local" / "bin" / "pi",
             Path("/opt/homebrew/bin/pi"),
@@ -51,7 +49,10 @@ class PiDriver(DetachedCliDriver):
         ]
 
     def native_storage_root(self) -> str | None:
-        return str((Path.home() / ".pi").resolve())
+        agent = home_path("PI_CODING_AGENT_DIR", ".pi", "agent").resolve()
+        # Preserve the lock namespace of existing default-profile sessions.
+        default = Path.home() / ".pi"
+        return str(default.resolve() if agent == (default / "agent").resolve() else agent)
 
     def initial_native_session_id(self, session_id: str) -> str | None:
         # Omit --session on first turn so Pi (both 0.73.x and 1.8.x) mints its own session UUID

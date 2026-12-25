@@ -194,7 +194,7 @@ def resolve_driver_route(command: str, harness: str | None) -> tuple[str, bool, 
             return (cmd, True, "codex")
         raise ConfigUsageError(f"Unsupported command '{cmd}' for harness 'codex'")
 
-    # Non-Codex harnesses (claude, pi, agy, dsh, acp)
+    # Non-Codex harnesses (claude, pi, agy, dsh, opencode, acp)
     if cmd in CODEX_ONLY_COMMANDS:
         raise UnsupportedCapabilityError(
             canonical,

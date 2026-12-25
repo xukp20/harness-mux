@@ -32,7 +32,7 @@ def add_parser(commands) -> None:
         help="Read-only batch summary showing only changed progress, blockers, and unread blocking mail",
     )
     dig.add_argument("--consumer", required=True, help="Persistent consumer name for tracking last digest baseline")
-    dig.add_argument("--harness", default="all", help="Filter by harness (all [default], codex, claude, pi, agy, dsh, acp)")
+    dig.add_argument("--harness", default="all", help="Filter by harness (all [default], codex, claude, pi, agy, dsh, opencode, acp)")
     dig.add_argument("--scope", help="Optional hmux mail scope to include unread mail")
     dig.add_argument("--as", dest="sub_as", help="Reader identity for --scope mail check (or global --as / HMUX_AGENT)")
     dig.add_argument("--all-mail", action="store_true", help="Include all unread mail (default: blocking priority only)")

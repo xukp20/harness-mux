@@ -882,7 +882,7 @@ def _resolve_target_project_and_root(
     return pid, root
 
 
-def _ensure_adopted_overlay(args, adopt_result: dict) -> dict:
+def _adopt_store(args):
     from .drivers.store import SessionOverlayStore
 
     resolved_cfg = resolve_state_dir(
@@ -892,14 +892,53 @@ def _ensure_adopted_overlay(args, adopt_result: dict) -> dict:
         config_path=getattr(args, "config_file", None),
         bus_only=False,
     )
-    store = SessionOverlayStore(resolved_cfg["effectiveStateDir"])
+    return SessionOverlayStore(resolved_cfg["effectiveStateDir"])
+
+
+def _adopt_lock_path(store, cid: str) -> Path:
+    return store.state_dir / "locks" / f"agy-adopt-{key(cid)}.lock"
+
+
+def _check_adoptable_overlay(store, cid: str, proj: str) -> dict | None:
+    from .drivers.base import ACTIVE_SESSION_STATUSES
+    from .drivers.runner import inspect_session_liveness
+
+    matches = [s for s in store.list_sessions("agy") if s.get("nativeSessionId") == cid]
+    if len(matches) > 1:
+        raise ConfigUsageError(
+            f"Multiple hmux overlays already reference Antigravity conversation '{cid}'. Inspect `hmux list --harness agy`."
+        )
+    existing = inspect_session_liveness(store, "agy", matches[0]["sessionId"]) if matches else None
+    if existing is None:
+        return None
+    if existing.get("backend") != "app" or existing.get("ephemeral"):
+        raise ConfigUsageError(
+            f"Existing hmux session '{existing['sessionId']}' for '{cid}' is not a persistent App session."
+        )
+    if existing.get("status") in ACTIVE_SESSION_STATUSES:
+        raise ConfigUsageError(
+            f"Existing hmux session '{existing['sessionId']}' is currently busy; wait for it to finish before adopting."
+        )
+    if existing.get("appProject") and existing["appProject"] != proj:
+        raise ConfigUsageError(
+            f"Existing hmux session '{existing['sessionId']}' belongs to a different App project ({existing['appProject']})."
+        )
+    return existing
+
+
+def _ensure_adopted_overlay(args, adopt_result: dict, *, store=None) -> dict:
     cid = adopt_result["conversationId"]
     proj = adopt_result["project"]
     rid = adopt_result["requestId"]
+    if store is None:
+        store = _adopt_store(args)
+        with FileLock(_adopt_lock_path(store, cid), timeout=15):
+            return _ensure_adopted_overlay(args, adopt_result, store=store)
+
     _, sidecar_root = data_dir_for_project(proj, allow_default_fallback=True)
     live_record = read_json(sidecar_root / (cid + ".json"), {})
     live_rid = live_record.get("requestId") if isinstance(live_record, dict) and live_record.get("requestId") else rid
-    existing = store.find_session_by_native_id("agy", cid)
+    existing = _check_adoptable_overlay(store, cid, proj)
     if existing is not None:
         patch = {"backend": "app", "appProject": proj, "nativeStorageRoot": str(sidecar_root)}
         if not existing.get("appRequest") or not adopt_result.get("alreadyManaged"):
@@ -1059,10 +1098,14 @@ def run(args, message):
         if not rid:
             raise ConfigUsageError("Request ID must not be empty")
         req.update(requestId=rid, model=getattr(args, "model", None))
-    result = _exchange(root, req)
-    if action == "adopt" and result.get("status") == "adopted":
-        return _ensure_adopted_overlay(args, result)
-    return result
+        store = _adopt_store(args)
+        with FileLock(_adopt_lock_path(store, cid), timeout=15):
+            _check_adoptable_overlay(store, cid, proj)
+            result = _exchange(root, req)
+            if result.get("status") == "adopted":
+                return _ensure_adopted_overlay(args, result, store=store)
+            return result
+    return _exchange(root, req)
 
 
 def _sidecar_slug(name_or_id: str) -> str:

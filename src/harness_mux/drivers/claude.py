@@ -5,9 +5,11 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 
+from ..harnesses.base import home_path
 from .base import DriverCapabilities
 from .detached import DetachedCliDriver, native_title
 
@@ -48,25 +50,26 @@ class ClaudeDriver(DetachedCliDriver):
     )
 
     def candidate_binary_paths(self) -> list[Path]:
-        candidates: list[Path] = []
         home = Path.home()
-        if os.name == "nt":
-            ext_dir = home / ".vscode" / "extensions"
-            if ext_dir.is_dir():
-                hits = sorted(
-                    ext_dir.glob("anthropic.claude-code-*/resources/native-binary/claude.exe"),
-                    reverse=True,
-                )
-                candidates.extend(hits)
-            candidates.append(home / ".local" / "bin" / "claude.exe")
-        else:
-            candidates.append(home / ".local" / "bin" / "claude")
-            candidates.append(Path("/opt/homebrew/bin/claude"))
-            candidates.append(Path("/usr/local/bin/claude"))
+        name = "claude.exe" if os.name == "nt" else "claude"
+        candidates = [home / ".local" / "bin" / name]
+        if os.name != "nt":
+            candidates.extend([Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude"),
+                               Path("/usr/bin/claude")])
+        # The official VS Code extension also ships a native CLI on macOS and Linux.
+        ext_dir = home / ".vscode" / "extensions"
+        versions = []
+        with suppress(OSError):
+            for folder in ext_dir.glob("anthropic.claude-code-*"):
+                match = re.fullmatch(r"anthropic\.claude-code-(\d+\.\d+\.\d+)(?:-[\w.-]+)?", folder.name)
+                if match:
+                    version = tuple(int(n) for n in match[1].split("."))
+                    versions.append((version, folder / "resources" / "native-binary" / name))
+        candidates.extend(path for _, path in sorted(versions, reverse=True))
         return candidates
 
     def native_storage_root(self) -> str | None:
-        return str((Path.home() / ".claude").resolve())
+        return str(home_path("CLAUDE_CONFIG_DIR", ".claude").resolve())
 
     def build_cli_args(
         self,

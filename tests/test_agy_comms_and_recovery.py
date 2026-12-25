@@ -855,3 +855,61 @@ def test_cross_node_capability_negotiation_rejects_old_peer(env_home, monkeypatc
     assert all(op == "ping" for op in seen_ops)
 
 
+def test_adopt_overlay_rejects_cli_ephemeral_busy_wrong_project_and_duplicates(env_home, monkeypatch):
+    import concurrent.futures
+    from types import SimpleNamespace
+    from harness_mux.config import ConfigUsageError
+
+    state_dir = env_home / "adopt-guard-state"
+    store = SessionOverlayStore(state_dir)
+    proj_id = "4445393d-6cd7-4e36-91de-0edbdb4b3956"
+    write_project(env_home, proj_id, "dev")
+    app.atomic_json(
+        env_home / ".gemini/config/config.json",
+        {"sidecars": {"hmux-dev": {"enabled": True, "projectId": proj_id, "schemaVersion": 1}}},
+    )
+    app.atomic_json(
+        env_home / ".gemini/config/sidecars/hmux-dev/sidecar.json",
+        {"command": "python", "args": ["-m", "harness_mux", "agy-app", "serve", "--sidecar", "hmux-dev"]},
+    )
+    args = SimpleNamespace(home=None, state_dir=str(state_dir), bus_dir=str(state_dir), config_file=None, title=None, tags=None, model=None)
+
+    # 1) Reject CLI overlay collision BEFORE contacting sidecar (_exchange must not be called!)
+    cid_cli = str(uuid.uuid4())
+    store.create_session("agy", session_id="cli01", native_session_id=cid_cli, extra={"backend": "cli", "status": "completed"})
+    exchanged = []
+    monkeypatch.setattr(app, "_exchange", lambda root, req: exchanged.append(req) or {"status": "adopted"})
+    run_args = SimpleNamespace(
+        app_action="adopt", conversation=cid_cli, project="dev", request_id="adopt-cli-1",
+        home=None, state_dir=str(state_dir), bus_dir=str(state_dir), config_file=None, title=None, tags=None, model=None,
+    )
+    with pytest.raises(ConfigUsageError, match="not a persistent App session"):
+        app.run(run_args, None)
+    assert exchanged == []
+
+    # 2) Reject wrong project overlay collision
+    cid_proj = str(uuid.uuid4())
+    store.create_session("agy", session_id="otherproj01", native_session_id=cid_proj,
+                         extra={"backend": "app", "appProject": "other-proj", "status": "completed"})
+    with pytest.raises(ConfigUsageError, match="different App project"):
+        app._ensure_adopted_overlay(args, {"conversationId": cid_proj, "project": proj_id, "requestId": "adopt-2"})
+
+    # 3) Reject duplicate overlays referencing same conversation
+    cid_dup = str(uuid.uuid4())
+    store.create_session("agy", session_id="dup01", native_session_id=cid_dup, extra={"backend": "app", "appProject": proj_id, "status": "completed"})
+    store.create_session("agy", session_id="dup02", native_session_id=cid_dup, extra={"backend": "app", "appProject": proj_id, "status": "completed"})
+    with pytest.raises(ConfigUsageError, match="Multiple hmux overlays"):
+        app._ensure_adopted_overlay(args, {"conversationId": cid_dup, "project": proj_id, "requestId": "adopt-3"})
+
+    # 4) Concurrent adopts for the same native conversation serialize cleanly and share one overlay
+    cid_conc = str(uuid.uuid4())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(app._ensure_adopted_overlay, args, {"conversationId": cid_conc, "project": proj_id, "requestId": "adopt-c1"})
+        f2 = pool.submit(app._ensure_adopted_overlay, args, {"conversationId": cid_conc, "project": proj_id, "requestId": "adopt-c2"})
+        r1, r2 = f1.result(), f2.result()
+    assert r1["sessionId"] == r2["sessionId"]
+    assert sorted([r1["overlayReused"], r2["overlayReused"]]) == [False, True]
+    assert len([s for s in store.list_sessions("agy") if s.get("nativeSessionId") == cid_conc]) == 1
+
+
+

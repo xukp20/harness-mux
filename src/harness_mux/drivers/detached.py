@@ -26,6 +26,7 @@ from .base import (
 from .runner import (
     inspect_session_liveness,
     interrupt_session_process,
+    is_launchable_binary,
     reconcile_session_liveness,
     spawn_detached_turn,
     wait_for_turn_completion,
@@ -144,12 +145,12 @@ class DetachedCliDriver:
 
         which_hit = shutil.which(self.name)
         searched.append(f"PATH:{self.name}")
-        if which_hit:
+        if which_hit and is_launchable_binary(Path(which_hit)):
             return which_hit, searched
 
         for candidate in self.candidate_binary_paths():
             searched.append(str(candidate))
-            if candidate.is_file():
+            if is_launchable_binary(candidate):
                 return str(candidate), searched
 
         return None, searched
@@ -197,6 +198,9 @@ class DetachedCliDriver:
 
     def native_storage_root(self) -> str | None:
         return None
+
+    def validate_session(self, session: dict[str, Any]) -> None:
+        """Check driver-specific continuity constraints before reserving a send."""
 
     def session_fields(self) -> dict:
         return {}
@@ -452,6 +456,29 @@ class DetachedCliDriver:
             provider=provider, model=model, effort=effort, permission_mode=permission_mode
         ) or session.get("permissionMode")
 
+        fp_payload = {
+            "sessionId": session_id,
+            "provider": eff_provider,
+            "model": eff_model,
+            "effort": eff_effort,
+            "permissionMode": eff_perm,
+            "message": message,
+            "actor": actor,
+            **fingerprint_fields(attribution),
+        }
+        if request_id:
+            replayed, _ = self.store.lookup_receipt(
+                request_id,
+                harness=self.name,
+                op="send",
+                session_id=session_id,
+                fingerprint_payload=fp_payload,
+            )
+            if replayed is not None:
+                return replayed
+
+        self.validate_session(session)
+
         req_id = request_id or str(uuid.uuid4())
         res_id = uuid.uuid4().hex
         pre_seq = int(session.get("lastSeq") or 0)
@@ -462,16 +489,7 @@ class DetachedCliDriver:
             op="send",
             session_id=session_id,
             reservation_id=res_id,
-            fingerprint_payload={
-                "sessionId": session_id,
-                "provider": eff_provider,
-                "model": eff_model,
-                "effort": eff_effort,
-                "permissionMode": eff_perm,
-                "message": message,
-                "actor": actor,
-                **fingerprint_fields(attribution),
-            },
+            fingerprint_payload=fp_payload,
             extra={"preSeq": pre_seq, "preLogGeneration": pre_gen},
         )
         if replayed is not None:

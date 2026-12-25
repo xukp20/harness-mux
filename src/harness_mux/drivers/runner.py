@@ -81,6 +81,10 @@ def write_private_temp_file(path: Path, data: bytes) -> Path:
     return path
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def resolve_executable_argv(binary: str, args: list[str]) -> list[str]:
     """Build safe argv for spawning a CLI binary without shell=True or cmd.exe parsing.
 
@@ -93,7 +97,7 @@ def resolve_executable_argv(binary: str, args: list[str]) -> list[str]:
     suffix = bpath.suffix.lower()
     if suffix == ".py":
         return [sys.executable, str(bpath), *args]
-    if os.name == "nt" and suffix in {".cmd", ".bat"}:
+    if _is_windows() and suffix in {".cmd", ".bat"}:
         # Resolve standard npm / Node shim -> [node, <js>, *args]
         try:
             text = bpath.read_text(encoding="utf-8", errors="ignore")[:8192]
@@ -118,10 +122,24 @@ def resolve_executable_argv(binary: str, args: list[str]) -> list[str]:
             "(shell metacharacter injection risk). Configure the underlying .exe or Node script "
             "directly via HMUX_*_BINARY or `hmux config set --driver-binary <harness>=<path>`."
         )
-    if os.name == "nt" and suffix == ".ps1":
+    if _is_windows() and suffix == ".ps1":
         pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
         return [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(bpath), *args]
     return [str(bpath), *args]
+
+
+def is_launchable_binary(path: Path) -> bool:
+    """Return True if an auto-discovered binary exists and can be safely launched."""
+    try:
+        if not path.is_file():
+            return False
+        if not _is_windows():
+            return os.access(path, os.X_OK)
+        if path.suffix.lower() in {".cmd", ".bat"}:
+            resolve_executable_argv(str(path), [])
+        return True
+    except (OSError, ConfigUsageError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1469,6 +1487,10 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     native_id_from_fallback = initial_sess.get("nativeSessionIdSource") == "fallback"
     exit_code: int | None = None
     saw_terminal_frame = False
+    # Native OpenCode streams identify each event explicitly; generic JSON fallback
+    # could misread unrelated tool output as the resumed conversation.
+    strict_stream = harness == "opencode"
+    verified_stream = False
 
     def _finish_receipt(state: str, err: str | None = None) -> bool:
         return _try_update_receipt(
@@ -1663,6 +1685,8 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                         continue
                     parsed = _parse_frame_for_harness(harness, line)
                     if not parsed:
+                        if strict_stream:
+                            continue
                         fb_id, fb_text, is_json = _extract_generic_json_fallback(line)
                         if fb_id:
                             _record_native_id(fb_id, from_fallback=True)
@@ -1677,10 +1701,21 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                             raw_plain_bytes += len(clipped.encode("utf-8", errors="ignore"))
                         continue
                     if parsed.get("nativeSessionId"):
-                        _record_native_id(str(parsed["nativeSessionId"]), from_fallback=False)
+                        candidate = str(parsed["nativeSessionId"])
+                        if strict_stream and discovered_native_id and candidate != discovered_native_id:
+                            raise ValueError(f"{harness} returned a different native session ID")
+                        _record_native_id(candidate, from_fallback=False)
+                        verified_stream = True
+                    if strict_stream and saw_terminal_frame and final_status != "completed":
+                        # A trailing result cannot override an explicit protocol error.
+                        continue
                     kind = parsed.get("kind")
                     text = parsed.get("text")
                     if kind in {"assistant_delta", "assistant_message", "tool_event", "system_event"}:
+                        if (strict_stream and saw_terminal_frame and final_status == "completed"
+                                and (kind != "system_event" or parsed.get("severity") != "warning")):
+                            # New activity after a prior completion invalidates that completion until a fresh terminal frame arrives.
+                            saw_terminal_frame = False
                         if text and kind in {"assistant_delta", "assistant_message"}:
                             last_text_bytes = _append_bounded(
                                 last_text_chunks, str(text), last_text_bytes, MAX_COLLECTED_TEXT_BYTES
@@ -1702,7 +1737,11 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                         if text:
                             final_result_text = str(text)[-MAX_COLLECTED_TEXT_BYTES:]
                         if kind == "turn_completed":
-                            final_status = "completed"
+                            if strict_stream and not verified_stream:
+                                final_status = "failed"
+                                final_error = f"{harness} completed before confirming its native session ID"
+                            else:
+                                final_status = "completed"
                         elif kind == "permission_denied":
                             final_status = "permission_denied"
                             final_error = parsed.get("error") or parsed.get("summary")
@@ -1719,7 +1758,10 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 stderr_thread.join(timeout=2.0)
 
                 if not saw_terminal_frame:
-                    if exit_code == 0:
+                    if exit_code == 0 and strict_stream:
+                        final_status = "failed"
+                        final_error = f"{harness} did not confirm completion of this turn"
+                    elif exit_code == 0:
                         final_status = "completed"
                     elif exit_code in (-signal.SIGTERM, -signal.SIGKILL, 130, 143):
                         final_status = "interrupted"
@@ -1729,6 +1771,9 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
                 elif final_status == "completed" and exit_code != 0:
                     final_status = "failed"
                     final_error = f"{harness} exited with non-zero code {exit_code}"
+                elif strict_stream and final_status == "completed" and not verified_stream:
+                    final_status = "failed"
+                    final_error = f"{harness} did not confirm its native session ID"
 
     except TimeoutError:
         final_status = "failed"

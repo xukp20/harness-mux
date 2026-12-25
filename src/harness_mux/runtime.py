@@ -208,10 +208,34 @@ def _discover_windows_binary(home: Path | None = None) -> Path | None:
     return _discover_windows_store_codex()
 
 
+_POSIX_CLI_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/usr/bin"))
+_MAC_APPLICATIONS = Path("/Applications")
+
+
+def _posix_codex_paths(home: Path | None):
+    """Known launchers only. Never launch the GUI or search a project for binaries."""
+    user = Path.home()
+    yield user / ".local" / "bin" / "codex"
+    for folder in _POSIX_CLI_DIRS:
+        yield folder / "codex"
+    packages = Path(home or os.environ.get("CODEX_HOME") or user / ".codex").expanduser() / "packages"
+    for package in ("standalone", "app-server-daemon"):
+        yield packages / package / "current" / "bin" / "codex"
+    if platform.system() == "Darwin":
+        # Both the application name and the packaged CLI layout have changed.
+        for folder in (_MAC_APPLICATIONS, user / "Applications"):
+            for bundle in ("ChatGPT.app", "Codex.app"):
+                resources = folder / bundle / "Contents" / "Resources"
+                yield resources / "codex-cli" / "CodexCLI.app" / "Contents" / "MacOS" / "codex"
+                yield resources / "codex-cli" / "bin" / "codex"
+                yield resources / "codex"
+
+
 def discover_binary(explicit: str | None = None, *, home: Path | None = None) -> str:
     configured = env_get("HMUX_CODEX_BINARY")
     candidate = explicit or configured
     if candidate:
+        candidate = os.path.expanduser(candidate)
         found = shutil.which(candidate) or candidate
         found_path = Path(found)
         if not found_path.is_file():
@@ -232,6 +256,13 @@ def discover_binary(explicit: str | None = None, *, home: Path | None = None) ->
         if win_codex is not None:
             return str(win_codex)
     found = shutil.which("codex")
+    if not found and os.name != "nt":
+        for path in _posix_codex_paths(home):
+            try:
+                if path.is_file() and os.access(path, os.X_OK):
+                    return str(path.absolute())
+            except OSError:
+                continue  # A restricted or stale install must not hide another one.
     if not found:
         raise RuntimeFailure("Codex binary unavailable; use --binary or HMUX_CODEX_BINARY")
     if os.name == "nt":

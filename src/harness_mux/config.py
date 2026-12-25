@@ -52,7 +52,7 @@ TUNNEL_SAFE_SSH_OPTION_KEYS = frozenset({
     "bindaddress",
     "ipqos",
 })
-CANONICAL_HARNESSES = ("codex", "claude", "pi", "agy", "dsh", "acp")
+CANONICAL_HARNESSES = ("codex", "claude", "pi", "agy", "dsh", "opencode", "acp")
 HARNESS_ALIASES = {"gemini": "agy"}
 VALID_DRIVER_PERMISSION_MODES = frozenset({"default", "plan", "accept-edits", "workspace-write", "auto", "bypass"})
 VALID_ACP_PERMISSION_POLICIES = frozenset({

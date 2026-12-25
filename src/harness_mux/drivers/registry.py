@@ -11,6 +11,7 @@ from .base import SessionDriver
 from .claude import ClaudeDriver
 from .codex import CodexDriver
 from .dsh import DshDriver
+from .opencode import OpenCodeDriver
 from .pi import PiDriver
 from .store import SessionOverlayStore, validate_filters
 
@@ -19,6 +20,7 @@ _DETACHED_DRIVER_CLASSES = {
     "pi": PiDriver,
     "agy": AgyDriver,
     "dsh": DshDriver,
+    "opencode": OpenCodeDriver,
     "acp": AcpDriver,
 }
 
@@ -32,7 +34,7 @@ def parse_harness_frame(harness: str, raw_line: str) -> dict[str, Any] | None:
 
 
 class DriverRegistry:
-    """Equal registry of all Layer 1 SessionDrivers (`codex`, `claude`, `pi`, `agy`, `dsh`, `acp`)."""
+    """Equal registry of all Layer 1 SessionDrivers (`codex`, `claude`, `pi`, `agy`, `dsh`, `opencode`, `acp`)."""
 
     def __init__(
         self,

@@ -21,6 +21,12 @@ _DSH_PERMISSION_MODE_MAP: dict[str, str | None] = {
 }
 
 
+def dsh_home() -> Path:
+    """Match the DSH launcher, which ignores a blank DSH_HOME override."""
+    configured = os.environ.get("DSH_HOME", "")
+    return Path(configured).expanduser().absolute() if configured.strip() else Path.home() / ".dsh"
+
+
 class DshDriver(DetachedCliDriver):
     name = "dsh"
     env_binary_var = "HMUX_DSH_BINARY"
@@ -61,7 +67,7 @@ class DshDriver(DetachedCliDriver):
         ]
 
     def native_storage_root(self) -> str | None:
-        return str((Path.home() / ".dsh").resolve())
+        return str(dsh_home().resolve())
 
     def initial_native_session_id(self, session_id: str) -> str | None:
         # DSH rejects unknown --session-id on first turn; omit it so DSH mints a fresh Session ID

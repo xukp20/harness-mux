@@ -120,10 +120,10 @@ class AgyDriver(DetachedCliDriver):
         home = Path.home()
         if os.name == "nt":
             out = [home / ".local" / "bin" / "agy.exe"]
-            local_app = os.environ.get("LOCALAPPDATA")
-            if local_app:
-                out.append(Path(local_app) / "agy" / "bin" / "agy.exe")
-                out.append(Path(local_app) / "Programs" / "Antigravity" / "bin" / "agy.exe")
+            local_app = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+            if local_app.is_absolute():
+                out.append(local_app / "agy" / "bin" / "agy.exe")
+                out.append(local_app / "Programs" / "Antigravity" / "bin" / "agy.exe")
             return out
         return [
             home / ".local" / "bin" / "agy",

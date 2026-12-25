@@ -3,14 +3,13 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
-import shutil
 from typing import Any
 import uuid
 
 from .. import codex_queue, delivery, fork_boundary, organization
 from ..attribution import Attribution, fingerprint_fields
 from ..config import ConfigUsageError
-from ..runtime import Runtime, discover_binary
+from ..runtime import Runtime, RuntimeFailure, discover_binary
 from ..tasks import Tasks, active_turn, validate_send_mode
 from .base import DriverCapabilities, HarnessNotInstalledError, UnsupportedCapabilityError, decorate_fork_result
 
@@ -169,15 +168,12 @@ class CodexDriver:
         return self._tasks
 
     def probe(self, *, include_version: bool = False) -> dict[str, Any]:
-        explicit = self._rt_kwargs.get("binary")
+        # Use the launcher's resolver, including the selected --home, so that
+        # doctor never reports a fallback when an explicit binary is missing.
+        home = self._rt_kwargs.get("home")
         found: str | None = None
-        if explicit and Path(explicit).expanduser().is_file():
-            found = str(Path(explicit).expanduser().resolve())
-        elif explicit:
-            found = shutil.which(explicit)
-        if not found:
-            with suppress(Exception):
-                found = discover_binary(None)
+        with suppress(RuntimeFailure, OSError):
+            found = discover_binary(self._rt_kwargs.get("binary"), home=Path(home).expanduser() if home else None)
         return {
             "harness": "codex",
             "installed": bool(found),
