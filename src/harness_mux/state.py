@@ -244,7 +244,8 @@ def decode_jsonl(raw: bytes) -> dict | None:
 
 def append_jsonl(path: Path, lines) -> None:
     """Append serialized rows while the caller holds the log's write lock."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "a+b") as stream:
         if stream.seek(0, os.SEEK_END):
             stream.seek(-1, os.SEEK_END)

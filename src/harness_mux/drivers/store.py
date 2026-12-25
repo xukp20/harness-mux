@@ -658,7 +658,8 @@ class SessionOverlayStore:
             prefix = b"\n" if needs_newline else b""
             line = prefix + (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
             private_dir(ev_path.parent)
-            fd = os.open(ev_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+            fd = os.open(ev_path, flags, 0o600)
             try:
                 os.write(fd, line)
                 os.fsync(fd)
@@ -937,7 +938,8 @@ class SessionOverlayStore:
                 path.replace(rotated)
         except OSError:
             pass
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
         try:
             os.write(fd, chunk)
         finally:

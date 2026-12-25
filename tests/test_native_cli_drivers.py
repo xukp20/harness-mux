@@ -121,7 +121,7 @@ async def test_native_opencode_turns_are_piped_and_preserve_idempotent_replay(re
         assert result["status"] == "completed" and result["nativeSessionId"] == OPENCODE_ID
         assert result["lastAssistantPreview"] == "Hello 世界"
         assert "private" not in str(result["events"])
-    calls = [json.loads(row) for row in (project / "calls.jsonl").read_text().splitlines()]
+    calls = [json.loads(row) for row in (project / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [message for _, message in calls] == [prompt, "new message"]
     assert "--session" not in calls[0][0]
     assert calls[1][0][calls[1][0].index("--session") + 1] == OPENCODE_ID
@@ -137,7 +137,7 @@ async def test_native_opencode_turns_are_piped_and_preserve_idempotent_replay(re
     assert replayed["idempotent"] is True and replayed["turnId"] == third["turnId"]
     with pytest.raises(ConfigUsageError, match="unavailable"):
         await driver.send(first["sessionId"], "must not create replacement")
-    assert len((project / "calls.jsonl").read_text().splitlines()) == 3
+    assert len((project / "calls.jsonl").read_text(encoding="utf-8").splitlines()) == 3
 
 
 async def test_worker_rejects_missing_terminal_errors_mismatch_and_trailing_step(registry, tmp_path):
@@ -190,3 +190,23 @@ def test_parse_errors_and_non_answer_frames():
         type="text", sessionID=OPENCODE_ID,
         part=dict(type="text", sessionID="ses_other", text="hidden"),
     )))["kind"] == "turn_failed"
+
+
+def test_write_private_temp_file_passes_o_binary_when_available(tmp_path, monkeypatch):
+    seen_flags: list[int] = []
+    real_open = os.open
+    native_o_binary = getattr(os, "O_BINARY", 0)
+    expected_flag = native_o_binary or 0x8000
+    if not native_o_binary:
+        monkeypatch.setattr(runner_mod.os, "O_BINARY", expected_flag, raising=False)
+
+    def _spy_open(path, flags, mode=0o777, *args, **kwargs):
+        seen_flags.append(flags)
+        open_flags = flags if native_o_binary else (flags & ~expected_flag)
+        return real_open(path, open_flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(runner_mod.os, "open", _spy_open)
+    target = tmp_path / "prompt.txt"
+    runner_mod.write_private_temp_file(target, b"line1\nline2")
+    assert seen_flags and (seen_flags[0] & expected_flag) == expected_flag
+    assert target.read_bytes() == b"line1\nline2"

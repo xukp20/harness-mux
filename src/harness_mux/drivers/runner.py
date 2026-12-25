@@ -69,7 +69,8 @@ def _normalize_prompt_bytes(prompt: str) -> bytes:
 def write_private_temp_file(path: Path, data: bytes) -> Path:
     """Write a 0600 private temporary file (prompt or runner spec)."""
     private_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, data)
         os.fsync(fd)
