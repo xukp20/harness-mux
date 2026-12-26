@@ -587,7 +587,7 @@ def codex_route(tmp_path, monkeypatch):
     def receipt(rid):
         return state / "receipts" / (key(rid) + ".json")
 
-    async def request(method, params):
+    async def request(method, params, timeout=None):
         env.calls.append((method, params))
         if method == "thread/loaded/list":
             return {"data": ["T"], "nextCursor": None}
@@ -596,6 +596,7 @@ def codex_route(tmp_path, monkeypatch):
             return {"thread": {**row, "status": {"type": "active" if env.active else "idle"}}}
         if method == "thread/turns/list":
             assert params["itemsView"] == "full"
+            assert timeout > 1
             return {"data": row["turns"], "nextCursor": None}
         if method == "turn/start":
             return {"turn": {"id": "U"}}
