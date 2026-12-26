@@ -160,6 +160,22 @@ def _change_count(c, thread_id):
                and isinstance(event.get("params"), dict) and event["params"].get("threadId") == thread_id)
 
 
+def _delivery_turn(turn):
+    """Keep the evidence reconcile needs, never a whole thread's tool outputs."""
+    if not isinstance(turn, dict) or not isinstance(turn.get("items"), list):
+        raise TransportError("Malformed delivery turn")
+    if turn.get("itemsView", "full") != "full":
+        raise TransportError("Incomplete delivery turn")
+    evidence = {k: turn[k] for k in ("id", "status", "threadId", "provider") if k in turn}
+    items = []
+    for item in turn["items"]:
+        if not isinstance(item, dict):
+            raise TransportError("Malformed delivery item")
+        if item.get("type") == "userMessage" or "threadId" in item or "provider" in item:
+            items.append({k: item[k] for k in ("type", "clientId", "threadId", "provider") if k in item})
+    return {**evidence, "items": items}
+
+
 async def pages(c, thread_id, *, history=False, cursor=None, limit=None, max_pages=50):
     """Bounded snapshot. A partial UI page must never be used as a write revision."""
     method = "thread/turns/list" if history else QUEUE + "list"
@@ -178,7 +194,9 @@ async def pages(c, thread_id, *, history=False, cursor=None, limit=None, max_pag
                 raise TransportError("Invalid or repeated native cursor")
             seen.add(cursor)
             params["cursor"] = cursor
-        page = await c.request(method, params)
+        # A read-only connection may carry the 1s endpoint probe timeout.
+        # Use the normal RPC budget for each full page of delivery evidence.
+        page = await c.request(method, params, timeout=15) if history else await c.request(method, params)
         if not isinstance(page, dict) or "nextCursor" not in page or not isinstance(page.get("data"), list):
             raise TransportError("Incomplete native page")
         data, next_cursor = page["data"], page["nextCursor"]
@@ -188,6 +206,9 @@ async def pages(c, thread_id, *, history=False, cursor=None, limit=None, max_pag
             raise TransportError("Inconsistent native pagination")
         if changes != _change_count(c, thread_id):
             raise TransportError("Queue changed during pagination")
+        if history:
+            data = [_delivery_turn(turn) for turn in data]
+            del page
         result.append({"cursor": cursor, "data": data, "nextCursor": next_cursor})
         if remaining is not None:
             remaining -= len(data)
@@ -212,8 +233,11 @@ async def list_queue(c, thread_id, *, cursor=None, limit=None):
     for i, row in enumerate(rows, 1):
         text = " ".join(item["text"] for item in row["input"] if item["type"] == "text")
         preview = "".join(ch if ch.isprintable() else " " for ch in text[:120])
+        plain = {"type": "text", "text": preview}
+        exact = row["input"] in ([plain], [{**plain, "text_elements": []}])
         result["data"].append({"position": i, "queuedSubmissionId": row["id"],
-                               "clientUserMessageId": row["clientUserMessageId"], "preview": preview})
+                               "clientUserMessageId": row["clientUserMessageId"], "preview": preview,
+                               "previewIsFullInput": exact})
     return result
 
 

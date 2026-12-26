@@ -95,6 +95,24 @@ async def test_all_pages_and_partial_previews():
     assert c.calls[-1][1]["cursor"] == "opaque#2"
 
 
+@pytest.mark.parametrize(("inputs", "exact"), [
+    (text_input("hello"), True),
+    ([{"type": "text", "text": "hello", "text_elements": []}], True),
+    (text_input("hello\nworld"), False),
+    (text_input("x" * 121), False),
+    (text_input("hello") + text_input("world"), False),
+    (text_input("hello") + [{"type": "image", "url": "private"}], False),
+    ([{"type": "text", "text": "hello", "text_elements": [{"token": 1}]}], False),
+])
+async def test_preview_can_only_certify_complete_plain_text(inputs, exact):
+    c = Native()
+    c.rows = [{**submission(), "input": inputs}]
+    row, = (await queue.list_queue(c, "T"))["data"]
+    assert row["previewIsFullInput"] is exact
+    assert "private" not in str(row)
+    assert len(c.calls) == 1
+
+
 @pytest.mark.parametrize("change", ["order", "client", "text", "delete"])
 async def test_revision_conflict_never_writes(change):
     c = Native()

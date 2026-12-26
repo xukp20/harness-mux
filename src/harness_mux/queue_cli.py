@@ -137,19 +137,24 @@ async def _check(tasks, args, resolved, state):
     receipt = None
     snapshot = None
     turns = []
+    stage = "receipt"
     try:
         receipt = read_json(state / "receipts" / (key(target) + ".json"))
         # Refuse unrelated, uncorrelated or malformed receipts before opening a connection.
         check = reconcile(receipt, None, [], observations)
         if check.get("reason") in (None, "noMatchingTurn"):
+            stage = "connection"
             async with _read_connection(tasks, args, resolved) as (provider, c):
                 observations["provider"] = provider
                 if receipt["deliveryMeta"]["provider"] == provider:
+                    stage = "queue"
                     snapshot = await native.pages(c, args["thread"])
+                    stage = "history"
                     history = await native.pages(c, args["thread"], history=True)
                     turns = [turn for page in history for turn in page["data"]]
     except (RpcError, TransportError, RuntimeFailure, OSError, ValueError) as error:
-        observations["reason"] = "evidenceUnavailable:" + type(error).__name__
+        failure = "timeout" if isinstance(error.__cause__, TimeoutError) else type(error).__name__
+        observations["reason"] = f"evidenceUnavailable:{failure}:{stage}"
     observations["checkedAt"] = time.time()
     result = reconcile(receipt, snapshot, turns, observations)
     if observations.get("provider"):

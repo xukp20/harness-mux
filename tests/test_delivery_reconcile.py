@@ -168,10 +168,56 @@ async def test_check_scans_full_turns_and_preserves_receipt(tmp_path):
     assert list(path.parent.iterdir()) == [path]
     c.request.side_effect = TransportError("offline")
     offline = await queue_cli.handle_rpc("queue.check", args, tasks=tasks)
-    assert offline["state"] == "unknown" and offline["reason"].startswith("evidenceUnavailable")
+    assert offline["state"] == "unknown" and offline["reason"] == "evidenceUnavailable:TransportError:queue"
+    timeout = TransportError("timed out")
+    timeout.__cause__ = TimeoutError()
+    c.request.side_effect = [page(), timeout]
+    late = await queue_cli.handle_rpc("queue.check", args, tasks=tasks)
+    assert late["state"] == "unknown" and late["reason"] == "evidenceUnavailable:timeout:history"
     path.unlink()
     assert (await queue_cli.handle_rpc("queue.check", args, tasks=tasks))["reason"] == "receiptMissing"
     assert not path.exists()
+
+
+async def test_delivery_pages_discard_tool_output_but_require_full_items():
+    source = turn()
+    source["items"].append({"type": "commandExecution", "aggregatedOutput": "large body"})
+    c = SimpleNamespace(request=AsyncMock(return_value=page(source)))
+    history = await codex_queue.pages(c, "T", history=True)
+    assert history[0]["data"][0]["items"] == [{"type": "userMessage", "clientId": "R"}]
+    source["itemsView"] = "summary"
+    with pytest.raises(TransportError):
+        await codex_queue.pages(c, "T", history=True)
+
+
+async def test_check_long_thread_preserves_duplicate_and_late_message_detection(tmp_path):
+    tasks = Tasks(SimpleNamespace(state=tmp_path, node_id="node"))
+    atomic_json(tmp_path / "receipts" / (key("R") + ".json"), ACK)
+    tasks.resolve = AsyncMock(return_value=ROW)
+    first = turn("completed", client="other")
+    first["items"] += [{"type": "commandExecution", "aggregatedOutput": "large body"},
+                       {"type": "userMessage", "clientId": "R"}]
+    older = turn("completed", client="unrelated", turn_id="V")
+
+    async def request(method, params, timeout=1):
+        if method == "thread/queue/list":
+            return page()
+        assert method == "thread/turns/list" and params["itemsView"] == "full"
+        if timeout <= 1:
+            raise TransportError("Native RPC thread/turns/list timed out")
+        return page(older) if params.get("cursor") else page(first, cursor="older")
+
+    @asynccontextmanager
+    async def connection(row, *, start):
+        yield None, SimpleNamespace(request=request)
+
+    tasks.connection = connection
+    args = {"thread": "T", "targetRequestId": "R"}
+    result = await queue_cli.handle_rpc("queue.check", args, tasks=tasks)
+    assert result["state"] == "completed" and result["turnId"] == "U"
+    older["items"][0]["clientId"] = "R"
+    result = await queue_cli.handle_rpc("queue.check", args, tasks=tasks)
+    assert result["state"] == "unknown" and result["reason"] == "duplicateClientId"
 
 
 def test_unconfirmed_merged_turn_cannot_complete_a_new_submission_by_id_alone():
