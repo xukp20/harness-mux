@@ -4,6 +4,10 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## Unreleased
+
+- Added opt-in [Codex event batching](docs/codex-queue.md) with sealed inbox reads, individual acknowledgements and early wake cleanup.
+
 ## [1.2.0] - 2026-12-19
 
 - **Multi-project Antigravity App sidecars, lightweight notifications & session adoption**: keep the default `hmux` sidecar isolated while optionally attaching additional App projects via `hmux agy-app projects|attach|detach`, selecting target projects via `create --app-project` or `config set --agy-app-project`. Send lightweight same-project agent notifications (without `--as-user` or history/`Stop` checks) via `hmux agy-app notify`, or explicitly adopt an idle manual App conversation with history intact via `hmux agy-app adopt`.

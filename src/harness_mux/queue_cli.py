@@ -6,7 +6,7 @@ from dataclasses import replace
 import time
 import uuid
 
-from . import codex_queue as native
+from . import codex_queue as native, queue_batches as batches
 from .attribution import Attribution, add_parser as add_prefix_argument, fingerprint_fields, validate_override, wire_text
 from .config import ConfigUsageError, normalize_harness_name, resolve_state_dir
 from .delivery import reconcile, unknown_delivery
@@ -18,20 +18,23 @@ from .tasks import Tasks
 from .transport import RpcError, TransportError
 
 
-WRITES = native.MANAGEMENT_OPS
-OPS = WRITES | {"queue.list", "queue.check"}
+WRITES = native.MANAGEMENT_OPS | batches.WRITES
+OPS = batches.OPS | WRITES | {"queue.list", "queue.check"}
 
 
 def add_parser(commands):
-    queue = commands.add_parser("queue", help="Inspect or edit Codex submissions. Add with send --mode queue.")
+    queue = commands.add_parser("queue", help="Inspect or edit Codex submissions and publish batched events.")
     actions = queue.add_subparsers(dest="queue_command", required=True)
-    for action in ("list", "check", "update", "delete", "reorder"):
+    for action in ("list", "check", "update", "delete", "reorder", *batches.ACTIONS):
         parser = actions.add_parser(action)
         target = parser.add_mutually_exclusive_group(required=True)
         target.add_argument("--thread", help="Full Codex thread ID")
         target.add_argument("--session", help="Explicit Codex session, e.g. lab:codex:ID")
         parser.add_argument("--harness")
         parser.add_argument("--provider")
+        if action in batches.ACTIONS:
+            batches.add_arguments(parser, action)
+            continue
         if action == "list":
             parser.add_argument("--limit", type=int)
             parser.add_argument("--cursor")
@@ -51,6 +54,8 @@ def _validate(op, args, request_id, sender, external):
     if op not in OPS or not isinstance(args, dict):
         raise ConfigUsageError("Unknown queue operation or malformed arguments")
     fields = {"thread", "provider", "home", "binary", "appSocket", "stateDir", "busDir", "configFile"}
+    if op in batches.OPS:
+        return batches.validate(op, args, request_id, sender, external, fields)
     required = ["thread"]
     if args.get("provider") is not None:
         required.append("provider")
@@ -165,7 +170,17 @@ async def _check(tasks, args, resolved, state):
 def _validate_reply(op, payload, request_id, result):
     if not isinstance(result, dict) or result.get("threadId") != payload["thread"]:
         raise TransportError("Invalid queue response target")
-    if op == "queue.check":
+    if op in batches.OPS:
+        if (op == "queue.publish" and (result.get("requestId") != request_id
+                or not native.nonempty(result.get("batchId")) or not native.nonempty(result.get("wakeRequestId"))
+                or type(result.get("accepted")) is not bool
+                or result["accepted"] != (result.get("status") != "delivery_unknown"))
+                or op == "queue.batches" and not isinstance(result.get("batches"), list)
+                or op in ("queue.inbox", "queue.ack") and result.get("batchId") != payload["batch"]
+                or op == "queue.inbox" and not isinstance(result.get("events"), list)
+                or op == "queue.ack" and result.get("eventId") != payload["eventId"]):
+            raise TransportError("Invalid batch response")
+    elif op == "queue.check":
         if result.get("targetRequestId") != payload["targetRequestId"] or result.get("state") not in (
             "queued", "started", "completed", "unknown"
         ):
@@ -185,6 +200,18 @@ async def handle_rpc(op, args, *, request_id=None, sender=None, external=False, 
     _validate(op, args, request_id, sender, external)
     options = dict(home=args.get("home"), state_dir=args.get("stateDir"),
                    bus_dir=args.get("busDir"), config_path=args.get("configFile"))
+    if op in batches.OPS:
+        if op == "queue.publish" and tasks is None:
+            tasks = Tasks(Runtime(binary=args.get("binary"), app_socket=args.get("appSocket"), **options))
+        row = await _resolve(tasks, args) if op == "queue.publish" else None
+        resolved = resolve_state_dir(**options) if tasks is None else None
+        state = tasks.runtime.state if tasks else resolved["effectiveStateDir"]
+        node = tasks.runtime.node_id if tasks else resolved["effectiveNodeId"]
+        result = await batches.run(op, args, state=state, tasks=tasks, row=row,
+                                   connection=lambda: _read_connection(tasks, args, resolved),
+                                   sender=sender, external=external, origin=origin_node or node,
+                                   request_id=request_id)
+        return {"threadId": args["thread"], "node": node, **result}
     if op not in WRITES:
         resolved = resolve_state_dir(**options) if tasks is None else None
         state = tasks.runtime.state if tasks else resolved["effectiveStateDir"]
@@ -241,7 +268,16 @@ async def run(args, *, registry=None, tasks=None, node_arg=None):
         raise ConfigUsageError("External writes require --as or --sender attribution")
     payload = {"thread": args.thread or args.session, "provider": args.provider}
     request_id = None
-    if op == "queue.list":
+    if op in batches.OPS:
+        if op == "queue.publish":
+            request_id = args.request_id
+            payload.update(topic=args.topic, kind=args.kind, message=_read_text_input(args.message, args.message_file))
+        elif op in ("queue.inbox", "queue.ack"):
+            request_id = str(uuid.uuid4())
+            payload["batch"] = args.batch
+            if op == "queue.ack":
+                payload["eventId"] = args.event_id
+    elif op == "queue.list":
         payload.update(limit=args.limit, cursor=args.cursor)
     elif op == "queue.check":
         payload["targetRequestId"] = args.request_id
@@ -290,7 +326,12 @@ async def run(args, *, registry=None, tasks=None, node_arg=None):
         if isinstance(error, RemoteRpcError):
             remote_error = error
         result = {"status": "delivery_unknown"}
-    if write and result.get("status") == "delivery_unknown":
+    if op in batches.OPS and result.get("status") == "delivery_unknown":
+        import shlex
+        result.update(threadId=payload["thread"], requestId=request_id, retryable=False,
+                      recoveryHint=shlex.join(["hmux", "--node", spec.name, "queue", "batches",
+                                               "--thread", payload["thread"]]))
+    elif write and result.get("status") == "delivery_unknown":
         result = unknown_delivery(request_id, payload["thread"], spec.name, management=True)
         if remote_error:
             result = remote_error.queue_recovery(result, management=True)

@@ -164,6 +164,7 @@ hmux --node mac-local upgrade --format text # 本机校验后经 SSH 推送升�
 | --- | --- |
 | [会话组织与外部归属](docs/zh-CN/session-organization.md) | 标签、来源、标题、正文前缀、Codex 分区与可撤销归档 |
 | [多 Harness 驱动指南](docs/zh-CN/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`、ACP 协议配置与红线、能力矩阵、`watch` 与 `wait`、`schemaFallback` |
+| [Codex 队列与批量回执](docs/zh-CN/codex-queue.md) | 合并普通任务回执，逐项确认，保留人工消息顺序 |
 | [Codex 第 1 层线程参考](docs/zh-CN/codex-threads.md) | Codex `doctor`、`server`、`create/fork/resume`、`send --mode`、`--reply-to`、`defaultProviderMode`、`--external` 署名 |
 | [离线邮箱指南](docs/zh-CN/mail.md) | Layer 2 零打扰拉取式 `hmux mail`（`send/check/list/read/ack`）、`--scope`、`--broadcast`、`--notify-inbox`、64 KiB 护栏 |
 | [实时门铃与统一 `wait`](docs/zh-CN/inbox-wait.md) | `hmux inbox`、单/多目标 `wait`、`--consumer` 租约、`--wake-on-marker`、`--doorbell`、标准退出码（`0`–`130`） |

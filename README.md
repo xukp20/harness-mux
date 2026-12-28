@@ -164,6 +164,7 @@ hmux --node mac-local upgrade --format text # Push verified bundle over SSH to a
 | --- | --- |
 | [Session organization](docs/session-organization.md) | Tags, origins, titles, message prefixes, Codex sections and reversible archives |
 | [Multi-Harness Drivers](docs/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`, ACP profiles & invariants, capability matrix, `watch` vs `wait`, `schemaFallback` |
+| [Codex queue and event batches](docs/codex-queue.md) | Group routine job results, acknowledge each event and preserve user input order |
 | [Codex Layer 1 Threads](docs/codex-threads.md) | Codex `doctor`, `server`, `create/fork/resume`, `send --mode`, `--reply-to`, `defaultProviderMode`, `--external` attribution |
 | [Offline Mail](docs/mail.md) | Layer 2 pull-only `hmux mail` (`send/check/list/read/ack`), `--scope`, `--broadcast`, `--notify-inbox`, 64 KiB cap |
 | [Online Wakeups & `wait`](docs/inbox-wait.md) | `hmux inbox`, single & multi-target `wait`, `--consumer` leases, `--wake-on-marker`, `--doorbell`, exit codes (`0`–`130`) |

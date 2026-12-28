@@ -17,6 +17,10 @@ COMPOUND_OPS = frozenset({"create", "fork", "resume", "driver.create", "driver.f
 MANAGEMENT_OPS = frozenset({"queue.update", "queue.delete", "queue.reorder"})
 CAPABILITIES = {
     "queue.list": "codexQueueListV1",
+    "queue.publish": "codexQueueBatchesV1",
+    "queue.inbox": "codexQueueBatchesV1",
+    "queue.ack": "codexQueueBatchesV1",
+    "queue.batches": "codexQueueBatchesV1",
     "queue.check": "codexDeliveryCheckV1",
     "queue.add": "codexQueueAddV1",
     "queue.update": "codexQueueUpdateV1",

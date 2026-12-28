@@ -4,6 +4,10 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## 未发布
+
+- 新增可选的 [Codex 回执合并](docs/zh-CN/codex-queue.md)，支持分批收件、逐条确认和撤回已处理的队列唤醒。
+
 ## [1.2.0] - 2026-12-19
 
 - **Antigravity App 多项目 Sidecar、轻通知与接管已有会话**：保持默认 `hmux` sidecar 项目隔离不变，新增 `hmux agy-app projects|attach|detach` 按需挂载其他已有 App 项目，并在 `create --app-project` 或 `config set --agy-app-project` 指定目标项目；新增 `hmux agy-app notify`（不带 `--as-user`、不校验历史与 `Stop` 的同项目轻通知）与 `hmux agy-app adopt`（用户显式授权接管同项目空闲手工会话并保留完整历史）。

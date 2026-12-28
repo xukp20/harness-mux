@@ -14,7 +14,7 @@ from .config import ConfigUsageError, default_local_node_id, normalize_harness_n
 from .drivers.store import SessionOverlayStore
 from .inbox import InboxStore
 from .presence import PresenceStore
-from .state import FileLock, read_json
+from .state import FileLock, atomic_json, read_json
 
 _TUNNEL_LOG_RE = re.compile(r"^(?P<base>.+)\.log(?:\.\d+)?$")
 
@@ -167,6 +167,33 @@ def run_gc(
                 if bus_only and (not isinstance(data, dict) or data.get("storage") != "bus"):
                     continue
                 receipts_removed += remove(path)
+
+    # Keep replay evidence until the entire batch is closed. Never age out
+    # unacknowledged events or ambiguous deliveries, even with a zero cutoff.
+    event_receipts = 0
+    if not bus_only:
+        for path in (state_dir / "queue-batches").glob("*.json"):
+            with _cleanup_lock(path.with_suffix(".lock"), dry_run=dry_run) as free:
+                if not free:
+                    skipped_active += 1
+                    continue
+                data, ok = _safe_read_json(path)
+                if (not ok or not isinstance(data, dict) or not isinstance(data.get("receipts"), dict)
+                        or not isinstance(data.get("batches"), dict)):
+                    skipped_active += 1
+                    continue
+                receipts = data["receipts"]
+                expired = [k for k, r in receipts.items() if isinstance(r, dict)
+                           and r.get("accepted") is True and type(r.get("ackedAt")) in (int, float)
+                           and r["ackedAt"] <= cutoff and isinstance(r.get("batchId"), str)
+                           and r["batchId"] not in data["batches"]]
+                if expired and not dry_run:
+                    before = path.stat().st_size
+                    for k in expired:
+                        del receipts[k]
+                    atomic_json(path, data)
+                    bytes_freed += max(0, before - path.stat().st_size)
+                event_receipts += len(expired)
 
     watches_dir = state_dir / "watches"
     watch_paths = set()
@@ -370,6 +397,7 @@ def run_gc(
         "maxAgeDays": max_age_days,
         "trimInboxDays": trim_inbox_days,
         "receiptsFilesRemoved": receipts_removed,
+        "eventReceiptsRemoved": event_receipts,
         "watchesFilesRemoved": watches_removed,
         "commitsFilesRemoved": commits_removed,
         "presenceFilesRemoved": presence_removed,
@@ -389,6 +417,7 @@ def format_gc_text(data: dict) -> str:
     lines = [
         f"GC [{mode}] | bus={data['busDir']} | maxAgeDays={data['maxAgeDays']}",
         f"- Receipts files removed: {data['receiptsFilesRemoved']}",
+        f"- Event receipts removed: {data.get('eventReceiptsRemoved', 0)}",
         f"- Watches files removed: {data['watchesFilesRemoved']}",
         f"- Commit tokens removed: {data['commitsFilesRemoved']}",
         f"- Session logs removed: {data.get('sessionLogsRemoved', 0)}",

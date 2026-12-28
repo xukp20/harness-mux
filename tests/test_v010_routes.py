@@ -237,7 +237,7 @@ async def test_bare_session_options_resume_mcp_and_receipts(adapter, monkeypatch
     ping = await rpc.dispatch_rpc_request({"protoVersion": 1, "op": "ping"})
     expected = set(FEATURES) | {"sessionOrganizationV1", "codexSectionsV1", "sessionOrgFiltersV1",
                                 "readOnlySnapshotV1", "readOnlyTailV1",
-                                "codexQueueListV1", "codexQueueAddV1", "codexDeliveryCheckV1",
+                                "codexQueueListV1", "codexQueueAddV1", "codexDeliveryCheckV1", "codexQueueBatchesV1",
                                 "codexQueueUpdateV1", "codexQueueDeleteV1", "codexQueueReorderV1",
                                 "codexServiceTierForTurnV1", "handoffRefsV1", "historySearchV1",
                                 "codexTextSearchV1", "codexSearchOccurrencesV1", "codexForkLastTurnV1"}
