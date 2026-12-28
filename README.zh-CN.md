@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.3.0-blue?style=flat-square" alt="Version 1.3.0" />
+  <img src="https://img.shields.io/badge/version-1.3.1-blue?style=flat-square" alt="Version 1.3.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20OpenCode%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, OpenCode, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
@@ -31,6 +31,10 @@
 </p>
 
 ---
+
+## v1.3.1 新功能
+
+AGY App 现在会在核对长输入时读取同一会话对应行的完整记录，避免把截断文本误判为历史分叉。全文缺失或不一致时，仍会拒绝确认该轮。
 
 ## v1.3.0 新功能
 
@@ -133,7 +137,7 @@ hmux read --thread <WORK_THREAD> --last --format quiet
 
 ### 方式一：GitHub Release 便携包（推荐，含全部 Skill，安装时拉取依赖）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v1.3.0-bundle.tar.gz`（或 `.zip`），解压后执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v1.3.1-bundle.tar.gz`（或 `.zip`），解压后执行：
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -142,7 +146,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### 方式二：仅安装 CLI Wheel
 
 ```bash
-python -m pip install harness_mux-1.3.0-py3-none-any.whl
+python -m pip install harness_mux-1.3.1-py3-none-any.whl
 hmux doctor
 ```
 

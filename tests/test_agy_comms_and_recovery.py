@@ -913,3 +913,79 @@ def test_adopt_overlay_rejects_cli_ephemeral_busy_wrong_project_and_duplicates(e
 
 
 
+
+
+def _long_request():
+    middle = "三段\n" * 800
+    prefix, suffix = "<USER_REQUEST>\nstart", "end\n</USER_REQUEST>"
+    step = {"type": "USER_INPUT", "step_index": 0, "status": "DONE"}
+    full = {**step, "content": prefix + middle + suffix}
+    marker = f"\n<truncated {len(middle.encode())} bytes>\n"
+    compact = {**step, "truncated_fields": ["content"], "content": prefix + marker + suffix}
+    return "start" + middle + "end", compact, full
+
+
+def test_long_input_stop_read_and_next_turn(env_home, monkeypatch):
+    root, cid = app._data("hmux"), str(uuid.uuid4())
+    monkeypatch.setattr(app, "_api", lambda *args: {"conversationId": cid, "status": "IDLE"})
+    message, compact, full = _long_request()
+    req = {"action": "create", "project": "example", "message": message, "requestId": "long"}
+    app._dispatch(root, "example", req)
+    record = app._session(root, cid, "example")
+    answer = {"type": "PLANNER_RESPONSE", "status": "DONE", "model": "pro", "content": "ok"}
+    log = write_transcript(cid, [compact, answer], full_rows=[full, answer])
+    event = {"hookEventName": "Stop", "fullyIdle": True, "conversationId": cid,
+             "lastUserInput": message, "transcriptPath": str(log), "terminationReason": "NO_TOOL_CALL"}
+    app._stop(root, {**event, "lastUserInput": "unrelated"})
+    assert app._observe(root, cid, record)["status"] == "pending"
+    app._stop(root, event)
+    obs = app._observe(root, cid, record)
+    assert (obs["status"], obs["observedModel"], obs["reply"]) == ("completed", "pro", "ok")
+    app._dispatch(root, "example", {**req, "action": "send", "conversationId": cid,
+                                    "requestId": "short", "message": "more", "after": "long"})
+    record = app._session(root, cid, "example")
+    tail = [answer, {"type": "USER_INPUT", "content": "more"}, {**answer, "content": "second"}]
+    write_transcript(cid, [compact, *tail], full_rows=[full, *tail])
+    assert app._extract_inputs(log.read_bytes(), cid)[0] == record["inputs"]
+    app._stop(root, {**event, "lastUserInput": "more"})
+    assert app._observe(root, cid, record)["reply"] == "second"
+    # Same visible prefix, suffix and byte count, changed only in the omitted part.
+    full["content"] = full["content"].replace("三", "四")
+    write_transcript(cid, [compact, *tail], full_rows=[full, *tail])
+    assert app._observe(root, cid, record)["status"] == "failed"
+
+
+@pytest.mark.parametrize("bad", ["missing", "incomplete", "wrong_type", "wrong_index",
+                                  "different_prefix", "different_size", "clipped", "wrong_conversation"])
+def test_long_input_requires_matching_full_log(env_home, bad):
+    root, cid = app._data("hmux"), str(uuid.uuid4())
+    message, compact, full = _long_request()
+    record = {"conversationId": cid, "project": "example", "requestId": "long",
+              "inputs": [app._digest(message)]}
+    if bad == "wrong_type":
+        full["type"] = "PLANNER_RESPONSE"
+    elif bad == "wrong_index":
+        full["step_index"] = 1
+    elif bad == "different_prefix":
+        compact["content"] = compact["content"].replace("start", "other")
+    elif bad == "different_size":
+        compact["content"] = compact["content"].replace(" bytes>", "0 bytes>")
+    elif bad == "clipped":
+        full["truncated_fields"] = ["content"]
+    elif bad == "wrong_conversation":
+        record["conversationId"] = str(uuid.uuid4())
+    app.atomic_json(root / (cid + ".json"), record)
+    answer = {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}
+    log = write_transcript(cid, [compact, answer], full_rows=None if bad == "missing" else [full, answer])
+    if bad == "incomplete":
+        log.with_name("transcript_full.jsonl").write_bytes(b'{"content":')
+    app._stop(root, {"hookEventName": "Stop", "fullyIdle": True, "conversationId": cid,
+                     "lastUserInput": message, "transcriptPath": str(log), "terminationReason": "NO_TOOL_CALL"})
+    assert not (root / (cid + ".stop")).exists()
+    assert "reply" not in app._observe(root, cid, record)
+
+
+def test_inline_marker_is_ordinary_user_text():
+    text = "Explain the <truncated 123 bytes> marker."
+    data = json.dumps({"type": "USER_INPUT", "content": text}).encode()
+    assert app._extract_inputs(data)[0] == [app._digest(text)]
