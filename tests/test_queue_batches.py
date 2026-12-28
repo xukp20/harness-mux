@@ -1,5 +1,6 @@
 """Exercise the public arguments, actual event journal and receipt implementation."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
@@ -187,3 +188,19 @@ async def test_gc_keeps_open_and_unconfirmed_batches(q, tmp_path):
     assert (await q.publish("unknown"))["status"] == "delivery_unknown"
     assert (await q.publish("open"))["reusedReceipt"]
     assert (await q.run("inbox", "--batch", fresh["batchId"]))["pending"] == 1
+
+
+def test_waiters_leave_executor_capacity_for_nested_receipt_lock(q, monkeypatch):
+    from harness_mux import queue_batches
+
+    original = queue_batches.locked
+    monkeypatch.setattr(queue_batches, "locked", lambda path, timeout: original(path, timeout=2))
+
+    async def publish():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        replies = await asyncio.gather(*(q.publish(str(i)) for i in range(5)))
+        assert all(r["accepted"] for r in replies)
+        assert len({r["batchId"] for r in replies}) == q.adds == 1
+
+    asyncio.run(publish())

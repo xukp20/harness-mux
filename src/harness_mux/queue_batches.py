@@ -1,12 +1,14 @@
 """Durable events and one native wake per open group, scoped to a Codex thread."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import shlex
 import time
 import uuid
+from weakref import WeakValueDictionary
 
 from . import codex_queue as native
 from .attribution import Attribution, wire_text
@@ -16,6 +18,10 @@ from .runtime import RuntimeFailure
 from .state import atomic_json, key, locked, read_json
 from .transport import RpcError, TransportError
 
+
+# Only one coroutine per loop and journal should block a worker on the file
+# lock. The winning publisher needs that executor again for its send receipt.
+_journal_locks = WeakValueDictionary()
 
 ACTIONS = ("publish", "batches", "inbox", "ack")
 OPS = frozenset("queue." + name for name in ACTIONS)
@@ -173,7 +179,9 @@ async def _publish(path, store, tasks, row, args, request_id, sender, external, 
 async def run(op, args, *, state, connection, tasks, row, request_id, sender, external, origin):
     thread = args["thread"]
     path = state / "queue-batches" / (key(thread) + ".json")
-    async with locked(path.with_suffix(".lock"), timeout=60):
+    scope = (asyncio.get_running_loop(), path.resolve())
+    gate = _journal_locks.setdefault(scope, asyncio.Lock())
+    async with gate, locked(path.with_suffix(".lock"), timeout=60):
         store = read_json(path, {"threadId": thread, "batches": {}, "receipts": {}})
         if store["threadId"] != thread:
             raise RuntimeFailure("Batch thread mismatch")
