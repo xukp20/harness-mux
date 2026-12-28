@@ -21,6 +21,7 @@ All supported harnesses share the same CLI, the same neutral bus directory, and 
 | **Gemini / AGY** | `~/.gemini/config` (`GEMINI_CONFIG_DIR`) | Yes (`agent-mailbox`) | Built-in async background command | [gemini.md](gemini.md) |
 | **DSH** | `~/.dsh` (`DSH_HOME`) | Yes (`agent-mailbox`) | Built-in `bash(run_in_background=true)` + `--add-dir` | [dsh.md](dsh.md) |
 | **Pi** | `~/.pi/agent` (`PI_CODING_AGENT_DIR`) | Yes (`agent-mailbox`) | Optional `npm:pi-async@0.5.4` extension | [pi.md](pi.md) |
+| **OpenCode** | `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`) | Yes (`hmux` CLI) | Run `hmux wait --inbox` in an external script | [Native driver](../drivers.md#opencode) |
 | **Shell / CI Scripts** | Any directory | Yes (`hmux mail` / `inbox`) | Blocking `hmux wait --inbox` | [../messaging.md](../messaging.md) |
 
 ## Universal Install & Diagnostics
@@ -48,7 +49,7 @@ You can optionally append `--state-dir /path/to/shared-bus` to persist a neutral
 # List all built-in harness adapters and detection status
 hmux harness list --format text
 
-# Diagnose all harnesses (or pass one: codex | claude | gemini | dsh | pi)
+# Diagnose all harnesses (or pass one: codex | claude | gemini | dsh | pi | opencode)
 hmux harness doctor --format text
 hmux harness doctor dsh --format text
 ```

@@ -21,6 +21,7 @@
 | **Gemini / AGY** | `~/.gemini/config`（`GEMINI_CONFIG_DIR`） | 支持（`agent-mailbox`） | 内置异步后台命令 | [gemini.md](gemini.md) |
 | **DSH** | `~/.dsh`（`DSH_HOME`） | 支持（`agent-mailbox`） | 内置 `bash(run_in_background=true)` + `--add-dir` | [dsh.md](dsh.md) |
 | **Pi** | `~/.pi/agent`（`PI_CODING_AGENT_DIR`） | 支持（`agent-mailbox`） | 可选 `npm:pi-async@0.5.4` 扩展 | [pi.md](pi.md) |
+| **OpenCode** | `$XDG_DATA_HOME/opencode`（默认 `~/.local/share/opencode`） | 支持（`hmux` CLI） | 外部脚本运行 `hmux wait --inbox` | [原生驱动](../drivers.md#opencode) |
 | **Shell / CI 脚本** | 任意目录 | 支持（`hmux mail` / `inbox`） | 阻塞式 `hmux wait --inbox` | [../messaging.md](../messaging.md) |
 
 ## 通用安装与诊断
@@ -48,7 +49,7 @@ python scripts/install.py --target dsh --python /path/to/python3
 # 列出所有内置 harness 适配器及检测状态
 hmux harness list --format text
 
-# 诊断全部 harness（或指定单个：codex | claude | gemini | dsh | pi）
+# 诊断全部 harness（或指定单个：codex | claude | gemini | dsh | pi | opencode）
 hmux harness doctor --format text
 hmux harness doctor dsh --format text
 ```

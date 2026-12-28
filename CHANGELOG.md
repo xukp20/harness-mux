@@ -4,9 +4,14 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
-## Unreleased
+## [1.3.0] - 2026-12-28
 
-- Added opt-in [Codex event batching](docs/codex-queue.md) with sealed inbox reads, individual acknowledgements and early wake cleanup.
+- **[Native OpenCode driver](docs/drivers.md#opencode)** adds `--harness opencode`, validates session IDs and completion events, and keeps the existing ACP profile available.
+- **[Batched Codex notifications](docs/codex-queue.md)** let routine results share a queued notification via `queue publish`. Inspect outstanding batches with `queue batches`, read with `queue inbox` and acknowledge each event with `queue ack`. Remote nodes need `codexQueueBatchesV1`. Existing `send --mode queue` behavior is unchanged.
+- **Queue and wait reliability** fixes blocked receipt writes under contention, delivery checks timing out on long histories and premature wakeups from incomplete interruption snapshots.
+- **Portability** improves executable and configuration discovery and preserves LF bytes on Windows.
+- **Session adoption** serializes concurrent attempts to adopt the same Antigravity App conversation and checks for conflicts first.
+- **Promotion** requires three-platform push CI for the exact `dev` commit and PR checks before merging into `main`. See [Contributing](CONTRIBUTING.md).
 
 ## [1.2.0] - 2026-12-19
 
