@@ -1,0 +1,33 @@
+name: Main promotion
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify:
+    name: Verify dev push CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      # A skipped job can satisfy a required check. Reject invalid sources explicitly.
+      - name: Require this repository's dev branch
+        env:
+          SOURCE: ${{ github.event.pull_request.head.repo.full_name }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          test "$SOURCE" = "$GITHUB_REPOSITORY"
+          test "$BRANCH" = dev
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify this commit's three platform jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/promote.py --check-pr --timeout 1800
