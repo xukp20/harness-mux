@@ -4,9 +4,14 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
-## 未发布
+## [1.3.0] - 2026-12-28
 
-- 新增可选的 [Codex 回执合并](docs/zh-CN/codex-queue.md)，支持分批收件、逐条确认和撤回已处理的队列唤醒。
+- **[原生 OpenCode 驱动](docs/zh-CN/drivers.md#opencode)** 支持 `--harness opencode`，校验会话 ID 和结束事件，保留 ACP 接入方式。
+- **[Codex 批量通知](docs/zh-CN/codex-queue.md)** 支持通过 `queue publish` 合并普通任务回执，用 `queue batches` 查看积压、`queue inbox` 读取批次、`queue ack` 逐条确认。远端需支持 `codexQueueBatchesV1`。已有 `send --mode queue` 行为不变。
+- **队列与等待** 修复高并发时回执写入阻塞、长会话投递核对超时，以及中断信息不完整时过早唤醒等待者的问题。
+- **跨平台兼容性** 改进可执行文件和配置目录查找，修复 Windows 写入时换行符被转换的问题。
+- **会话接管** 为 Antigravity App 同一会话的并发接管增加互斥和冲突检查。
+- **发布流程** 合入 `main` 前检查 `dev` 对应提交的三平台推送测试和合并请求检查。详见[贡献指南](CONTRIBUTING.zh-CN.md)。
 
 ## [1.2.0] - 2026-12-19
 

@@ -2,16 +2,16 @@
 
 # `harness-mux` (`hmux`)
 
-**统一多 Harness Agent 调度运行时（`codex`、`claude`、`pi`、`agy`、`dsh` + 通用 `acp`）、零侵入对等协作总线（`mail` + `inbox`）与跨 Linux / macOS / Windows 按需反向 SSH 隧道管理器。**
+**统一多 Harness Agent 调度运行时（`codex`、`claude`、`pi`、`agy`、`dsh`、`opencode` + 通用 `acp`）、零侵入对等协作总线（`mail` + `inbox`）与跨 Linux / macOS / Windows 按需反向 SSH 隧道管理器。**
 
 <p>
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.2.0-blue?style=flat-square" alt="Version 1.2.0" />
+  <img src="https://img.shields.io/badge/version-1.3.0-blue?style=flat-square" alt="Version 1.3.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, ACP" />
+  <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20OpenCode%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, OpenCode, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" />
 </p>
@@ -32,16 +32,16 @@
 
 ---
 
-## v1.2.0 新功能
+## v1.3.0 新功能
 
-- **Antigravity App 多项目挂载与会话互通**：保持默认 `hmux` 项目隔离不变，用 `hmux agy-app attach --project <名称> --apply` 按需挂载已有 App 项目；支持 `create --app-project`、`hmux agy-app notify` 轻通知唤醒同项目会话，以及 `hmux agy-app adopt` 接管空闲手工会话并保留历史。详见 [Antigravity App 指南](docs/zh-CN/harnesses/gemini.md#agy-app)。
-- **全文回读、按轮次精准等待/回读与增量汇总**：自动从 `transcript_full.jsonl` 恢复被精简日志截断的长答复；非 Codex 驱动支持 `wait`/`read --turn|--request-id` 与 `wait --from-now`；新增四态恢复 `hmux recover --request-id` 与增量进度/阻塞汇总 `hmux digest --consumer`，均支持本机及跨节点 `--node` 调用。
+- **原生 OpenCode 驱动**。用 `hmux create --harness opencode --message "检查测试覆盖率" --wait` 直接启动会话。原有 ACP 接入方式继续可用。[接入指南](docs/zh-CN/drivers.md#opencode)
+- **合并普通任务回执**。发送方使用 `hmux queue publish` 时，同一来源、同一主题的结果可共用一条仍在排队的通知。接收方可分批读取、逐条确认。`send --mode queue` 的行为保持不变。[队列指南](docs/zh-CN/codex-queue.md)
 
 ## 核心能力
 
 `harness-mux` 将单机或跨 Linux / macOS / Windows 的异构 AI 编码 Agent 串成一个协作网络——**不修改宿主一行代码，也无需部署常驻公网中继守护进程**：
 
-1. **平等的第 1 层多 Harness 调度 + 通用 ACP（`--harness`）**：通过同一套 CLI（`create`、`send`、`list --harness all`、`read`、`status`、`watch`、`interrupt`、`fork`、`wait`）在本地或跨 SSH 驱动 5 款零适配器原生驱动（`codex`、`claude`、`pi`、`agy`、`dsh`），以及任意兼容 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) 的工具（`--harness acp --agent <profile>`）。非 Codex 驱动**完全不依赖 `codex` 二进制**；Codex 继续直连原生 `app-server` 单一事实源，并允许官方订阅 Codex App 与后台第三方 Provider 隔离共存互通。
+1. **平等的第 1 层多 Harness 调度 + 通用 ACP（`--harness`）**：通过同一套 CLI（`create`、`send`、`list --harness all`、`read`、`status`、`watch`、`interrupt`、`fork`、`wait`）在本地或跨 SSH 驱动 6 款零适配器原生驱动（`codex`、`claude`、`pi`、`agy`、`dsh`、`opencode`），以及任意兼容 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) 的工具（`--harness acp --agent <profile>`）。非 Codex 驱动**完全不依赖 `codex` 二进制**；Codex 继续直连原生 `app-server` 单一事实源，并允许官方订阅 Codex App 与后台第三方 Provider 隔离共存互通。
 2. **零侵入的第 2 层对等协作总线（`mail` + `inbox`）**：任意 Agent 组合皆可使用**离线拉取式邮箱 `mail`**（从不打断，单 scope 恒定 4 文件）或**接收方自声明 `inbox` 门铃唤醒**（POSIX `AF_UNIX` 数据报零轮询，Windows / 沙箱自动平滑降级；单目录 `busDir` 沙箱隔离；绝不向外部 Agent server 反向注入）。
 3. **零守护进程跨机互通 + 按需反向隧道（`hmux node` / `hmux tunnel`）**：直接复用现有 OpenSSH 配置（`~/.ssh/config`、密钥、`ProxyJump`）跨三端通信。处于 NAT 后的工作站或笔记本可通过 `hmux tunnel up` 按需建立纯回环反向隧道（还支持免 root/管理员权限的 `hmux tunnel autostart` 登录自动重连）。
 4. **默认安全与版本抗漂移**：只读体检（`doctor`、`harness doctor`）、预览审批门禁（`--dry-run` + 确定性 `planHash`）、独占消费租约锁，以及浅层通用 JSON/文本兜底（`schemaFallback`），从容应对上游 CLI 格式升级。
@@ -51,7 +51,7 @@
 ## 已接入的 Harness
 
 <p align="center">
-  <img src="assets/diagrams/zh-CN/supported-harnesses.png" alt="已接入的 Agent Harness 列表（5 原生驱动 + 通用 ACP 桥接）" width="100%" />
+  <img src="assets/diagrams/zh-CN/supported-harnesses.png" alt="已接入的 Agent Harness 列表" width="100%" />
 </p>
 
 | Harness | Layer 1 驱动（`--harness`） | Layer 2 总线（`mail` / `inbox`） | 已实测版本 / 内置 Profile | 独立配置手册 |
@@ -61,10 +61,11 @@
 | **Gemini / AGY** | App Sidecar 或后台 CLI（`agy` `stream-json`、`--effort`、`--permission-mode`） | 完整支持（`agent-mailbox`） | `agy 1.5.26`（Win/Linux/macOS） | [docs/zh-CN/harnesses/gemini.md](docs/zh-CN/harnesses/gemini.md) |
 | **DSH** | 原生后台 CLI（`--profile headless --json`、`--permission-mode`） | 完整支持（`agent-mailbox`） | `0.2.2-rc.5`（Win/Linux/macOS） | [docs/zh-CN/harnesses/dsh.md](docs/zh-CN/harnesses/dsh.md) |
 | **Pi** | 原生后台 CLI（`--mode json`、`--provider`、`--effort`、`fork`） | 完整支持（`agent-mailbox`） | `0.73.0`、`1.8.0`（Win/Linux/macOS） | [docs/zh-CN/harnesses/pi.md](docs/zh-CN/harnesses/pi.md) |
+| **OpenCode** | 原生后台 CLI（`run --format json`） | 完整支持（`hmux` CLI） | 驱动模拟测试 | [OpenCode 指南](docs/zh-CN/drivers.md#opencode) |
 | **ACP（通用协议）** | 纯标准库 ACP JSON-RPC 2.0 over stdio（`--harness acp --agent <profile>`） | 完整支持（`hmux` CLI） | 内置 `cursor`、`opencode`、`copilot`、`gemini-cli`、`qwen`、`droid` + 自定义 `config.json` | [docs/zh-CN/drivers.md](docs/zh-CN/drivers.md) |
 | **Shell / CI** | — | 完整支持（`hmux` CLI） | 任意 POSIX / PowerShell | [docs/zh-CN/harnesses/README.md](docs/zh-CN/harnesses/README.md) |
 
-> 执行 `hmux harness doctor --format text` 可对五款原生宿主与本机 ACP Profile 进行纯只读体检（不拉起任何子进程）；执行 `hmux harness setup <name>` 可预览配置变更并带自动备份与 `--revert` 回滚。“已实测版本参考”为发版前实机冒烟基线，并非硬性版本锁。
+> 运行 `hmux harness doctor --format text` 可只读检查六款原生驱动和本机 ACP 配置。OpenCode 直接使用 CLI，无需安装技能。其他支持技能的宿主可用 `hmux harness setup <name>` 预览变更，并用 `--revert` 恢复备份。表中版本仅供参考。
 
 ---
 
@@ -132,7 +133,7 @@ hmux read --thread <WORK_THREAD> --last --format quiet
 
 ### 方式一：GitHub Release 便携包（推荐，含全部 Skill，安装时拉取依赖）
 
-从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v1.2.0-bundle.tar.gz`（或 `.zip`），解压后执行：
+从 [GitHub Releases](https://github.com/xukp20/harness-mux/releases) 下载 `harness-mux-v1.3.0-bundle.tar.gz`（或 `.zip`），解压后执行：
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -141,7 +142,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### 方式二：仅安装 CLI Wheel
 
 ```bash
-python -m pip install harness_mux-1.2.0-py3-none-any.whl
+python -m pip install harness_mux-1.3.0-py3-none-any.whl
 hmux doctor
 ```
 
@@ -163,7 +164,7 @@ hmux --node mac-local upgrade --format text # 本机校验后经 SSH 推送升�
 | 专题文档 | 核心内容 |
 | --- | --- |
 | [会话组织与外部归属](docs/zh-CN/session-organization.md) | 标签、来源、标题、正文前缀、Codex 分区与可撤销归档 |
-| [多 Harness 驱动指南](docs/zh-CN/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`、ACP 协议配置与红线、能力矩阵、`watch` 与 `wait`、`schemaFallback` |
+| [多 Harness 驱动指南](docs/zh-CN/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|opencode\|acp`、ACP 协议配置与红线、能力矩阵、`watch` 与 `wait`、`schemaFallback` |
 | [Codex 队列与批量回执](docs/zh-CN/codex-queue.md) | 合并普通任务回执，逐项确认，保留人工消息顺序 |
 | [Codex 第 1 层线程参考](docs/zh-CN/codex-threads.md) | Codex `doctor`、`server`、`create/fork/resume`、`send --mode`、`--reply-to`、`defaultProviderMode`、`--external` 署名 |
 | [离线邮箱指南](docs/zh-CN/mail.md) | Layer 2 零打扰拉取式 `hmux mail`（`send/check/list/read/ack`）、`--scope`、`--broadcast`、`--notify-inbox`、64 KiB 护栏 |

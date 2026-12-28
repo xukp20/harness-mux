@@ -2,16 +2,16 @@
 
 # `harness-mux` (`hmux`)
 
-**Unified multi-harness agent runtime (`codex`, `claude`, `pi`, `agy`, `dsh` + universal `acp`), zero-intrusion collaboration bus (`mail` + `inbox`), and on-demand SSH reverse tunnels across Linux, macOS, and Windows.**
+**Unified multi-harness agent runtime (`codex`, `claude`, `pi`, `agy`, `dsh`, `opencode` + universal `acp`), zero-intrusion collaboration bus (`mail` + `inbox`), and on-demand SSH reverse tunnels across Linux, macOS, and Windows.**
 
 <p>
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.2.0-blue?style=flat-square" alt="Version 1.2.0" />
+  <img src="https://img.shields.io/badge/version-1.3.0-blue?style=flat-square" alt="Version 1.3.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, ACP" />
+  <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20OpenCode%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, OpenCode, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" />
 </p>
@@ -32,16 +32,16 @@
 
 ---
 
-## New in v1.2.0
+## New in v1.3.0
 
-- **Multi-project Antigravity App sidecars & notifications**: keep the default `hmux` project isolated and attach existing App projects with `hmux agy-app attach --project <NAME> --apply`, create with `--app-project`, wake same-project conversations via `hmux agy-app notify`, or adopt idle manual conversations via `hmux agy-app adopt`. See [Antigravity App guide](docs/harnesses/gemini.md#agy-app).
-- **Full-text replies, exact turn re-entry & delta summaries**: automatic `transcript_full.jsonl` recovery eliminates `<truncated ... bytes>` in App replies; non-Codex `wait`/`read` support `--turn`, `--request-id`, and `--from-now`; new `hmux recover --request-id` and `hmux digest --consumer` provide 4-state reconciliation and delta-only progress/blocker summaries locally or over `--node`.
+- **Native OpenCode driver**. Start a session with `hmux create --harness opencode --message "Check test coverage" --wait`. The existing ACP profile remains available. [OpenCode guide](docs/drivers.md#opencode)
+- **Batched Codex notifications**. Use `hmux queue publish` to let routine results from the same source and topic share one pending notification. Read a batch and acknowledge each event separately. Existing `send --mode queue` behavior is unchanged. [Queue guide](docs/codex-queue.md)
 
 ## What It Does
 
 `harness-mux` connects multiple AI coding agents on one machine or across Linux / macOS / Windows hosts — **without patching host agents or running any public relay daemon**:
 
-1. **Equal Layer 1 Multi-Harness Drivers + Universal ACP (`--harness`)**: Drive 5 zero-adapter native harnesses (`codex`, `claude`, `pi`, `agy`, `dsh`) plus any [Agent Client Protocol (ACP)](https://agentclientprotocol.com) CLI (`--harness acp --agent <profile>`) locally or over SSH through one CLI (`create`, `send`, `list --harness all`, `read`, `status`, `watch`, `interrupt`, `fork`, `wait`). Non-Codex harnesses require **zero `codex` binary**; Codex keeps its native `app-server` SSOT and lets your official subscription Codex App coexist with isolated third-party provider servers.
+1. **Equal Layer 1 Multi-Harness Drivers + Universal ACP (`--harness`)**: Drive 6 zero-adapter native harnesses (`codex`, `claude`, `pi`, `agy`, `dsh`, `opencode`) plus any [Agent Client Protocol (ACP)](https://agentclientprotocol.com) CLI (`--harness acp --agent <profile>`) locally or over SSH through one CLI (`create`, `send`, `list --harness all`, `read`, `status`, `watch`, `interrupt`, `fork`, `wait`). Non-Codex harnesses require **zero `codex` binary**; Codex keeps its native `app-server` SSOT and lets your official subscription Codex App coexist with isolated third-party provider servers.
 2. **Zero-Intrusion Layer 2 Collaboration Bus (`mail` + `inbox`)**: Connect any combination of agents via **pull-only offline `mail`** (never interrupts; constant 4 files per scope) or **receiver-armed live `inbox` doorbells** (POSIX `AF_UNIX` datagram with automatic polling fallback; single-directory `busDir` isolation for sandboxes; never injects into external agent servers).
 3. **Zero-Daemon Cross-OS Multi-Node & Reverse Tunnels (`hmux node` / `hmux tunnel`)**: Route across Linux, macOS, and Windows over your existing OpenSSH config (`~/.ssh/config`, keys, `ProxyJump`). NAT-bound laptops and desktops can expose loopback-only reverse tunnels on demand via `hmux tunnel up` (with optional user-level login auto-start via `hmux tunnel autostart`).
 4. **Safe by Default & Resilient Across CLI Updates**: Read-only diagnostics (`doctor`, `harness doctor`), preview-first mutations (`--dry-run` + deterministic `planHash`), exclusive consumer wait leases, and shallow generic JSON/text fallback (`schemaFallback`) so upstream CLI format changes never silently drop output.
@@ -51,7 +51,7 @@
 ## Supported Harnesses
 
 <p align="center">
-  <img src="assets/diagrams/en/supported-harnesses.png" alt="Supported Agent Harnesses (5 Native Drivers + Universal ACP)" width="100%" />
+  <img src="assets/diagrams/en/supported-harnesses.png" alt="Supported Agent Harnesses" width="100%" />
 </p>
 
 | Harness | Layer 1 Driver (`--harness`) | Layer 2 Bus (`mail` / `inbox`) | Verified CLI / Profiles | Setup Guide |
@@ -61,10 +61,11 @@
 | **Gemini / AGY** | App sidecar or detached CLI (`agy` `stream-json`, `--effort`, `--permission-mode`) | Full (`agent-mailbox`) | `agy 1.5.26` (Win/Linux/macOS) | [docs/harnesses/gemini.md](docs/harnesses/gemini.md) |
 | **DSH** | Native detached CLI (`--profile headless --json`, `--permission-mode`) | Full (`agent-mailbox`) | `0.2.2-rc.5` (Win/Linux/macOS) | [docs/harnesses/dsh.md](docs/harnesses/dsh.md) |
 | **Pi** | Native detached CLI (`--mode json`, `--provider`, `--effort`, `fork`) | Full (`agent-mailbox`) | `0.73.0`, `1.8.0` (Win/Linux/macOS) | [docs/harnesses/pi.md](docs/harnesses/pi.md) |
+| **OpenCode** | Native detached CLI (`run --format json`) | Full (`hmux` CLI) | Tested with CLI fixtures | [OpenCode guide](docs/drivers.md#opencode) |
 | **ACP (Universal)** | Pure-stdlib ACP JSON-RPC 2.0 over stdio (`--harness acp --agent <profile>`) | Full (`hmux` CLI) | Built-in: `cursor`, `opencode`, `copilot`, `gemini-cli`, `qwen`, `droid` + custom `config.json` | [docs/drivers.md](docs/drivers.md) |
 | **Shell / CI** | — | Full (`hmux` CLI) | Any POSIX / PowerShell | [docs/harnesses/README.md](docs/harnesses/README.md) |
 
-> Run `hmux harness doctor --format text` for a read-only check across all 5 native harnesses plus local ACP profile availability (zero subprocess spawns), or `hmux harness setup <name>` to preview guided setup with automatic backup and `--revert`. Verified versions are manual pre-release smoke baselines, not hard locks.
+> Run `hmux harness doctor --format text` for a read-only check of all six native drivers and local ACP profiles. OpenCode uses the CLI directly and needs no skill installation. For hosts with skill adapters, preview setup with `hmux harness setup <name>` and restore a backup with `--revert`. Version numbers above are tested examples.
 
 ---
 
@@ -132,7 +133,7 @@ Codex rejects `--permission-mode` with exit `2`. Tasks use full access with no a
 
 ### Option 1: Portable Release Bundle (Recommended, Installs Skills and Dependencies)
 
-Download `harness-mux-v1.2.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v1.3.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -141,7 +142,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-1.2.0-py3-none-any.whl
+python -m pip install harness_mux-1.3.0-py3-none-any.whl
 hmux doctor
 ```
 
@@ -163,7 +164,7 @@ hmux --node mac-local upgrade --format text # Push verified bundle over SSH to a
 | Guide | What It Covers |
 | --- | --- |
 | [Session organization](docs/session-organization.md) | Tags, origins, titles, message prefixes, Codex sections and reversible archives |
-| [Multi-Harness Drivers](docs/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|acp`, ACP profiles & invariants, capability matrix, `watch` vs `wait`, `schemaFallback` |
+| [Multi-Harness Drivers](docs/drivers.md) | Layer 1 `--harness codex\|claude\|pi\|agy\|dsh\|opencode\|acp`, ACP profiles & invariants, capability matrix, `watch` vs `wait`, `schemaFallback` |
 | [Codex queue and event batches](docs/codex-queue.md) | Group routine job results, acknowledge each event and preserve user input order |
 | [Codex Layer 1 Threads](docs/codex-threads.md) | Codex `doctor`, `server`, `create/fork/resume`, `send --mode`, `--reply-to`, `defaultProviderMode`, `--external` attribution |
 | [Offline Mail](docs/mail.md) | Layer 2 pull-only `hmux mail` (`send/check/list/read/ack`), `--scope`, `--broadcast`, `--notify-inbox`, 64 KiB cap |
