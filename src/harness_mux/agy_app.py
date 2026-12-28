@@ -368,15 +368,71 @@ def _read_full_step_content(cid: str, line_index: int, compact_step: dict) -> tu
     return full_content, True
 
 
+_INPUT_CUT = re.compile(r"\n<truncated ([0-9]+) bytes>\n")
+
+
+def _history(data: bytes, cid: str | None):
+    """Read the compact log, resolving only clipped user messages in one pass."""
+    full = None
+    next_line = 0
+    try:
+        for idx, line in enumerate(data.splitlines()):
+            if not line.strip():
+                continue
+            step = json.loads(line)
+            if not isinstance(step, dict):
+                raise ValueError("Invalid App transcript row")
+            if step.get("type") != "USER_INPUT":
+                yield idx, step
+                continue
+            compact = step.get("content")
+            if not isinstance(compact, str):
+                raise ValueError("Missing App input content")
+            flagged = "content" in (step.get("truncated_fields") or [])
+            if flagged or _INPUT_CUT.search(compact):
+                if not cid or str(uuid.UUID(cid)) != cid:
+                    raise ValueError("Missing or invalid App conversation for long input")
+                if full is None:
+                    full = _transcript(cid).with_name("transcript_full.jsonl").open("rb")
+                while next_line <= idx:
+                    raw = full.readline()
+                    if not raw:
+                        raise ValueError("Incomplete App input history")
+                    next_line += 1
+                original = json.loads(raw)
+                if not isinstance(original, dict) or any(
+                    original.get(k) != step.get(k)
+                    for k in ("type", "step_index", "created_at", "source", "status")
+                ):
+                    raise ValueError("App input steps disagree")
+                text = original.get("content")
+                if not isinstance(text, str) or "content" in (original.get("truncated_fields") or []):
+                    raise ValueError("Incomplete App input")
+                # A user can also type a literal marker. Only replace an actual cut.
+                if compact != text or flagged:
+                    for marker in _INPUT_CUT.finditer(compact):
+                        left, right = compact[:marker.start()], compact[marker.end():]
+                        if (text.startswith(left) and text.endswith(right)
+                                and len(text.encode()) == len(left.encode()) + int(marker[1]) + len(right.encode())):
+                            break
+                    else:
+                        raise ValueError("App input truncation does not match full log")
+                step["content"] = text
+            yield idx, step
+    finally:
+        if full is not None:
+            full.close()
+
+
 def _snapshot_reply_with_index(data, record):
     """Only a final answer at the end of the exact sequence of owned inputs qualifies."""
     inputs = []
     last = {}
     last_idx = -1
     previous_answer = False
-    for idx, line in enumerate(data.splitlines()):
+    for idx, step in _history(data, record.get("conversationId")):
         previous_answer = previous_answer or _final_answer(last)
-        last = json.loads(line)
+        last = step
         last_idx = idx
         if last["type"] == "USER_INPUT":
             inputs.append(_input_hash(last["content"]))
@@ -393,15 +449,10 @@ def _snapshot_reply(data, record):
     return state, answer
 
 
-def _extract_inputs(data: bytes) -> tuple[list[str], dict | None]:
+def _extract_inputs(data: bytes, cid: str | None = None) -> tuple[list[str], dict | None]:
     inputs: list[str] = []
     last: dict | None = None
-    for line in data.splitlines():
-        if not line.strip():
-            continue
-        step = json.loads(line)
-        if not isinstance(step, dict):
-            continue
+    for _, step in _history(data, cid):
         last = step
         if step.get("type") == "USER_INPUT" and isinstance(step.get("content"), str):
             inputs.append(_input_hash(step["content"]))
@@ -412,6 +463,8 @@ def _observe(root, cid, record, *, foreground=False):
     """The submitted turn owns its first Stop. Sending requires the latest Stop."""
     out = {"conversationId": cid, "project": record["project"], "status": "pending",
            "requestedModel": record.get("requestedModel"), "requestId": record["requestId"]}
+    if record.get("conversationId", cid) != cid:
+        return {**out, "status": "failed", "deliveryState": "failed", "error": "App conversation mismatch"}
     if record.get("uncertain"):
         return {**out, "status": "delivery_unknown", "deliveryState": "delivery_unknown",
                 "error": "Check the App before continuing"}
@@ -608,12 +661,15 @@ def _stop(root, event):
     if Path(event["transcriptPath"]).expanduser() not in (transcript, transcript.with_name("transcript_full.jsonl")):
         return
     record = read_json(root / (cid + ".json"))
-    if (not record or record.get("uncertain")
+    if (not record or record.get("conversationId", cid) != cid or record.get("uncertain")
             or not record.get("inputs")
             or _input_hash(event["lastUserInput"]) != record["inputs"][-1]):
         return
     data = transcript.read_bytes()
-    state, answer = _snapshot_reply(data, record)
+    try:
+        state, answer = _snapshot_reply(data, record)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
     reason = "ERROR" if event.get("error") else event["terminationReason"]
     if state not in ("aligned", "continuation") or (reason == "NO_TOOL_CALL" and not answer):
         return
@@ -730,7 +786,7 @@ def _dispatch(root, project, req):
         if not transcript.is_file():
             raise ValueError("Cannot adopt conversation without local transcript.jsonl")
         data = transcript.read_bytes()
-        inputs, _ = _extract_inputs(data)
+        inputs, _ = _extract_inputs(data, cid)
         record = {"status": "accepted", "conversationId": cid, "project": project,
                   "requestId": rid, "requestedModel": req.get("model"),
                   "inputs": inputs, "adopted": True}

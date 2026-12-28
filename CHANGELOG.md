@@ -4,6 +4,10 @@
 
 Release history for [Harness Mux](https://github.com/xukp20/harness-mux), formerly `codex-provider-runtime`.
 
+## [1.3.1] - 2026-12-28
+
+- AGY App now checks long inputs against the matching full transcript entry, avoiding false history divergence when the compact log clips a message. Missing or inconsistent entries still prevent confirmation.
+
 ## [1.3.0] - 2026-12-28
 
 - **[Native OpenCode driver](docs/drivers.md#opencode)** adds `--harness opencode`, validates session IDs and completion events, and keeps the existing ACP profile available.

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.3.0-blue?style=flat-square" alt="Version 1.3.0" />
+  <img src="https://img.shields.io/badge/version-1.3.1-blue?style=flat-square" alt="Version 1.3.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/harnesses-Codex%20%7C%20Claude%20%7C%20Gemini%20%7C%20DSH%20%7C%20Pi%20%7C%20OpenCode%20%7C%20ACP-0f766e?style=flat-square" alt="Codex, Claude, Gemini, DSH, Pi, OpenCode, ACP" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-1f2937?style=flat-square" alt="Linux, macOS, Windows" />
@@ -31,6 +31,10 @@
 </p>
 
 ---
+
+## New in v1.3.1
+
+AGY App now checks long inputs against the matching full transcript entry, avoiding false history divergence when the compact log clips a message. Missing or inconsistent entries still prevent confirmation.
 
 ## New in v1.3.0
 
@@ -133,7 +137,7 @@ Codex rejects `--permission-mode` with exit `2`. Tasks use full access with no a
 
 ### Option 1: Portable Release Bundle (Recommended, Installs Skills and Dependencies)
 
-Download `harness-mux-v1.3.0-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
+Download `harness-mux-v1.3.1-bundle.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/xukp20/harness-mux/releases), extract it, and run:
 
 ```bash
 python scripts/install.py --target all --external-home ~/.gemini/config
@@ -142,7 +146,7 @@ python scripts/install.py --target all --external-home ~/.gemini/config
 ### Option 2: CLI Wheel Only
 
 ```bash
-python -m pip install harness_mux-1.3.0-py3-none-any.whl
+python -m pip install harness_mux-1.3.1-py3-none-any.whl
 hmux doctor
 ```
 

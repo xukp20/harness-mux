@@ -4,6 +4,10 @@
 
 [Harness Mux](https://github.com/xukp20/harness-mux)（原名 `codex-provider-runtime`）的版本变更记录。
 
+## [1.3.1] - 2026-12-28
+
+- AGY App 现在会在核对长输入时读取同一会话对应行的完整记录，避免把截断文本误判为历史分叉。全文缺失或不一致时，仍会拒绝确认该轮。
+
 ## [1.3.0] - 2026-12-28
 
 - **[原生 OpenCode 驱动](docs/zh-CN/drivers.md#opencode)** 支持 `--harness opencode`，校验会话 ID 和结束事件，保留 ACP 接入方式。
