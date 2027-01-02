@@ -180,7 +180,7 @@ def parser():
             q.add_argument("--context-window", type=int)
             q.add_argument("--auto-compact-token-limit", type=int)
 
-    def message(q, required=False):
+    def message(q, required=False, *, detached=True):
         # Allow combining `--message-file <path|->` with `--message "<extra instruction>"` (concatenated cleanly).
         add_prefix_argument(q)
         if not required:
@@ -189,6 +189,9 @@ def parser():
         q.add_argument("--message-file", help="Read prompt from file path, or '-' for stdin")
         q.add_argument("--wait", action="store_true")
         q.add_argument("--reply-to", help="Authorized destination thread ID")
+        if detached:
+            q.add_argument("--notify-failure", metavar="THREAD",
+                           help="Notify a local Codex thread if this non-Codex turn fails")
         q.add_argument("--timeout", type=float, default=3600)
         q.add_argument("--consumer", help="Anchor consumer cursor to this send before delivery")
 
@@ -269,7 +272,7 @@ def parser():
     q = commands.add_parser("resume")
     target(q)
     config(q)
-    message(q)
+    message(q, detached=False)
     mutation(q)
     q = commands.add_parser("send")
     codex_queue.add_turn_tier_argument(q)
@@ -1169,6 +1172,14 @@ async def _run_local_driver_command(
         )
 
     driver = drv_registry.get(canonical)
+    if getattr(args, "notify_failure", None):
+        if canonical == "codex":
+            raise UsageFailure("--notify-failure requires a non-Codex turn")
+        # This registry belongs to one CLI invocation. Never persist a subscription on the session.
+        drv_registry.store.failure_target = {
+            "thread": args.notify_failure, "home": args.home, "config": args.config_file,
+            "socket": args.app_socket, "bus": args.bus_dir,
+        }
     consumer_anchor = getattr(args, "consumer", None)
     if command in {"create", "send", "fork"} and canonical != "codex" and getattr(args, "reply_to", None):
         raise UsageFailure(
@@ -2403,6 +2414,14 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
     body = _read_text_input(getattr(args, "message", None), getattr(args, "message_file", None))
     if hasattr(args, "message_prefix"):
         validate_override(args.message_prefix, args.external, body)
+    notify = getattr(args, "notify_failure", None)
+    if notify is not None:
+        if not body or _infer_effective_harness(args) in (None, "codex") or args.external:
+            raise UsageFailure("--notify-failure requires a local non-Codex turn with a message")
+        try:
+            args.notify_failure = str(uuid.UUID(notify))
+        except ValueError:
+            raise UsageFailure("--notify-failure requires a Codex thread UUID") from None
     if command == "send" and body is None:
         raise UsageFailure("send requires --message or --message-file")
     if command == "send" or getattr(args, "mode", None) == "queue":
@@ -2499,6 +2518,8 @@ async def run(args, *, commit_callbacks=None, delivery_checks=None):
         is_layer2 = command in {"mail", "inbox"}
         remote_spec = registry.resolve_layer2(node_arg) if is_layer2 else registry.resolve_layer1(node_arg)
         if remote_spec is not None:
+            if notify is not None:
+                raise UsageFailure("Cross-node --notify-failure is disabled")
             result = await _dispatch_remote_command(
                 args, registry, remote_spec, actor=actor, explicit_actor=explicit_actor, body=body, request_id=request_id
             )

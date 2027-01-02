@@ -1073,6 +1073,7 @@ def spawn_detached_turn(
         "stateDir": str(store.state_dir),
         "harness": harness,
         "transport": transport,
+        **({"failureTarget": store.failure_target} if store.failure_target else {}),
         "sessionId": session_id,
         "turnId": turn_id,
         "requestId": request_id,
@@ -1369,6 +1370,34 @@ def _update_session_if_turn_owned(
         if not owned:
             return None
         return store.update_session(harness, session_id, patch, _locked=True)
+
+
+def notify_turn_failure(store: SessionOverlayStore, spec: dict[str, Any], status: str) -> None:
+    """Publish after terminal commit, outside both locks. Never forward driver output."""
+    target = spec.get("failureTarget")
+    if not target or status not in {"failed", "permission_denied", "delivery_unknown"}:
+        return
+    harness, sid, turn = spec["harness"], spec["sessionId"], spec["turnId"]
+    args = ["--node", "local"]
+    if target.get("socket"):
+        args.extend(["--app-socket", target["socket"]])
+    args.extend(["queue", "publish", "--thread", target["thread"], "--topic", "driver",
+                 "--kind", "failure", "--request-id", f"driver-failure-{turn}",
+                 "--message", f"{harness} session={sid} turn={turn} status={status}"])
+    argv = build_hmux_subprocess_argv(args, home_dir=target.get("home"), config_path=target.get("config"),
+                                      state_dir=store.state_dir, bus_dir=target.get("bus"))
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=30, check=True)
+        if json.loads(result.stdout).get("accepted"):
+            return
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    with suppress(OSError):
+        store.append_event(harness, sid, {
+            "kind": "system_event", "severity": "warning", "turnId": turn,
+            "summary": "Failure notification delivery unconfirmed",
+        })
 
 
 def run_driver_worker(spec_path: Path) -> dict[str, Any]:
@@ -1902,6 +1931,8 @@ def run_driver_worker(spec_path: Path) -> dict[str, Any]:
     if not owns_session:
         receipt_state = "interrupted" if final_status == "interrupted" else "finished"
         _finish_receipt(receipt_state, final_error)
+    else:
+        notify_turn_failure(store, spec, final_status)
     return {
         "ok": final_status == "completed",
         "harness": harness,

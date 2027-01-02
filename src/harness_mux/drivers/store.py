@@ -158,6 +158,7 @@ class SessionOverlayStore:
 
     def __init__(self, state_dir: Path, *, max_events_bytes: int = DEFAULT_MAX_EVENTS_BYTES):
         self.state_dir = Path(state_dir)
+        self.failure_target: dict[str, str | None] | None = None
         self.sessions_root = self.state_dir / "sessions"
         self.receipts_root = self.state_dir / "receipts"
         self.max_events_bytes = max_events_bytes

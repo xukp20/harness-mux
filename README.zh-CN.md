@@ -40,6 +40,7 @@ AGY App 现在会在核对长输入时读取同一会话对应行的完整记录
 
 - **原生 OpenCode 驱动**。用 `hmux create --harness opencode --message "检查测试覆盖率" --wait` 直接启动会话。原有 ACP 接入方式继续可用。[接入指南](docs/zh-CN/drivers.md#opencode)
 - **合并普通任务回执**。发送方使用 `hmux queue publish` 时，同一来源、不同主题的结果可共用一条仍在排队的通知。接收方可分批读取、逐条确认。`send --mode queue` 的行为保持不变。[队列指南](docs/zh-CN/codex-queue.md)
+- **本地任务失败提醒**。从 Codex 派发本机非 Codex 任务时，在带消息的 `create`、`send` 或 `fork` 上添加 `--notify-failure "$CODEX_THREAD_ID"`。执行器记录 `failed`、`permission_denied` 或 `delivery_unknown` 后，按本轮 ID 向本机 Codex 队列发送一次失败事件，仅包含驱动、会话、轮次与状态。成功、主动中断和等待输入保持静默。仅本轮生效。投递未确认时可用 `hmux read` 查看警告。执行器自身被强杀时需用 `hmux status` 核查。
 
 ## 核心能力
 

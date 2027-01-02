@@ -40,6 +40,7 @@ AGY App now checks long inputs against the matching full transcript entry, avoid
 
 - **Native OpenCode driver**. Start a session with `hmux create --harness opencode --message "Check test coverage" --wait`. The existing ACP profile remains available. [OpenCode guide](docs/drivers.md#opencode)
 - **Batched Codex notifications**. Use `hmux queue publish` to let routine results from the same source across topics share one pending notification. Read a batch and acknowledge each event separately. Existing `send --mode queue` behavior is unchanged. [Queue guide](docs/codex-queue.md)
+- **Failure alerts for local workers.** Add `--notify-failure "$CODEX_THREAD_ID"` to a local non-Codex `create`, `send` or `fork` with a message. After recording `failed`, `permission_denied` or `delivery_unknown`, the runner publishes one failure event keyed by turn to the local Codex queue. Only the harness, session, turn and status are sent. Success, interruption and input requests stay silent. The option applies to that turn only. Delivery is best effort. Check `hmux read` for unconfirmed delivery and use `hmux status` if the runner itself dies.
 
 ## What It Does
 

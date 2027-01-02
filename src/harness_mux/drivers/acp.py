@@ -49,6 +49,7 @@ from .base import (
 )
 from .detached import DetachedCliDriver, creation_organization, native_title
 from .runner import (
+    notify_turn_failure,
     MAX_COLLECTED_TEXT_BYTES,
     MAX_STDOUT_LINE_BYTES,
     _WindowsJobHandle,
@@ -878,6 +879,8 @@ def run_acp_worker(
     if not owns_session:
         receipt_state = "interrupted" if final_status == "interrupted" else "finished"
         _finish_receipt(receipt_state, final_error)
+    else:
+        notify_turn_failure(store, spec, final_status)
     return {
         "ok": final_status == "completed",
         "harness": harness,
