@@ -190,7 +190,7 @@ def parser():
         q.add_argument("--wait", action="store_true")
         q.add_argument("--reply-to", help="Authorized destination thread ID")
         if detached:
-            q.add_argument("--notify-failure", metavar="THREAD",
+            q.add_argument("--notify-failure", metavar="THREAD", default=argparse.SUPPRESS,
                            help="Notify a local Codex thread if this non-Codex turn fails")
         q.add_argument("--timeout", type=float, default=3600)
         q.add_argument("--consumer", help="Anchor consumer cursor to this send before delivery")
