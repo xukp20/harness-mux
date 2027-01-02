@@ -31,7 +31,7 @@ UNAVAILABLE = (RpcError, TransportError, RuntimeFailure, OSError, ValueError, Ti
 
 def add_arguments(parser, action):
     if action == "publish":
-        parser.add_argument("--topic", required=True, help="Group only non-urgent events of this topic")
+        parser.add_argument("--topic", required=True, help="Label the event within a shared non-urgent batch")
         parser.add_argument("--request-id", required=True, help="Stable event ID within this thread")
         parser.add_argument("--kind", choices=("result", "failure"), default="result")
         parser.add_argument("--message")
@@ -70,7 +70,9 @@ def validate(op, args, request_id, sender, external, fields):
 
 def _summary(batch):
     events = batch["events"]
+    topics = list(dict.fromkeys(e.get("topic", batch["topic"]) for e in events))
     return {k: v for k, v in batch.items() if k not in ("events", "prompt")} | {
+        "topics": topics, "topic": topics[0] if len(topics) == 1 else None,
         "pending": len(events), "failures": sum(e["kind"] == "failure" for e in events),
         "oldestAt": min((e["createdAt"] for e in events), default=None),
     }
@@ -140,8 +142,11 @@ async def _publish(path, store, tasks, row, args, request_id, sender, external, 
         return _publication(request_id, previous, thread, replay=True)
 
     batches = store["batches"]
-    batch = next((b for b in batches.values() if not b["sealed"] and
-                  all(b[k] == v for k, v in group.items())), None)
+    # Older journals may contain one open batch per topic. Only the newest
+    # can normally be the queue tail, and _can_join still verifies that.
+    candidates = (b for b in batches.values() if not b["sealed"] and
+                  all(b[k] == v for k, v in group.items() if k != "topic"))
+    batch = max(candidates, key=lambda b: b["events"][-1]["createdAt"], default=None)
     joined = batch is not None and await _can_join(tasks, row, batch)
     if not joined:
         if batch:
@@ -154,7 +159,7 @@ async def _publish(path, store, tasks, row, args, request_id, sender, external, 
                      prompt=wire_text(prompt, attribution), wakeRequestId="wake-" + token)
         batches[token] = batch
 
-    batch["events"].append(dict(body, eventId=request_id, createdAt=time.time()))
+    batch["events"].append(dict(body, topic=args["topic"], eventId=request_id, createdAt=time.time()))
     receipt = dict(fingerprint=fingerprint, provider=row["modelProvider"], batchId=batch["batchId"], wakeRequestId=batch["wakeRequestId"],
                    joined=joined, accepted=joined)
     receipts[request_id] = receipt
@@ -209,7 +214,9 @@ async def run(op, args, *, state, connection, tasks, row, request_id, sender, ex
         if op == "queue.inbox":
             batch["sealed"] = True
             atomic_json(path, store)
-            return {**_summary(batch), "events": batch["events"]}
+            return {**_summary(batch), "events": [
+                {"topic": batch["topic"], **event} for event in batch["events"]
+            ]}
         event_id = args["eventId"]
         receipt = store["receipts"].get(event_id)
         if not receipt or receipt["batchId"] != args["batch"]:

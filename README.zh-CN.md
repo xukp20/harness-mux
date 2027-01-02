@@ -39,7 +39,7 @@ AGY App 现在会在核对长输入时读取同一会话对应行的完整记录
 ## v1.3.0 新功能
 
 - **原生 OpenCode 驱动**。用 `hmux create --harness opencode --message "检查测试覆盖率" --wait` 直接启动会话。原有 ACP 接入方式继续可用。[接入指南](docs/zh-CN/drivers.md#opencode)
-- **合并普通任务回执**。发送方使用 `hmux queue publish` 时，同一来源、同一主题的结果可共用一条仍在排队的通知。接收方可分批读取、逐条确认。`send --mode queue` 的行为保持不变。[队列指南](docs/zh-CN/codex-queue.md)
+- **合并普通任务回执**。发送方使用 `hmux queue publish` 时，同一来源、不同主题的结果可共用一条仍在排队的通知。接收方可分批读取、逐条确认。`send --mode queue` 的行为保持不变。[队列指南](docs/zh-CN/codex-queue.md)
 
 ## 核心能力
 

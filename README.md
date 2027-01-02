@@ -39,7 +39,7 @@ AGY App now checks long inputs against the matching full transcript entry, avoid
 ## New in v1.3.0
 
 - **Native OpenCode driver**. Start a session with `hmux create --harness opencode --message "Check test coverage" --wait`. The existing ACP profile remains available. [OpenCode guide](docs/drivers.md#opencode)
-- **Batched Codex notifications**. Use `hmux queue publish` to let routine results from the same source and topic share one pending notification. Read a batch and acknowledge each event separately. Existing `send --mode queue` behavior is unchanged. [Queue guide](docs/codex-queue.md)
+- **Batched Codex notifications**. Use `hmux queue publish` to let routine results from the same source across topics share one pending notification. Read a batch and acknowledge each event separately. Existing `send --mode queue` behavior is unchanged. [Queue guide](docs/codex-queue.md)
 
 ## What It Does
 

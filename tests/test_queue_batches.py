@@ -128,15 +128,55 @@ async def test_lost_send_reply_keeps_recoverable_event_without_retry(q):
     assert (await q.run("inbox", "--batch", result["batchId"]))["events"][0]["eventId"] == "a"
 
 
+async def test_alternating_topics_one_wake(q):
+    topics = ["jobs", "lean-resources"] * 3
+    rows = [await q.publish(str(i), topic=t, kind="failure" if i == 1 else "result")
+            for i, t in enumerate(topics)]
+    assert q.adds == 1
+    batch = rows[0]["batchId"]
+    inbox = await q.run("inbox", "--batch", batch)
+    assert inbox["topic"] is None and inbox["topics"] == topics[:2]
+    assert inbox["failures"] == 1 and [e["topic"] for e in inbox["events"]] == topics
+    with pytest.raises(ConfigUsageError):
+        await q.publish("0", topic="other")
+    assert not (await q.publish("later", topic="jobs"))["joined"]
+    for i in (1, 3, 5):
+        await q.ack(batch, str(i))
+    assert (await q.run("inbox", "--batch", batch))["topic"] == "jobs"
+
+
+async def test_older_event_inherits_batch_topic(q, monkeypatch):
+    from harness_mux import queue_batches
+
+    save = queue_batches.atomic_json
+
+    def old_format(path, store):
+        data = deepcopy(store)
+        for batch in data["batches"].values():
+            for event in batch["events"]:
+                event.pop("topic", None)
+        save(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_batches, "atomic_json", old_format)
+        first = await q.publish("old", topic="jobs")
+    assert (await q.publish("new", topic="resources"))["joined"]
+    assert (await q.publish("old", topic="jobs"))["reusedReceipt"]
+    inbox = await q.run("inbox", "--batch", first["batchId"])
+    assert [e["topic"] for e in inbox["events"]] == ["jobs", "resources"]
+
+
 async def test_isolation_and_ack_without_opening(q):
     first = await q.publish("a")
-    assert not (await q.publish("b", topic="other"))["joined"]
+    assert (await q.publish("b", topic="other"))["joined"]
+    assert (await q.ack(first["batchId"], "b"))["pending"] == 1
     assert not (await q.publish("c", topic="other", actor="peer"))["joined"]
     assert not (await q.publish("a", thread="T2"))["joined"]
     with pytest.raises(ConfigUsageError):
         await q.run("inbox", "--batch", first["batchId"], thread="T2")
     assert (await q.ack(first["batchId"], "a"))["wakeCleanup"] == "deleted"
-    assert len((await q.run("batches"))["batches"]) == 2
+    remaining, = (await q.run("batches"))["batches"]
+    assert remaining["sender"] == "peer" and remaining["pending"] == 1
 
 
 async def test_remote_capability_and_lost_ack(monkeypatch):
